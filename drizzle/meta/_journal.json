@@ -15,6 +15,13 @@
       "when": 1797507467262,
       "tag": "0001_bizarre_cannonball",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797507967978,
+      "tag": "0002_chilly_tiger_shark",
+      "breakpoints": true
     }
   ]
 }

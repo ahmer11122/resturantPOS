@@ -1,11 +1,15 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { eq, sql } from "drizzle-orm";
+import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
+import { CATEGORY_PHOTO, DISH_PHOTO } from "@/lib/dish-media";
+import { COST_RATIO, categories, menu as defaultMenu, type BuiltInCategoryId } from "@/lib/menu-data";
 import { DEFAULT_ROLE_PERMS, type KdsStation, type Perm, type RoleId } from "@/lib/permissions";
+import { FOOD_TYPE_FOR } from "@/lib/size-templates";
 import type { TeamId } from "@/lib/staff-data";
 import { hashPin } from "@/server/auth/password";
 import { closeDb, getDb, type PosDb } from "./index";
-import { branches, sequences, settings, staffMembers } from "./schema";
+import { branches, menuItems, menuSections, sequences, settings, staffMembers } from "./schema";
 
 export const DEFAULT_BRANCH_ID = "gulberg";
 
@@ -226,11 +230,95 @@ export async function seedStaff(db: PosDb): Promise<{ seeded: number }> {
   return { seeded: inserted };
 }
 
-/** Runs core + staff seeding idempotently. */
-export async function seedAll(db: PosDb): Promise<{ branchId: string; staffSeeded: number }> {
+const BUILT_IN_SECTION_STATIONS: Record<BuiltInCategoryId, KdsStation> = {
+  curries: "Kitchen",
+  bbq: "BBQ",
+  rice: "Kitchen",
+  breads: "Tandoor",
+  fastfood: "Kitchen",
+  starters: "Kitchen",
+  drinks: "Bar",
+  desserts: "Kitchen",
+};
+
+/** Idempotently seeds the 8 built-in menu sections (with `CATEGORY_ADD_ONS`) and default menu items. */
+export function seedMenu(db: PosDb): { sectionsSeeded: number; itemsSeeded: number } {
+  const now = Date.now();
+  let sectionsSeeded = 0;
+  let itemsSeeded = 0;
+
+  db.transaction((tx) => {
+    const builtInSections = categories.filter(
+      (c): c is { id: BuiltInCategoryId; label: string; emoji: string } =>
+        c.id !== "all" && c.id !== "popular",
+    );
+
+    builtInSections.forEach((sec, idx) => {
+      const res = tx
+        .insert(menuSections)
+        .values({
+          id: sec.id,
+          label: sec.label,
+          emoji: sec.emoji,
+          photoUrl: CATEGORY_PHOTO[sec.id] ?? "",
+          tint: "",
+          foodType: FOOD_TYPE_FOR[sec.id] ?? "desi",
+          defaultStation: BUILT_IN_SECTION_STATIONS[sec.id] ?? "Kitchen",
+          addOnsJson: JSON.stringify(CATEGORY_ADD_ONS[sec.id] ?? []),
+          costRatio: COST_RATIO[sec.id] ?? 0.35,
+          note: "",
+          sortOrder: idx,
+          isCustom: 0,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      sectionsSeeded += res.changes;
+    });
+
+    defaultMenu.forEach((item, idx) => {
+      const base = item.variants?.[0]?.price ?? item.price;
+      const ratio = COST_RATIO[item.category as BuiltInCategoryId] ?? 0.35;
+      const costPrice = item.cost ?? Math.round((base * ratio) / 10) * 10;
+      const res = tx
+        .insert(menuItems)
+        .values({
+          id: item.id,
+          sectionId: item.category,
+          name: item.name,
+          emoji: item.emoji,
+          description: item.description ?? "",
+          imageUrl: DISH_PHOTO[item.id] ?? "",
+          basePrice: item.price,
+          costPrice,
+          station: item.station,
+          popular: item.popular ? 1 : 0,
+          soldOut: item.soldOut ? 1 : 0,
+          isDeal: item.deal?.length ? 1 : 0,
+          variantsJson: JSON.stringify(item.variants ?? []),
+          modifiersJson: JSON.stringify(item.modifiers ?? []),
+          dealPartsJson: JSON.stringify(item.deal ?? []),
+          sortOrder: idx,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      itemsSeeded += res.changes;
+    });
+  });
+
+  return { sectionsSeeded, itemsSeeded };
+}
+
+/** Runs core + staff + menu seeding idempotently. */
+export async function seedAll(
+  db: PosDb,
+): Promise<{ branchId: string; staffSeeded: number; sectionsSeeded: number; itemsSeeded: number }> {
   const { branchId } = seedDatabase(db);
   const { seeded: staffSeeded } = await seedStaff(db);
-  return { branchId, staffSeeded };
+  const { sectionsSeeded, itemsSeeded } = seedMenu(db);
+  return { branchId, staffSeeded, sectionsSeeded, itemsSeeded };
 }
 
 const isMain =
@@ -243,7 +331,9 @@ if (isMain) {
     try {
       const db = getDb();
       const res = await seedAll(db);
-      console.log(`Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded})`);
+      console.log(
+        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded})`,
+      );
     } catch (err) {
       console.error("Seed failed:", err);
       process.exitCode = 1;
