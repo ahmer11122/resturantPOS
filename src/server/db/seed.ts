@@ -1,21 +1,56 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { eq, sql } from "drizzle-orm";
+import { DEFAULT_ROLE_PERMS, type KdsStation, type Perm, type RoleId } from "@/lib/permissions";
+import type { TeamId } from "@/lib/staff-data";
+import { hashPin } from "@/server/auth/password";
 import { closeDb, getDb, type PosDb } from "./index";
-import { branches, sequences, settings } from "./schema";
+import { branches, sequences, settings, staffMembers } from "./schema";
 
 export const DEFAULT_BRANCH_ID = "gulberg";
 
-const DEFAULT_ROLE_PERMS = {
-  manager: ["orders", "discounts", "voids", "refunds", "drawer", "menu", "reports", "staff", "dayClose"],
-  cashier: ["orders", "discounts", "dayClose"],
-  waiter: ["orders"],
-  host: ["orders"],
-  "kitchen-lead": ["voids", "menu", "reports"],
-  kitchen: [],
-  rider: [],
-};
+interface StaffSeedSpec {
+  id: string;
+  empId: string;
+  name: string;
+  phone: string;
+  title: string;
+  photoUrl: string;
+  role: RoleId;
+  workplaceStation: string;
+  kdsStation: KdsStation | null;
+  team: TeamId;
+  hourlyRate: number;
+  pin: string;
+  extraPerms?: Perm[];
+  joinedIso: string;
+}
 
-/** Idempotently seeds the initial branch, settings row, and running sequences. */
+const PORTRAIT = (id: string) => `https://images.unsplash.com/photo-${id}?w=192&h=192&fit=crop&crop=faces&q=80`;
+
+/**
+ * Default branch staff aligned 1-to-1 with `src/lib/staff-data.ts` IDs (`S-01`..`S-15`).
+ * Distinct 4-digit PINs allow testing every role immediately (`1234` = Manager Faisal Mirza).
+ */
+export const DEFAULT_STAFF_SEEDS: readonly StaffSeedSpec[] = [
+  { id: "S-01", empId: "SR-1010", name: "Imran Ali", phone: "0346 9021117", title: "Cook", photoUrl: PORTRAIT("1618306842557-a2515acf2112"), role: "kitchen", workplaceStation: "Karahi", kdsStation: "Kitchen", team: "kitchen", hourlyRate: 520, pin: "5555", joinedIso: "2024-08-01" },
+  { id: "S-02", empId: "SR-1002", name: "Faisal Mirza", phone: "0300 4412908", title: "Manager", photoUrl: PORTRAIT("1594823825986-a3e022974919"), role: "manager", workplaceStation: "Floor", kdsStation: null, team: "front", hourlyRate: 900, pin: "1234", joinedIso: "2022-01-15" },
+  { id: "S-03", empId: "SR-1007", name: "Ayesha Rauf", phone: "0321 7765120", title: "Waiter", photoUrl: PORTRAIT("1573497019707-1c04de26e58c"), role: "waiter", workplaceStation: "Main hall", kdsStation: null, team: "front", hourlyRate: 400, pin: "3333", extraPerms: ["discounts"], joinedIso: "2024-03-01" },
+  { id: "S-04", empId: "SR-1004", name: "Saad Hussain", phone: "0333 2290455", title: "Waiter", photoUrl: PORTRAIT("1621960883434-e910537c8052"), role: "waiter", workplaceStation: "Family hall", kdsStation: null, team: "front", hourlyRate: 400, pin: "3334", joinedIso: "2023-06-01" },
+  { id: "S-05", empId: "SR-1003", name: "Usman Malik", phone: "0300 8812334", title: "Cashier", photoUrl: PORTRAIT("1757744705465-ea08b0ddc38a"), role: "cashier", workplaceStation: "Counter 1", kdsStation: null, team: "counter", hourlyRate: 450, pin: "2222", joinedIso: "2022-11-01" },
+  { id: "S-06", empId: "SR-1001", name: "Bilal Qureshi", phone: "0301 5578230", title: "Head chef", photoUrl: PORTRAIT("1633888631696-a39d2d1f9865"), role: "kitchen-lead", workplaceStation: "Kitchen", kdsStation: "Kitchen", team: "kitchen", hourlyRate: 1000, pin: "4444", joinedIso: "2021-02-01" },
+  { id: "S-07", empId: "SR-1006", name: "Hamza Tariq", phone: "0322 1180642", title: "Cook", photoUrl: PORTRAIT("1719154718540-8ef3d94e7712"), role: "kitchen", workplaceStation: "Tandoor", kdsStation: "Tandoor", team: "kitchen", hourlyRate: 550, pin: "5556", joinedIso: "2023-09-01" },
+  { id: "S-08", empId: "SR-1012", name: "Fahad Butt", phone: "0315 3307864", title: "Kitchen helper", photoUrl: PORTRAIT("1625241152315-4a698f74ceb7"), role: "kitchen", workplaceStation: "Dishwash", kdsStation: null, team: "kitchen", hourlyRate: 300, pin: "5557", joinedIso: "2025-10-01" },
+  { id: "S-09", empId: "SR-1008", name: "Kashif Javed", phone: "0300 6655902", title: "Rider", photoUrl: PORTRAIT("1507003211169-0a1dd7228f2d"), role: "rider", workplaceStation: "Delivery", kdsStation: null, team: "delivery", hourlyRate: 350, pin: "7777", joinedIso: "2024-04-01" },
+  { id: "S-10", empId: "SR-1005", name: "Nida Kamal", phone: "0312 4409871", title: "Cashier", photoUrl: PORTRAIT("1749700332031-cf99864959ea"), role: "cashier", workplaceStation: "Takeaway", kdsStation: null, team: "counter", hourlyRate: 450, pin: "2223", joinedIso: "2023-07-01" },
+  { id: "S-11", empId: "SR-1013", name: "Mariam Shah", phone: "0345 6620718", title: "Waiter", photoUrl: PORTRAIT("1658724683859-7f366527255d"), role: "waiter", workplaceStation: "Rooftop", kdsStation: null, team: "front", hourlyRate: 400, pin: "3335", joinedIso: "2025-10-01" },
+  { id: "S-12", empId: "SR-1009", name: "Sana Iqbal", phone: "0331 2208547", title: "Host", photoUrl: PORTRAIT("1541657333963-d31b55f58de1"), role: "host", workplaceStation: "Front door", kdsStation: null, team: "front", hourlyRate: 380, pin: "6666", joinedIso: "2024-05-01" },
+  { id: "S-13", empId: "SR-1011", name: "Ali Raza", phone: "0344 7719036", title: "Rider", photoUrl: PORTRAIT("1617718860170-dd5d9f2ed43d"), role: "rider", workplaceStation: "Delivery", kdsStation: null, team: "delivery", hourlyRate: 350, pin: "7778", joinedIso: "2024-12-01" },
+  { id: "S-14", empId: "SR-1014", name: "Rabia Noor", phone: "0322 5518842", title: "Waiter", photoUrl: PORTRAIT("1536766768598-e09213fdcf22"), role: "waiter", workplaceStation: "Family hall", kdsStation: null, team: "front", hourlyRate: 400, pin: "3336", joinedIso: "2026-02-01" },
+  { id: "S-15", empId: "SR-1015", name: "Zubair Ahmed", phone: "0312 4470391", title: "Cook", photoUrl: PORTRAIT("1711374316403-2bfa31ae9c2a"), role: "kitchen", workplaceStation: "Tandoor", kdsStation: "Tandoor", team: "kitchen", hourlyRate: 520, pin: "5558", joinedIso: "2025-05-01" },
+];
+
+/** Idempotently seeds the initial branch, settings row, and running sequences (synchronous). */
 export function seedDatabase(db: PosDb): { branchId: string } {
   const now = Date.now();
 
@@ -118,7 +153,7 @@ export function seedDatabase(db: PosDb): { branchId: string } {
     tx.insert(sequences)
       .values([
         { key: `bill:${DEFAULT_BRANCH_ID}`, value: 1052 },
-        { key: "emp:global", value: 1000 },
+        { key: "emp:global", value: 1015 },
         { key: `po:${DEFAULT_BRANCH_ID}`, value: 1000 },
       ])
       .onConflictDoNothing()
@@ -128,20 +163,92 @@ export function seedDatabase(db: PosDb): { branchId: string } {
   return { branchId: DEFAULT_BRANCH_ID };
 }
 
+/**
+ * Idempotently seeds default branch staff with async `scrypt` PIN hashes.
+ * Runs all async hashing outside the synchronous `better-sqlite3` transaction.
+ */
+export async function seedStaff(db: PosDb): Promise<{ seeded: number }> {
+  const existingIds = new Set(
+    db
+      .select({ id: staffMembers.id })
+      .from(staffMembers)
+      .where(eq(staffMembers.branchId, DEFAULT_BRANCH_ID))
+      .all()
+      .map((r) => r.id),
+  );
+
+  const missing = DEFAULT_STAFF_SEEDS.filter((s) => !existingIds.has(s.id));
+  if (missing.length === 0) {
+    return { seeded: 0 };
+  }
+
+  const now = Date.now();
+  const prepared = await Promise.all(
+    missing.map(async (s) => ({
+      id: s.id,
+      branchId: DEFAULT_BRANCH_ID,
+      empId: s.empId,
+      name: s.name,
+      phone: s.phone,
+      title: s.title,
+      photoUrl: s.photoUrl,
+      role: s.role,
+      workplaceStation: s.workplaceStation,
+      kdsStation: s.kdsStation,
+      team: s.team,
+      hourlyRate: s.hourlyRate,
+      pinHash: await hashPin(s.pin),
+      pinLength: s.pin.length,
+      extraPermsJson: JSON.stringify(s.extraPerms ?? []),
+      revokedPermsJson: "[]",
+      active: 1,
+      joinedAt: Date.parse(s.joinedIso),
+      createdAt: now,
+      updatedAt: now,
+    })),
+  );
+
+  let inserted = 0;
+  db.transaction((tx) => {
+    for (const row of prepared) {
+      const res = tx.insert(staffMembers).values(row).onConflictDoNothing().run();
+      inserted += res.changes;
+    }
+    tx.insert(sequences)
+      .values({ key: "emp:global", value: 1015 })
+      .onConflictDoUpdate({
+        target: sequences.key,
+        set: { value: sql`MAX(${sequences.value}, 1015)` },
+      })
+      .run();
+  });
+
+  return { seeded: inserted };
+}
+
+/** Runs core + staff seeding idempotently. */
+export async function seedAll(db: PosDb): Promise<{ branchId: string; staffSeeded: number }> {
+  const { branchId } = seedDatabase(db);
+  const { seeded: staffSeeded } = await seedStaff(db);
+  return { branchId, staffSeeded };
+}
+
 const isMain =
   typeof process !== "undefined" &&
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMain) {
-  try {
-    const db = getDb();
-    const res = seedDatabase(db);
-    console.log(`Seeded core data for branch "${res.branchId}"`);
-  } catch (err) {
-    console.error("Seed failed:", err);
-    process.exitCode = 1;
-  } finally {
-    closeDb();
-  }
+  (async () => {
+    try {
+      const db = getDb();
+      const res = await seedAll(db);
+      console.log(`Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded})`);
+    } catch (err) {
+      console.error("Seed failed:", err);
+      process.exitCode = 1;
+    } finally {
+      closeDb();
+    }
+  })();
 }
