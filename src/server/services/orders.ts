@@ -4,6 +4,7 @@ import { getBusinessDate } from "@/lib/business-date";
 import { newId } from "@/lib/id";
 import type { DealPart, ModifierGroup, Variant } from "@/lib/menu-data";
 import type { KdsStation } from "@/lib/permissions";
+import { payKindForMethod, type OrderPaymentMethod } from "@/lib/pricing";
 import type {
   CancelOrderInput,
   CreateOrderInput,
@@ -12,26 +13,34 @@ import type {
   SendRoundInput,
   UpdateOrderLineInput,
 } from "@/lib/validators/orders";
+import type { PayOrderInput } from "@/lib/validators/payments";
 import { consumeApprovalToken, type AuthContext } from "@/server/auth/guard";
 import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
   customers,
   diningTables,
+  giftVouchers,
   kitchenTickets,
   menuItems,
   menuSections,
   orderLines,
+  orderPayments,
   orders,
+  promoCodes,
   settings,
+  type GiftVoucherRow,
   type KitchenTicketRow,
   type MenuItemRow,
   type OrderLineRow,
+  type OrderPaymentRow,
   type OrderRow,
+  type PromoCodeRow,
   type SettingsRow,
 } from "@/server/db/schema";
 import { nextSequence } from "@/server/db/sequences";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
+import { requireOpenShift } from "./shifts";
 import { findBranchTable } from "./tables";
 
 export interface TicketItemPayload {
@@ -141,7 +150,7 @@ function parseJsonObject(raw: string | null | undefined): Record<string, unknown
   }
 }
 
-function toLineDto(row: OrderLineRow): OrderLineDto {
+export function toLineDto(row: OrderLineRow): OrderLineDto {
   return {
     id: row.id,
     orderId: row.orderId,
@@ -163,7 +172,7 @@ function toLineDto(row: OrderLineRow): OrderLineDto {
   };
 }
 
-function toTicketDto(row: KitchenTicketRow): KitchenTicketDto {
+export function toTicketDto(row: KitchenTicketRow): KitchenTicketDto {
   return {
     id: row.id,
     branchId: row.branchId,
@@ -182,7 +191,7 @@ function toTicketDto(row: KitchenTicketRow): KitchenTicketDto {
   };
 }
 
-function toOrderDto(row: OrderRow, lines: OrderLineRow[], tickets: KitchenTicketRow[]): OrderDto {
+export function toOrderDto(row: OrderRow, lines: OrderLineRow[], tickets: KitchenTicketRow[]): OrderDto {
   return {
     id: row.id,
     branchId: row.branchId,
@@ -224,7 +233,7 @@ function toOrderDto(row: OrderRow, lines: OrderLineRow[], tickets: KitchenTicket
   };
 }
 
-function getSettingsRow(tx: PosDbOrTx, branchId: string): SettingsRow {
+export function getSettingsRow(tx: PosDbOrTx, branchId: string): SettingsRow {
   const row = tx.select().from(settings).where(eq(settings.branchId, branchId)).get();
   if (!row) {
     throw new ApiError(500, "SETTINGS_MISSING", `Branch "${branchId}" settings not initialized`);
@@ -254,10 +263,13 @@ export function computeServerOrderTotals(
   discountPct: number,
   settingsRow: SettingsRow,
   payKind: "cash" | "card" | "wallet" = "cash",
+  opts: { maxDiscount?: number | null } = {},
 ): ComputedOrderTotals {
   const subtotal = lines.reduce((acc, l) => acc + l.unitPrice * l.qty, 0);
-  const discountAmount = Math.round((subtotal * discountPct) / 100);
-  const afterDiscount = subtotal - discountAmount;
+  const rawDiscount = Math.round((subtotal * discountPct) / 100);
+  const discountAmount =
+    opts.maxDiscount != null ? Math.min(rawDiscount, Math.max(0, opts.maxDiscount)) : rawDiscount;
+  const afterDiscount = Math.max(0, subtotal - discountAmount);
 
   const serviceOn = parseJsonArray<string>(settingsRow.serviceOnJson);
   const mappedKind =
@@ -473,7 +485,7 @@ function sourceLabelForOrder(order: Pick<OrderRow, "serviceType" | "tableNo" | "
 /**
  * Expands deals by station and creates station-grouped KOT or Void KOT rows for the given deltas.
  */
-function insertStationTickets(
+export function insertStationTickets(
   tx: PosTx,
   opts: {
     order: OrderRow;
@@ -584,7 +596,7 @@ function insertStationTickets(
   return created;
 }
 
-function loadOrderDto(tx: PosDbOrTx, orderId: string): OrderDto {
+export function loadOrderDto(tx: PosDbOrTx, orderId: string): OrderDto {
   const row = tx.select().from(orders).where(eq(orders.id, orderId)).get();
   if (!row) {
     throw new ApiError(404, "ORDER_NOT_FOUND", `Order "${orderId}" not found`);
@@ -1317,4 +1329,423 @@ export function setOrderParked(
 
     return loadOrderDto(tx, order.id);
   });
+}
+
+export interface OrderPaymentDto {
+  id: string;
+  orderId: string;
+  branchId: string;
+  shiftId: string;
+  method: OrderPaymentMethod;
+  voucherCode: string | null;
+  amount: number;
+  tendered: number | null;
+  referenceNo: string;
+  createdAt: number;
+}
+
+export function toOrderPaymentDto(row: OrderPaymentRow): OrderPaymentDto {
+  return {
+    id: row.id,
+    orderId: row.orderId,
+    branchId: row.branchId,
+    shiftId: row.shiftId,
+    method: row.method,
+    voucherCode: row.voucherCode,
+    amount: row.amount,
+    tendered: row.tendered,
+    referenceNo: row.referenceNo,
+    createdAt: row.createdAt,
+  };
+}
+
+export interface PromoValidationDto {
+  code: string;
+  discountPct: number;
+  maxDiscount: number | null;
+  minOrder: number;
+  estimatedDiscount: number | null;
+}
+
+export interface VoucherValidationDto {
+  code: string;
+  initialValue: number;
+  remainingValue: number;
+}
+
+function resolveValidPromo(
+  tx: PosDbOrTx,
+  branchId: string,
+  rawCode: string,
+  subtotal?: number,
+): PromoCodeRow {
+  const code = rawCode.trim().toUpperCase();
+  const row = tx
+    .select()
+    .from(promoCodes)
+    .where(and(eq(promoCodes.code, code), eq(promoCodes.branchId, branchId)))
+    .get();
+  if (!row || row.active !== 1) {
+    throw new ApiError(400, "PROMO_INVALID", `Promo code "${code}" is not valid or inactive`);
+  }
+  if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
+    throw new ApiError(400, "PROMO_EXPIRED", `Promo code "${code}" has expired`);
+  }
+  if (subtotal !== undefined && subtotal < row.minOrder) {
+    throw new ApiError(
+      400,
+      "PROMO_MIN_ORDER",
+      `Promo code "${code}" requires a minimum order of Rs ${row.minOrder}`,
+      { minOrder: row.minOrder, subtotal },
+    );
+  }
+  return row;
+}
+
+function resolveValidVoucher(tx: PosDbOrTx, branchId: string, rawCode: string): GiftVoucherRow {
+  const code = rawCode.trim().toUpperCase();
+  const row = tx
+    .select()
+    .from(giftVouchers)
+    .where(and(eq(giftVouchers.code, code), eq(giftVouchers.branchId, branchId)))
+    .get();
+  if (!row || row.active !== 1) {
+    throw new ApiError(400, "VOUCHER_INVALID", `Gift voucher "${code}" is not valid or inactive`);
+  }
+  if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
+    throw new ApiError(400, "VOUCHER_EXPIRED", `Gift voucher "${code}" has expired`);
+  }
+  if (row.remainingValue <= 0) {
+    throw new ApiError(409, "VOUCHER_DEPLETED", `Gift voucher "${code}" has no remaining balance`);
+  }
+  return row;
+}
+
+export function validatePromoCode(
+  db: PosDb,
+  branchId: string,
+  rawCode: string,
+  subtotal?: number,
+): PromoValidationDto {
+  const row = resolveValidPromo(db, branchId, rawCode, subtotal);
+  let estimatedDiscount: number | null = null;
+  if (subtotal !== undefined) {
+    const raw = Math.round((subtotal * row.discountPct) / 100);
+    estimatedDiscount = row.maxDiscount != null ? Math.min(raw, Math.max(0, row.maxDiscount)) : raw;
+  }
+  return {
+    code: row.code,
+    discountPct: row.discountPct,
+    maxDiscount: row.maxDiscount,
+    minOrder: row.minOrder,
+    estimatedDiscount,
+  };
+}
+
+export function validateGiftVoucher(
+  db: PosDb,
+  branchId: string,
+  rawCode: string,
+): VoucherValidationDto {
+  const row = resolveValidVoucher(db, branchId, rawCode);
+  return {
+    code: row.code,
+    initialValue: row.initialValue,
+    remainingValue: row.remainingValue,
+  };
+}
+
+/**
+ * Contract #3: Atomically settles and closes an open/parked order inside an existing sync tx.
+ * Designed to run inside `withIdempotency(db, ..., (tx) => payAndCloseOrderTx(tx, ...))`.
+ */
+export function payAndCloseOrderTx(
+  tx: PosTx,
+  opts: {
+    auth: AuthContext;
+    orderId: string;
+    input: PayOrderInput;
+    approvalToken: string | null;
+  },
+): { order: OrderDto; payments: OrderPaymentDto[]; printWarnings: string[] } {
+  const { auth, orderId, input } = opts;
+
+  const order = tx
+    .select()
+    .from(orders)
+    .where(and(eq(orders.id, orderId), eq(orders.branchId, auth.branchId)))
+    .get();
+  if (!order) {
+    throw new ApiError(404, "ORDER_NOT_FOUND", `Order "${orderId}" not found`);
+  }
+  if (order.status !== "open" && order.status !== "parked") {
+    throw new ApiError(409, "ORDER_NOT_OPEN", `Order #${order.billNo} is already ${order.status}`);
+  }
+
+  // 1. Require active open shift for ALL settlements (`409 SHIFT_REQUIRED`)
+  const shift = requireOpenShift(tx, auth.branchId);
+  const settingsRow = getSettingsRow(tx, auth.branchId);
+  const lines = tx
+    .select()
+    .from(orderLines)
+    .where(eq(orderLines.orderId, orderId))
+    .orderBy(asc(orderLines.createdAt))
+    .all();
+
+  const activeSubtotal = lines.reduce((acc, l) => acc + l.unitPrice * l.qty, 0);
+  if (lines.every((l) => l.qty <= 0) || activeSubtotal <= 0) {
+    throw new ApiError(409, "EMPTY_ORDER", `Order #${order.billNo} has no billable items`);
+  }
+
+  // 2. Promo code (discount, never payment) or manual discountPct approval
+  let discountPct = order.discountPct;
+  let maxDiscount: number | null = null;
+  let promoCode: string | null = order.promoCode;
+  let approvedById: string | null = null;
+
+  if (input.promoCode) {
+    const promo = resolveValidPromo(tx, auth.branchId, input.promoCode, activeSubtotal);
+    discountPct = promo.discountPct;
+    maxDiscount = promo.maxDiscount;
+    promoCode = promo.code;
+  } else if (input.discountPct !== undefined && input.discountPct !== order.discountPct) {
+    const security = parseJsonObject(settingsRow.securityConfigJson);
+    const maxCap =
+      typeof security.maxCashierDiscountPct === "number" ? security.maxCashierDiscountPct : 20;
+    const needsApproval =
+      input.discountPct > 0 &&
+      auth.member.role !== "manager" &&
+      (!auth.perms.has("discounts") || input.discountPct > maxCap);
+
+    if (needsApproval || opts.approvalToken) {
+      const consumed = consumeApprovalToken(tx, {
+        token: opts.approvalToken,
+        branchId: auth.branchId,
+        requestedById: auth.member.id,
+        action: "discount",
+        entityId: orderId,
+        params: { discountPct: input.discountPct },
+      });
+      approvedById = consumed.approvedById;
+    }
+    discountPct = input.discountPct;
+    promoCode = null;
+  }
+
+  // 3. Exact UI tax freeze (`Card`/`JazzCash`/`Easypaisa` -> card tax; others -> cash tax)
+  const payKind = payKindForMethod(input.method);
+  const totals = computeServerOrderTotals(
+    lines,
+    order.serviceType,
+    discountPct,
+    settingsRow,
+    payKind,
+    { maxDiscount },
+  );
+
+  const now = Date.now();
+  const insertedPayments: OrderPaymentRow[] = [];
+  let voucherUsed = 0;
+
+  // 4. Optional gift voucher redemption (recorded as separate `GiftVoucher` payment row)
+  if (input.voucherCode) {
+    const voucher = resolveValidVoucher(tx, auth.branchId, input.voucherCode);
+    voucherUsed = Math.min(voucher.remainingValue, totals.total);
+    if (voucherUsed > 0) {
+      tx.update(giftVouchers)
+        .set({ remainingValue: voucher.remainingValue - voucherUsed })
+        .where(eq(giftVouchers.code, voucher.code))
+        .run();
+
+      const voucherPayId = newId();
+      tx.insert(orderPayments)
+        .values({
+          id: voucherPayId,
+          orderId,
+          branchId: auth.branchId,
+          shiftId: shift.id,
+          method: "GiftVoucher",
+          voucherCode: voucher.code,
+          amount: voucherUsed,
+          tendered: null,
+          referenceNo: voucher.code,
+          createdAt: now,
+        })
+        .run();
+      insertedPayments.push(
+        tx.select().from(orderPayments).where(eq(orderPayments.id, voucherPayId)).get()!,
+      );
+    }
+  }
+
+  // 5. Residual payment (`due = total - voucherUsed + tipAmount`)
+  const tipAmount = input.tipAmount ?? 0;
+  const due = Math.max(0, totals.total - voucherUsed) + tipAmount;
+
+  let resolvedCustomerId = order.customerId;
+  let resolvedCustomerName = order.customerName;
+
+  if (due > 0) {
+    if (input.method === "Cash" && input.tendered !== undefined && input.tendered < due) {
+      throw new ApiError(
+        400,
+        "INSUFFICIENT_TENDER",
+        `Cash tendered (Rs ${input.tendered}) is less than amount due (Rs ${due})`,
+        { tendered: input.tendered, due },
+      );
+    }
+
+    if (input.method === "Account") {
+      const targetCustomerId = input.customerId ?? order.customerId;
+      if (!targetCustomerId) {
+        throw new ApiError(
+          400,
+          "CUSTOMER_REQUIRED",
+          "Select a credit customer before settling an order on account",
+        );
+      }
+      const customer = tx
+        .select()
+        .from(customers)
+        .where(and(eq(customers.id, targetCustomerId), eq(customers.homeBranchId, auth.branchId)))
+        .get();
+      if (!customer) {
+        throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${targetCustomerId}" not found`);
+      }
+      if (customer.creditLimit <= 0 || customer.creditBalance + due > customer.creditLimit) {
+        throw new ApiError(
+          409,
+          "CREDIT_LIMIT_EXCEEDED",
+          `${customer.name} exceeds credit limit (balance Rs ${customer.creditBalance} + due Rs ${due} > limit Rs ${customer.creditLimit})`,
+          {
+            customerId: customer.id,
+            creditBalance: customer.creditBalance,
+            creditLimit: customer.creditLimit,
+            due,
+          },
+        );
+      }
+
+      tx.update(customers)
+        .set({ creditBalance: customer.creditBalance + due, updatedAt: now })
+        .where(eq(customers.id, customer.id))
+        .run();
+
+      resolvedCustomerId = customer.id;
+      if (!resolvedCustomerName) resolvedCustomerName = customer.name;
+    }
+
+    const payId = newId();
+    tx.insert(orderPayments)
+      .values({
+        id: payId,
+        orderId,
+        branchId: auth.branchId,
+        shiftId: shift.id,
+        method: input.method,
+        voucherCode: null,
+        amount: due,
+        tendered: input.method === "Cash" ? (input.tendered ?? due) : null,
+        referenceNo: input.referenceNo ?? "",
+        createdAt: now,
+      })
+      .run();
+    insertedPayments.push(tx.select().from(orderPayments).where(eq(orderPayments.id, payId)).get()!);
+  }
+
+  // 6. Freeze financials & close order
+  const prepaid = order.payWhen === "before" ? 1 : 0;
+  tx.update(orders)
+    .set({
+      shiftId: shift.id,
+      status: "closed",
+      cashierId: auth.member.id,
+      customerId: resolvedCustomerId,
+      customerName: resolvedCustomerName,
+      promoCode,
+      subtotal: totals.subtotal,
+      discountPct,
+      discountAmount: totals.discountAmount,
+      serviceCharge: totals.serviceCharge,
+      packagingFee: totals.packagingFee,
+      deliveryFee: totals.deliveryFee,
+      taxBps: totals.taxBps,
+      taxAmount: totals.taxAmount,
+      roundOff: totals.roundOff,
+      total: totals.total,
+      tipAmount,
+      prepaid,
+      closedAt: now,
+      updatedAt: now,
+    })
+    .where(eq(orders.id, orderId))
+    .run();
+
+  // Free table + merged tables (prepaid dine-in stays occupied until meal finishes)
+  if (order.tableId) {
+    if (order.payWhen === "before") {
+      tx.update(diningTables)
+        .set({ activeOrderId: null, updatedAt: now })
+        .where(eq(diningTables.id, order.tableId))
+        .run();
+    } else {
+      const prefs = parseJsonObject(settingsRow.prefsJson);
+      const nextTableStatus = prefs.autoFreeTable === true ? "available" : "cleaning";
+      tx.update(diningTables)
+        .set({
+          status: nextTableStatus,
+          activeOrderId: null,
+          mergedIntoTableId: null,
+          guests: null,
+          seatedAt: null,
+          assignedServerId: null,
+          updatedAt: now,
+        })
+        .where(eq(diningTables.id, order.tableId))
+        .run();
+
+      tx.update(diningTables)
+        .set({
+          status: nextTableStatus,
+          mergedIntoTableId: null,
+          guests: null,
+          seatedAt: null,
+          assignedServerId: null,
+          updatedAt: now,
+        })
+        .where(eq(diningTables.mergedIntoTableId, order.tableId))
+        .run();
+    }
+  }
+
+  writeAuditLog(tx, {
+    branchId: auth.branchId,
+    actorId: auth.member.id,
+    approvedById,
+    kind: "order_paid",
+    entityType: "order",
+    entityId: orderId,
+    amount: totals.total + tipAmount,
+    summary: `Settled order #${order.billNo} (${insertedPayments.map((p) => `${p.method} Rs ${p.amount}`).join(" + ")})`,
+    meta: {
+      billNo: order.billNo,
+      shiftId: shift.id,
+      taxBps: totals.taxBps,
+      taxAmount: totals.taxAmount,
+      promoCode,
+      voucherUsed,
+      tipAmount,
+      payments: insertedPayments.map((p) => ({
+        id: p.id,
+        method: p.method,
+        amount: p.amount,
+      })),
+    },
+  });
+
+  return {
+    order: loadOrderDto(tx, orderId),
+    payments: insertedPayments.map(toOrderPaymentDto),
+    printWarnings: [],
+  };
 }
