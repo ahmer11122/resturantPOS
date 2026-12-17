@@ -10,6 +10,7 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: lan,
   cacheComponents: true,
   partialPrefetching: true,
+  serverExternalPackages: ["better-sqlite3"],
   turbopack: {
     rules: {
       "*.css": {

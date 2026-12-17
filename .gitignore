@@ -46,3 +46,8 @@ next-env.d.ts
 # design previews (local only, not part of the app)
 /src/app/design-preview/
 /public/design-preview/
+
+# sqlite, uploads, and external local backups
+data/*.db*
+data/uploads/
+../pos-backups/
