@@ -8,8 +8,8 @@ export const STOCK_UNIT_SCALE: Record<StandardStockUnit, 1000 | 1> = {
 
 /** Returns integer base-unit scale (`1 kg = 1000 g`, `1 L = 1000 ml`, `1 pcs = 1`). */
 export function getBaseScale(unit: string): 1000 | 1 {
-  const normalized = unit.trim();
-  if (normalized === "kg" || normalized === "L" || normalized === "l") {
+  const normalized = unit.trim().toLowerCase();
+  if (normalized === "kg" || normalized === "l") {
     return 1000;
   }
   return 1;
@@ -18,8 +18,9 @@ export function getBaseScale(unit: string): 1000 | 1 {
 /** Human-readable base unit label for scaled integer storage. */
 export function getBaseUnitLabel(unit: string): string {
   const normalized = unit.trim();
-  if (normalized === "kg") return "g";
-  if (normalized === "L" || normalized === "l") return "ml";
+  const lower = normalized.toLowerCase();
+  if (lower === "kg") return "g";
+  if (lower === "l") return "ml";
   return normalized;
 }
 

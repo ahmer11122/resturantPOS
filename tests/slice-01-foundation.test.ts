@@ -107,10 +107,17 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
       const nextBill = disk.db.transaction((tx) => nextSequence(tx, "bill:gulberg"));
       expect(nextBill).toBe(1053);
 
-      // Guard: backup dir must NOT live inside DB dir
+      // Guard: backup dir must NOT live inside DB dir (including `..`-prefixed folder names)
       await expect(
         createVerifiedBackup(disk.sqlite, {
           backupDir: path.join(disk.dir, "nested-backups"),
+          dbPath: disk.dbPath,
+        }),
+      ).rejects.toThrow(/outside the database directory/i);
+
+      await expect(
+        createVerifiedBackup(disk.sqlite, {
+          backupDir: path.join(disk.dir, "..backups"),
           dbPath: disk.dbPath,
         }),
       ).rejects.toThrow(/outside the database directory/i);
@@ -126,13 +133,23 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
       expect(fs.existsSync(backup.path)).toBe(true);
       expect(backup.sizeBytes).toBeGreaterThan(0);
 
+      // Retention pruning keeps only the newest `keep` snapshots
+      await createVerifiedBackup(disk.sqlite, { backupDir, dbPath: disk.dbPath, keep: 2, reason: "second" });
+      const third = await createVerifiedBackup(disk.sqlite, {
+        backupDir,
+        dbPath: disk.dbPath,
+        keep: 2,
+        reason: "third",
+      });
+      expect(third.pruned).toHaveLength(1);
+
       const health = getBackupHealth(backupDir);
-      expect(health.snapshotCount).toBe(1);
+      expect(health.snapshotCount).toBe(2);
       expect(health.stale).toBe(false);
-      expect(health.latestFile).toBe(backup.filename);
+      expect(health.latestFile).toBe(third.filename);
 
       // Reopen snapshot directly and verify contents
-      const reopened = new Database(backup.path, { readonly: true });
+      const reopened = new Database(third.path, { readonly: true });
       try {
         const integrity = reopened.pragma("integrity_check", { simple: true });
         expect(integrity).toBe("ok");
@@ -144,14 +161,17 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
         reopened.close();
       }
 
-      // Restore into target DB path (even over a corrupt existing file)
+      // Restore into target DB path (even over a corrupt existing file + WAL sidecar)
       fs.writeFileSync(restoredDbPath, "corrupt-data");
-      const restoreRes = restoreBackup(backup.path, restoredDbPath);
+      fs.writeFileSync(`${restoredDbPath}-wal`, "uncheckpointed-wal-bytes");
+      const restoreRes = restoreBackup(third.path, restoredDbPath);
       expect(restoreRes.ok).toBe(true);
       expect(restoreRes.integrity).toBe("ok");
       expect(restoreRes.branchCount).toBe(1);
       expect(restoreRes.preRestoreCopy).not.toBeNull();
       expect(fs.existsSync(restoreRes.preRestoreCopy!)).toBe(true);
+      expect(fs.existsSync(`${restoreRes.preRestoreCopy!}-wal`)).toBe(true);
+      expect(fs.existsSync(`${restoredDbPath}-wal`)).toBe(false);
     } finally {
       disk.cleanup();
     }
@@ -166,6 +186,10 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
     const afterClose = Date.parse("2026-12-17T04:01:00+05:00");
     expect(getBusinessDate(afterClose, "04:00", "Asia/Karachi")).toBe("2026-12-17");
 
+    // Month boundary rollover: 02:00 PKT on March 1 belongs to Feb 28
+    const monthRollover = Date.parse("2026-03-01T02:00:00+05:00");
+    expect(getBusinessDate(monthRollover, "04:00", "Asia/Karachi")).toBe("2026-02-28");
+
     // Plain-JS UUIDv4 must work even without crypto.randomUUID (plain HTTP LAN)
     const generated = new Set<string>();
     for (let i = 0; i < 20; i++) {
@@ -176,8 +200,9 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
     expect(generated.size).toBe(20);
     expect(newId()).toMatch(/^[0-9a-f-]{36}$/);
 
-    // Stock scaled integers
+    // Stock scaled integers (case-insensitive units)
     expect(getBaseScale("kg")).toBe(1000);
+    expect(getBaseScale("KG")).toBe(1000);
     expect(getBaseScale("L")).toBe(1000);
     expect(getBaseScale("pcs")).toBe(1);
     expect(toBaseUnits(1.25, "kg")).toBe(1250);
@@ -269,6 +294,43 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
         expect((err as ApiError).status).toBe(409);
         expect((err as ApiError).code).toBe("IDEMPOTENCY_PAYLOAD_MISMATCH");
       }
+
+      // Date objects must hash distinctly (never collapse to "{}"), and undefined must not throw
+      expect(hashPayload({ at: new Date("2026-12-17T00:00:00Z") })).not.toBe(
+        hashPayload({ at: new Date("2026-12-18T00:00:00Z") }),
+      );
+      expect(hashPayload(undefined)).toMatch(/^[0-9a-f]{64}$/);
+
+      // Rollback on throw: neither sequence increment nor idempotency key is persisted
+      expect(() =>
+        withIdempotency(
+          db,
+          {
+            key: "idem-rollback",
+            branchId: "gulberg",
+            route: "POST /api/orders",
+            requestHash: hashPayload({ attempt: 1 }),
+          },
+          (tx) => {
+            nextSequence(tx, "bill:gulberg");
+            throw new ApiError(409, "ITEM_SOLD_OUT", "Sold out");
+          },
+        ),
+      ).toThrowError(ApiError);
+
+      const afterRollback = withIdempotency(
+        db,
+        {
+          key: "idem-rollback",
+          branchId: "gulberg",
+          route: "POST /api/orders",
+          requestHash: hashPayload({ attempt: 2 }),
+        },
+        (tx) => ({ billNo: nextSequence(tx, "bill:gulberg") }),
+      );
+      expect(afterRollback.status).toBe(201);
+      expect(afterRollback.replayed).toBe(false);
+      expect(afterRollback.body).toEqual({ billNo: 1054 });
     } finally {
       close();
     }
@@ -314,6 +376,32 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
     const crossSiteRes = await handler(crossSiteReq, {});
     expect(crossSiteRes.status).toBe(403);
 
+    // Default port :80 in Host matches Origin without explicit :80
+    expect(() =>
+      verifyLanCsrf(
+        new Request("http://192.168.1.50/api/orders", {
+          method: "POST",
+          headers: {
+            host: "192.168.1.50:80",
+            origin: "http://192.168.1.50",
+          },
+        }),
+      ),
+    ).not.toThrow();
+
+    // Malformed Host with userinfo rejected
+    expect(() =>
+      verifyLanCsrf(
+        new Request("http://192.168.1.50:3000/api/orders", {
+          method: "POST",
+          headers: {
+            host: "evil@192.168.1.50:3000",
+            origin: "http://192.168.1.50:3000",
+          },
+        }),
+      ),
+    ).toThrow(ApiError);
+
     // Mismatched Origin rejected
     expect(() =>
       verifyLanCsrf(
@@ -356,8 +444,8 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
         ok: boolean;
         data: {
           status: string;
-          db: { journalMode: string; synchronous: number; foreignKeys: boolean; branchCount: number };
-          backup: { snapshotCount: number; stale: boolean; warning: string | null };
+          db: Record<string, unknown>;
+          backup: Record<string, unknown>;
         };
       };
 
@@ -367,9 +455,30 @@ describe("SLICE-01 Foundation: DB, WAL, Backup/Restore & Utilities", () => {
       expect(json.data.db.synchronous).toBe(2);
       expect(json.data.db.foreignKeys).toBe(true);
       expect(json.data.db.branchCount).toBe(1);
+      // Do not expose raw host filesystem paths on unauthenticated health checks
+      expect(json.data.db.path).toBeUndefined();
+      expect(json.data.backup.backupDir).toBeUndefined();
+      expect(json.data.backup.latestPath).toBeUndefined();
       expect(json.data.backup.snapshotCount).toBe(0);
       expect(json.data.backup.stale).toBe(true);
       expect(json.data.backup.warning).toMatch(/No verified database backup/i);
+
+      // Pre-migration backup fires when migrating a DB that already contains user tables
+      const existingDir = makeTempDir("pos-premig-db-");
+      const preMigBackupDir = makeTempDir("pos-premig-backups-");
+      const existingDbPath = path.join(existingDir, "pos.db");
+      const legacy = new Database(existingDbPath);
+      try {
+        legacy.exec("CREATE TABLE legacy_note (id INTEGER PRIMARY KEY, body TEXT);");
+        legacy.exec("INSERT INTO legacy_note (body) VALUES ('keep-me');");
+      } finally {
+        legacy.close();
+      }
+      const preMigRes = await migrateDatabase({ dbPath: existingDbPath, backupDir: preMigBackupDir });
+      expect(preMigRes.applied).toBe(true);
+      expect(preMigRes.preBackup).not.toBeNull();
+      expect(fs.existsSync(preMigRes.preBackup!.path)).toBe(true);
+      expect(preMigRes.preBackup!.integrity).toBe("ok");
     } finally {
       closeDb();
       if (prevDbPath === undefined) delete process.env.DB_PATH;
