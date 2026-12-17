@@ -59,7 +59,7 @@ SLICE-01  (Cleanup + cn Fix + Node/TS Check + SQLite WAL Disk Test + Core Tables
 - [x] **SLICE-02**: `slices/SLICE-02-auth-rbac-basic-staff.md`
 - [x] **SLICE-03**: `slices/SLICE-03-settings-menu-recipes.md`
 - [x] **SLICE-04**: `slices/SLICE-04-tables-reservations-orders.md`
-- [ ] **SLICE-05**: `slices/SLICE-05-payments-bills-shifts.md`
+- [x] **SLICE-05**: `slices/SLICE-05-payments-bills-shifts.md`
 - [ ] **SLICE-06**: `slices/SLICE-06-kitchen-sse-printing.md`
 - [ ] **SLICE-07**: `slices/SLICE-07-stock-inventory-suppliers.md`
 - [ ] **SLICE-08**: `slices/SLICE-08-qr-guest-and-offline-queue.md`
