@@ -14,6 +14,7 @@ export class ApiError extends Error {
     public readonly code: string,
     message: string,
     public readonly details?: unknown,
+    public readonly headers?: HeadersInit,
   ) {
     super(message);
     this.name = "ApiError";
@@ -159,7 +160,7 @@ export function withHandler<TContext = unknown>(
       unstable_rethrow(err);
 
       if (err instanceof ApiError) {
-        return fail(err.status, err.code, err.message, err.details);
+        return fail(err.status, err.code, err.message, err.details, err.headers);
       }
       if (err instanceof ZodError) {
         return fail(400, "VALIDATION_ERROR", "Invalid request data", {
