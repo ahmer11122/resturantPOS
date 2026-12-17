@@ -3,6 +3,7 @@
    a backend stores them. */
 
 import { useSyncExternalStore } from "react";
+import { apiPost } from "./api-client";
 import { onStorageKey, readJson, writeJson } from "./persist";
 
 export interface SavedFoodType {
@@ -50,9 +51,30 @@ const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 /** The saved type with this name, if there is one (names are matched ignoring case and spaces). */
 export const foodTypeNamed = (name: string) => read().find((t) => norm(t.name) === norm(name));
 
+export function hydrateFoodTypesFromServer(
+  items: Array<{ id: string; name: string; photoUrl: string; sizes: string[] }>,
+) {
+  write(
+    items.map((t) => ({
+      id: t.id,
+      name: t.name,
+      photo: t.photoUrl || undefined,
+      sizes: t.sizes,
+    })),
+  );
+}
+
 export function addFoodType(t: Omit<SavedFoodType, "id">): SavedFoodType {
   const saved: SavedFoodType = { ...t, name: t.name.trim().replace(/\s+/g, " "), id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}` };
   write([...read(), saved]);
+  if (typeof window !== "undefined") {
+    void apiPost("/api/menu/food-types", {
+      id: saved.id,
+      name: saved.name,
+      photoUrl: saved.photo ?? "",
+      sizes: saved.sizes,
+    }).catch(() => {});
+  }
   return saved;
 }
 

@@ -4,6 +4,7 @@
    straight away. */
 
 import { useSyncExternalStore } from "react";
+import { apiDelete, apiPost } from "./api-client";
 import { COST_RATIO, categories, type BuiltInCategoryId, type CategoryId, type MenuItem } from "./menu-data";
 import { onStorageKey, readJson, writeJson } from "./persist";
 import { FOOD_TYPES, FOOD_TYPE_FOR, PRICING_FOR, templateById, type FoodType, type SizeTemplate } from "./size-templates";
@@ -117,6 +118,44 @@ const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 /** The section already using this name, if any (names are matched ignoring case and spaces). */
 export const sectionNamed = (name: string) => getSections().find((s) => norm(s.label) === norm(name));
 
+export interface ServerMenuSectionSnapshot {
+  id: string;
+  label: string;
+  emoji: string;
+  photoUrl: string;
+  tint: string;
+  foodType: string;
+  defaultStation: Station;
+  costRatio: number;
+  note: string;
+  sortOrder: number;
+  isCustom: boolean;
+}
+
+/** Hydrates sections and their persisted sort order from `GET /api/menu`. */
+export function hydrateSectionsFromServer(sections: ServerMenuSectionSnapshot[]) {
+  if (!sections.length) return;
+  loaded = true;
+  const sorted = [...sections].sort((a, b) => a.sortOrder - b.sortOrder);
+  order = sorted.map((s) => s.id);
+  custom = sorted
+    .filter((s) => s.isCustom)
+    .map((s) => ({
+      id: s.id,
+      label: s.label,
+      emoji: s.emoji,
+      photo: s.photoUrl || undefined,
+      tint: s.tint || undefined,
+      foodType: (s.foodType as FoodType) || "desi",
+      station: s.defaultStation,
+      costRatio: s.costRatio,
+      note: s.note || undefined,
+      custom: true,
+    }));
+  writeJson(ORDER_KEY, order);
+  emit();
+}
+
 /** Add a section and return it. The id is made from the name and kept unique. */
 export function addSection(s: Omit<MenuSection, "id" | "custom">): MenuSection {
   load();
@@ -126,6 +165,20 @@ export function addSection(s: Omit<MenuSection, "id" | "custom">): MenuSection {
   const section: MenuSection = { ...s, label: s.label.trim().replace(/\s+/g, " "), id, custom: true };
   custom = [...custom, section];
   emit();
+  if (typeof window !== "undefined") {
+    void apiPost("/api/menu/sections", {
+      id: section.id,
+      label: section.label,
+      emoji: section.emoji,
+      photoUrl: section.photo ?? "",
+      tint: section.tint ?? "",
+      foodType: section.foodType,
+      defaultStation: section.station,
+      costRatio: section.costRatio,
+      note: section.note ?? "",
+      isCustom: true,
+    }).catch(() => {});
+  }
   return section;
 }
 
@@ -133,6 +186,9 @@ export function removeSection(id: CategoryId) {
   load();
   custom = custom.filter((s) => s.id !== id);
   emit();
+  if (typeof window !== "undefined") {
+    void apiDelete(`/api/menu/sections/${encodeURIComponent(id)}`).catch(() => {});
+  }
 }
 
 /** Two categories trade places. The new order is saved and shows on every screen. */
@@ -146,6 +202,9 @@ export function swapSections(a: CategoryId, b: CategoryId) {
   order = ids;
   writeJson(ORDER_KEY, order);
   emit();
+  if (typeof window !== "undefined") {
+    void apiPost("/api/menu/sections/reorder", { orderedIds: ids }).catch(() => {});
+  }
 }
 
 export const getSections = () => {

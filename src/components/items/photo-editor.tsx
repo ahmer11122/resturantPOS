@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Crop, FlipHorizontal2, Minus, Plus, RotateCcw, RotateCw, SlidersHorizontal, Undo2, X } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { uploadResizedImage } from "@/lib/image-resize";
+import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 /* Photo editor for a dish photo (and, with `round`, a category's circular button photo), opened right after a photo is picked (and again from "Crop &
@@ -320,8 +322,13 @@ function Editor({ src, initial, round, onCancel, onApply }: { src: string; initi
   const apply = async () => {
     setSaving(true);
     try {
-      onApply(await renderEdit(src, e, round ? OUT_ROUND_SIDE : OUT_LONG_SIDE), e);
-    } catch {
+      const rendered = await renderEdit(src, e, round ? OUT_ROUND_SIDE : OUT_LONG_SIDE);
+      const uploadedUrl = await uploadResizedImage(rendered);
+      onApply(uploadedUrl, e);
+    } catch (err) {
+      toast.error("Could not upload photo", {
+        description: err instanceof Error ? err.message : "Please try again.",
+      });
       setSaving(false);
     }
   };

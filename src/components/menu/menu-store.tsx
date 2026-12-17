@@ -1,9 +1,14 @@
 "use client";
 
-import { createContext, useCallback, useContext, useSyncExternalStore, type ReactNode } from "react";
-import { onStorageKey, readJson, writeJson } from "@/lib/persist";
-import { costRatioOf } from "@/lib/menu-sections";
-import { menu as seed, type CategoryId, type MenuItem } from "@/lib/menu-data";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api-client";
+import { hydrateFoodTypesFromServer } from "@/lib/custom-food-types";
+import { getCustomPhoto, setCustomPhoto } from "@/lib/custom-photos";
+import { menu as seed, type CategoryId, type DealPart, type MenuItem, type ModifierGroup, type Variant } from "@/lib/menu-data";
+import { costRatioOf, hydrateSectionsFromServer, type ServerMenuSectionSnapshot } from "@/lib/menu-sections";
+import { useSession } from "@/lib/session";
+import { toast } from "@/lib/toast";
 
 const round10 = (n: number) => Math.round(n / 10) * 10;
 
@@ -42,104 +47,267 @@ interface MenuState {
   restore: (removed: Removed[]) => void;
   toggleSoldOut: (id: string) => void;
   togglePopular: (id: string) => void;
-  /** raise (or lower) every price in a category by a percentage, rounded to Rs 10 */
+  /** raise (or lower) every price in a category by a percentage, rounded to Rs 5 / Rs 10 */
   adjustPrices: (category: CategoryId | "all", pct: number) => number;
 }
 
+interface ServerMenuItem {
+  id: string;
+  sectionId: string;
+  name: string;
+  emoji: string;
+  description: string;
+  imageUrl: string;
+  basePrice: number;
+  costPrice: number;
+  station: MenuItem["station"];
+  popular: boolean;
+  soldOut: boolean;
+  isDeal: boolean;
+  variants: Variant[];
+  modifiers: ModifierGroup[];
+  dealParts: DealPart[];
+}
+
+interface ServerMenuResponse {
+  sections: ServerMenuSectionSnapshot[];
+  items: ServerMenuItem[];
+  foodTypes: Array<{ id: string; name: string; photoUrl: string; sizes: string[] }>;
+}
+
 const Ctx = createContext<MenuState | null>(null);
-
-/* The menu lives in one store shared by every screen (Items, the order screen, Menu) and is kept
-   in the browser, so a dish added on Items is on the order screen straight away and stays there
-   after a reload. Server renders and hydration start from the demo menu. */
-const KEY = "spice-route:menu:v1";
-// fill in estimated costs once so margins stay stable after price changes
+const MENU_QUERY_KEY = ["menu"] as const;
 const SEED: MenuItem[] = seed.map((i) => ({ ...i, cost: costOf(i) }));
-let current: MenuItem[] | null = null;
-const subs = new Set<() => void>();
 
-function read(): MenuItem[] {
-  if (current) return current;
-  if (typeof window === "undefined") return SEED;
-  const saved = readJson<MenuItem[]>(KEY);
-  current = Array.isArray(saved) ? saved : SEED;
-  return current;
+function fromServerItem(s: ServerMenuItem): MenuItem {
+  return {
+    id: s.id,
+    name: s.name,
+    category: s.sectionId,
+    emoji: s.emoji,
+    description: s.description || undefined,
+    price: s.basePrice,
+    cost: s.costPrice,
+    station: s.station,
+    popular: s.popular || undefined,
+    soldOut: s.soldOut || undefined,
+    variants: s.variants.length ? s.variants : undefined,
+    modifiers: s.modifiers.length ? s.modifiers : undefined,
+    deal: s.dealParts.length ? s.dealParts : undefined,
+  };
 }
 
-function update(fn: (l: MenuItem[]) => MenuItem[]) {
-  current = fn(read());
-  writeJson(KEY, current);
-  subs.forEach((s) => s());
-}
-
-function subscribe(cb: () => void) {
-  subs.add(cb);
-  // another tab saved a change: pick it up
-  const off = onStorageKey(KEY, () => {
-    current = null;
-    cb();
-  });
-  return () => {
-    subs.delete(cb);
-    off();
+function toServerItemPayload(item: MenuItem) {
+  const imageUrl = getCustomPhoto(item.id) ?? "";
+  return {
+    id: item.id,
+    sectionId: item.category,
+    name: item.name,
+    emoji: item.emoji,
+    description: item.description ?? "",
+    imageUrl,
+    basePrice: Math.round(item.price),
+    costPrice: item.cost !== undefined ? Math.round(item.cost) : undefined,
+    station: item.station,
+    popular: Boolean(item.popular),
+    soldOut: Boolean(item.soldOut),
+    isDeal: Boolean(item.deal?.length),
+    variants: item.variants ?? [],
+    modifiers: item.modifiers ?? [],
+    dealParts: item.deal ?? [],
   };
 }
 
 export function MenuProvider({ children }: { children: ReactNode }) {
-  const items = useSyncExternalStore(subscribe, read, () => SEED);
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const enabled = Boolean(session && !session.locked);
+
+  const query = useQuery({
+    queryKey: MENU_QUERY_KEY,
+    queryFn: () => apiGet<ServerMenuResponse>("/api/menu"),
+    enabled,
+    staleTime: 30_000,
+  });
+
+  useEffect(() => {
+    if (!query.data) return;
+    hydrateSectionsFromServer(query.data.sections);
+    hydrateFoodTypesFromServer(query.data.foodTypes);
+    for (const s of query.data.items) {
+      if (s.imageUrl && s.imageUrl.startsWith("/api/uploads/")) {
+        setCustomPhoto(s.id, s.imageUrl);
+      }
+    }
+  }, [query.data]);
+
+  const items = useMemo<MenuItem[]>(
+    () => (query.data ? query.data.items.map(fromServerItem) : SEED),
+    [query.data],
+  );
+
+  const itemsRef = useRef(items);
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  const updateCache = useCallback(
+    (updater: (prev: ServerMenuItem[]) => ServerMenuItem[]) => {
+      queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, (prev) =>
+        prev ? { ...prev, items: updater(prev.items) } : prev,
+      );
+    },
+    [queryClient],
+  );
+
+  const invalidate = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: MENU_QUERY_KEY });
+  }, [queryClient]);
 
   const save = useCallback(
-    (item: MenuItem) =>
-      update((l) => {
-        // keep `price` in step with the default variant so "from" prices and margins stay right
-        const fixed = item.variants?.length ? { ...item, price: Math.min(...item.variants.map((v) => v.price)) } : { ...item, variants: undefined };
-        // an edited item stays where it is; a new one goes first, so it shows up at the top of All menu and of its category
-        return l.some((x) => x.id === item.id) ? l.map((x) => (x.id === item.id ? fixed : x)) : [fixed, ...l];
-      }),
-    [],
+    (item: MenuItem) => {
+      const fixed: MenuItem = item.variants?.length
+        ? { ...item, price: Math.min(...item.variants.map((v) => v.price)) }
+        : { ...item, variants: undefined };
+
+      const exists = itemsRef.current.some((x) => x.id === fixed.id);
+      const payload = toServerItemPayload(fixed);
+
+      const optimistic: ServerMenuItem = {
+        id: payload.id,
+        sectionId: payload.sectionId,
+        name: payload.name,
+        emoji: payload.emoji,
+        description: payload.description,
+        imageUrl: payload.imageUrl,
+        basePrice: payload.basePrice,
+        costPrice: payload.costPrice ?? costOf(fixed),
+        station: payload.station,
+        popular: payload.popular,
+        soldOut: payload.soldOut,
+        isDeal: payload.isDeal,
+        variants: payload.variants,
+        modifiers: payload.modifiers,
+        dealParts: payload.dealParts,
+      };
+
+      updateCache((prev) =>
+        prev.some((x) => x.id === optimistic.id)
+          ? prev.map((x) => (x.id === optimistic.id ? optimistic : x))
+          : [optimistic, ...prev],
+      );
+
+      const req = exists
+        ? apiPatch(`/api/menu/items/${encodeURIComponent(fixed.id)}`, payload)
+        : apiPost("/api/menu/items", payload);
+
+      void req
+        .then(() => invalidate())
+        .catch((err) => {
+          toast.error("Could not save menu item", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
+    },
+    [updateCache, invalidate],
   );
-  const remove = useCallback((id: string) => update((l) => l.filter((x) => x.id !== id)), []);
+
+  const remove = useCallback(
+    (id: string) => {
+      updateCache((prev) => prev.filter((x) => x.id !== id));
+      void apiDelete(`/api/menu/items/${encodeURIComponent(id)}`)
+        .then(() => invalidate())
+        .catch((err) => {
+          toast.error("Could not delete menu item", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
+    },
+    [updateCache, invalidate],
+  );
+
   const removeMany = useCallback(
     (ids: string[]) => {
       const gone = new Set(ids);
-      const removed = items.flatMap((item, index) => (gone.has(item.id) ? [{ item, index }] : []));
-      update((l) => l.filter((x) => !gone.has(x.id)));
+      const removed = itemsRef.current.flatMap((item, index) => (gone.has(item.id) ? [{ item, index }] : []));
+      updateCache((prev) => prev.filter((x) => !gone.has(x.id)));
+      void Promise.all(ids.map((id) => apiDelete(`/api/menu/items/${encodeURIComponent(id)}`)))
+        .then(() => invalidate())
+        .catch((err) => {
+          toast.error("Could not delete selected items", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
       return removed;
     },
-    [items],
+    [updateCache, invalidate],
   );
+
   const restore = useCallback(
-    (removed: Removed[]) =>
-      update((l) => {
-        const next = l.filter((x) => !removed.some((r) => r.item.id === x.id));
-        // original places, lowest first, so each insert lands where it was
-        [...removed].sort((a, b) => a.index - b.index).forEach((r) => next.splice(Math.min(r.index, next.length), 0, r.item));
-        return next;
-      }),
-    [],
+    (removed: Removed[]) => {
+      const ordered = [...removed].sort((a, b) => a.index - b.index);
+      void Promise.all(ordered.map((r) => apiPost("/api/menu/items", toServerItemPayload(r.item))))
+        .then(() => invalidate())
+        .catch(() => invalidate());
+    },
+    [invalidate],
   );
-  const toggleSoldOut = useCallback((id: string) => update((l) => l.map((x) => (x.id === id ? { ...x, soldOut: !x.soldOut } : x))), []);
-  const togglePopular = useCallback((id: string) => update((l) => l.map((x) => (x.id === id ? { ...x, popular: !x.popular } : x))), []);
+
+  const toggleSoldOut = useCallback(
+    (id: string) => {
+      const curr = itemsRef.current.find((x) => x.id === id);
+      const next = curr ? !curr.soldOut : true;
+      updateCache((prev) => prev.map((x) => (x.id === id ? { ...x, soldOut: next } : x)));
+      void apiPatch(`/api/menu/items/${encodeURIComponent(id)}/sold-out`, { soldOut: next })
+        .then(() => invalidate())
+        .catch((err) => {
+          toast.error("Could not update availability", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
+    },
+    [updateCache, invalidate],
+  );
+
+  const togglePopular = useCallback(
+    (id: string) => {
+      const curr = itemsRef.current.find((x) => x.id === id);
+      const next = curr ? !curr.popular : true;
+      updateCache((prev) => prev.map((x) => (x.id === id ? { ...x, popular: next } : x)));
+      void apiPatch(`/api/menu/items/${encodeURIComponent(id)}`, { popular: next })
+        .then(() => invalidate())
+        .catch((err) => {
+          toast.error("Could not update item", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
+    },
+    [updateCache, invalidate],
+  );
 
   const adjustPrices = useCallback(
     (category: CategoryId | "all", pct: number) => {
-      const hit = items.filter((i) => category === "all" || i.category === category);
-      update((l) =>
-        l.map((i) =>
-          category !== "all" && i.category !== category
-            ? i
-            : {
-                ...i,
-                price: adjustedPrice(i.price, pct),
-                variants: i.variants?.map((v) => ({ ...v, price: adjustedPrice(v.price, pct) })),
-              },
-        ),
+      const hit = itemsRef.current.filter((i) => category === "all" || i.category === category);
+      updateCache((prev) =>
+        prev.map((i) => {
+          if (category !== "all" && i.sectionId !== category) return i;
+          const variants = i.variants.map((v) => ({ ...v, price: adjustedPrice(v.price, pct) }));
+          const basePrice = variants.length ? Math.min(...variants.map((v) => v.price)) : adjustedPrice(i.basePrice, pct);
+          return { ...i, basePrice, variants };
+        }),
       );
+      void apiPost("/api/menu/items/bulk-price", { sectionId: category, pct })
+        .then(() => invalidate())
+        .catch((err) => {
+          toast.error("Could not adjust prices", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
       return hit.length;
     },
-    [items],
+    [updateCache, invalidate],
   );
 
-  return <Ctx.Provider value={{ items, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices }}>{children}</Ctx.Provider>;
+  const value = useMemo<MenuState>(
+    () => ({ items, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices }),
+    [items, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices],
+  );
+
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
 export function useMenu() {

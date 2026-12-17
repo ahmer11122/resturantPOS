@@ -2,6 +2,7 @@
    backend. They are live: every screen reads them through useSettings() (lib/use-settings), so a change made
    in Settings shows on the POS, kitchen, bills and tables at once, in this tab and in any other open tab. */
 
+import { apiPatch } from "./api-client";
 import { CHARGES } from "./menu-data";
 
 export type Channel = "app" | "wa" | "email";
@@ -331,7 +332,207 @@ export function subscribeSettings(fn: () => void) {
   };
 }
 
-/** Save and put into force everywhere at once. */
+export interface ServerSettingsSnapshot {
+  branchId: string;
+  restaurantName: string;
+  legalName: string;
+  phone: string;
+  email: string;
+  ntn: string;
+  praNo: string;
+  logoUrl: string;
+  dayClosesAt: string;
+  deductOn: "sent" | "paid";
+  taxAuthority: string;
+  taxCashBps: number;
+  taxCardBps: number;
+  taxInclusive: boolean;
+  serviceEnabled: boolean;
+  serviceRateBps: number;
+  serviceOn: OrderKind[];
+  deliveryFee: number;
+  freeDeliveryAbove: number;
+  packagingEnabled: boolean;
+  packagingFee: number;
+  roundMode: "off" | "1" | "5" | "10";
+  receiptConfig: Record<string, unknown>;
+  securityConfig: Record<string, unknown>;
+  prefs: Record<string, unknown>;
+  branch?: {
+    id: string;
+    name: string;
+    address: string;
+    phone: string;
+    opensAt: string;
+    closesAt: string;
+    isOpen: boolean;
+  };
+}
+
+let activeServerBranchId: string | null = null;
+
+function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): Settings {
+  const rc = dto.receiptConfig ?? {};
+  const sc = dto.securityConfig ?? {};
+  const pf = dto.prefs ?? {};
+  const idleMins = typeof sc.idleLockMins === "number" ? sc.idleLockMins : Number(base.autoLock) || 5;
+  const autoLock: Settings["autoLock"] =
+    idleMins <= 0 ? "off" : idleMins <= 1 ? "1" : idleMins <= 5 ? "5" : "15";
+
+  const branches = { ...base.branches };
+  if (dto.branch && dto.branch.id in branches) {
+    const bid = dto.branch.id as BranchId;
+    branches[bid] = {
+      address: dto.branch.address,
+      phone: dto.branch.phone,
+      opens: dto.branch.opensAt,
+      closes: dto.branch.closesAt,
+      open: dto.branch.isOpen,
+    };
+  }
+
+  return {
+    ...base,
+    name: dto.restaurantName || base.name,
+    legalName: dto.legalName ?? base.legalName,
+    phone: dto.phone ?? base.phone,
+    email: dto.email ?? base.email,
+    ntn: dto.ntn ?? base.ntn,
+    praNo: dto.praNo ?? base.praNo,
+    logo: dto.logoUrl ?? base.logo,
+    dayCloses: dto.dayClosesAt || base.dayCloses,
+    deductOn: dto.deductOn ?? base.deductOn,
+    authority: dto.taxAuthority || base.authority,
+    taxCash: dto.taxCashBps / 100,
+    taxCard: dto.taxCardBps / 100,
+    inclusive: dto.taxInclusive,
+    service: dto.serviceEnabled,
+    serviceRate: dto.serviceRateBps / 100,
+    serviceOn: dto.serviceOn.length ? dto.serviceOn : base.serviceOn,
+    deliveryFee: dto.deliveryFee,
+    freeAbove: dto.freeDeliveryAbove,
+    packaging: dto.packagingEnabled,
+    packagingFee: dto.packagingFee,
+    round: dto.roundMode,
+    branches,
+    receiptName: typeof rc.receiptName === "string" ? rc.receiptName : base.receiptName,
+    paper: rc.paper === "58" || rc.paper === "80" ? rc.paper : base.paper,
+    copies: typeof rc.copies === "number" ? rc.copies : base.copies,
+    autoPrint: typeof rc.autoPrint === "boolean" ? rc.autoPrint : base.autoPrint,
+    showAddress: typeof rc.showAddress === "boolean" ? rc.showAddress : base.showAddress,
+    showNtn: typeof rc.showNtn === "boolean" ? rc.showNtn : base.showNtn,
+    showWaiter: typeof rc.showWaiter === "boolean" ? rc.showWaiter : base.showWaiter,
+    showNotes: typeof rc.showNotes === "boolean" ? rc.showNotes : base.showNotes,
+    showTaxBreak: typeof rc.showTaxBreak === "boolean" ? rc.showTaxBreak : base.showTaxBreak,
+    showQr: typeof rc.showQr === "boolean" ? rc.showQr : base.showQr,
+    footer: typeof rc.footer === "string" ? rc.footer : base.footer,
+    footerLang: rc.footerLang === "en" || rc.footerLang === "ur" || rc.footerLang === "both" ? rc.footerLang : base.footerLang,
+    discountMax: typeof sc.maxCashierDiscountPct === "number" ? sc.maxCashierDiscountPct : base.discountMax,
+    pinVoids: typeof sc.pinVoids === "boolean" ? sc.pinVoids : base.pinVoids,
+    voidLimit: typeof sc.voidLimit === "number" ? sc.voidLimit : base.voidLimit,
+    refundsNeedManager: typeof sc.refundsNeedManager === "boolean" ? sc.refundsNeedManager : base.refundsNeedManager,
+    drawerNeedsPin: typeof sc.drawerNeedsPin === "boolean" ? sc.drawerNeedsPin : base.drawerNeedsPin,
+    reprintNeedsPin: typeof sc.reprintNeedsPin === "boolean" ? sc.reprintNeedsPin : base.reprintNeedsPin,
+    autoLock,
+    pinLength: sc.pinLength === 6 ? "6" : sc.pinLength === 4 ? "4" : base.pinLength,
+    maskPhones: typeof sc.maskPhones === "boolean" ? sc.maskPhones : base.maskPhones,
+    ownerTwoStep: typeof sc.ownerTwoStep === "boolean" ? sc.ownerTwoStep : base.ownerTwoStep,
+    openPrice: typeof pf.openPrice === "boolean" ? pf.openPrice : base.openPrice,
+    orderPrefix: typeof pf.orderPrefix === "string" ? pf.orderPrefix : base.orderPrefix,
+    billPrefix: typeof pf.billPrefix === "string" ? pf.billPrefix : base.billPrefix,
+    methods: pf.methods && typeof pf.methods === "object" ? { ...base.methods, ...(pf.methods as Partial<Settings["methods"]>) } : base.methods,
+    kdsTarget: typeof pf.kdsTarget === "number" ? pf.kdsTarget : base.kdsTarget,
+    kdsWarn: typeof pf.kdsWarn === "number" ? pf.kdsWarn : base.kdsWarn,
+    kotPerStation: typeof pf.kotPerStation === "boolean" ? pf.kotPerStation : base.kotPerStation,
+    ticketSound: pf.ticketSound === "chime" || pf.ticketSound === "bell" || pf.ticketSound === "off" ? pf.ticketSound : base.ticketSound,
+    language: pf.language === "en" || pf.language === "ur" ? pf.language : base.language,
+    paidBreaks: typeof pf.paidBreaks === "boolean" ? pf.paidBreaks : base.paidBreaks,
+    autoClockOut: typeof pf.autoClockOut === "string" ? pf.autoClockOut : base.autoClockOut,
+    soldOut: pf.soldOut === "hide" || pf.soldOut === "grey" ? pf.soldOut : base.soldOut,
+    notify: pf.notify && typeof pf.notify === "object" ? { ...base.notify, ...(pf.notify as Partial<Settings["notify"]>) } : base.notify,
+  };
+}
+
+function toServerSettingsPatch(s: Settings) {
+  return {
+    restaurantName: s.name || "Spice Route",
+    legalName: s.legalName,
+    phone: s.phone,
+    email: s.email,
+    ntn: s.ntn,
+    praNo: s.praNo,
+    logoUrl: s.logo,
+    dayClosesAt: s.dayCloses,
+    deductOn: s.deductOn,
+    taxAuthority: s.authority,
+    taxCashBps: Math.round(s.taxCash * 100),
+    taxCardBps: Math.round(s.taxCard * 100),
+    taxInclusive: s.inclusive,
+    serviceEnabled: s.service,
+    serviceRateBps: Math.round(s.serviceRate * 100),
+    serviceOn: s.serviceOn,
+    deliveryFee: Math.round(s.deliveryFee),
+    freeDeliveryAbove: Math.round(s.freeAbove),
+    packagingEnabled: s.packaging,
+    packagingFee: Math.round(s.packagingFee),
+    roundMode: s.round,
+    receiptConfig: {
+      receiptName: s.receiptName,
+      paper: s.paper,
+      copies: s.copies,
+      autoPrint: s.autoPrint,
+      showAddress: s.showAddress,
+      showNtn: s.showNtn,
+      showWaiter: s.showWaiter,
+      showNotes: s.showNotes,
+      showTaxBreak: s.showTaxBreak,
+      showQr: s.showQr,
+      footer: s.footer,
+      footerLang: s.footerLang,
+    },
+    securityConfig: {
+      maxCashierDiscountPct: s.discountMax,
+      pinVoids: s.pinVoids,
+      voidLimit: Math.round(s.voidLimit),
+      refundsNeedManager: s.refundsNeedManager,
+      drawerNeedsPin: s.drawerNeedsPin,
+      reprintNeedsPin: s.reprintNeedsPin,
+      idleLockMins: s.autoLock === "off" ? 0 : Number(s.autoLock),
+      pinLength: s.pinLength === "6" ? 6 : 4,
+      maskPhones: s.maskPhones,
+      ownerTwoStep: s.ownerTwoStep,
+    },
+    prefs: {
+      openPrice: s.openPrice,
+      orderPrefix: s.orderPrefix,
+      billPrefix: s.billPrefix,
+      methods: s.methods,
+      kdsTarget: s.kdsTarget,
+      kdsWarn: s.kdsWarn,
+      kotPerStation: s.kotPerStation,
+      ticketSound: s.ticketSound,
+      language: s.language,
+      paidBreaks: s.paidBreaks,
+      autoClockOut: s.autoClockOut,
+      soldOut: s.soldOut,
+      notify: s.notify,
+    },
+  };
+}
+
+/** Hydrates the reactive settings store from `GET /api/settings` (called by `<AppProviders />`). */
+export function hydrateSettingsFromServer(dto: ServerSettingsSnapshot) {
+  activeServerBranchId = dto.branchId;
+  const merged = mergeServerIntoSettings(getSettings(), dto);
+  try {
+    localStorage.setItem(KEY, JSON.stringify(merged));
+  } catch {}
+  current = merged;
+  applyCharges(merged);
+  notify();
+}
+
+/** Save locally immediately and persist to `PATCH /api/settings` (+ active branch if present). */
 export function saveSettings(s: Settings) {
   try {
     localStorage.setItem(KEY, JSON.stringify(s));
@@ -339,6 +540,27 @@ export function saveSettings(s: Settings) {
   current = s;
   applyCharges(s);
   notify();
+
+  if (typeof window !== "undefined") {
+    void apiPatch<ServerSettingsSnapshot>("/api/settings", toServerSettingsPatch(s))
+      .then((dto) => {
+        activeServerBranchId = dto.branchId;
+      })
+      .catch(() => {
+        // Non-manager or unauthenticated contexts keep local preview without crashing UI
+      });
+
+    if (activeServerBranchId && activeServerBranchId in s.branches) {
+      const b = s.branches[activeServerBranchId as BranchId];
+      void apiPatch(`/api/branches/${activeServerBranchId}`, {
+        address: b.address,
+        phone: b.phone,
+        opensAt: b.opens,
+        closesAt: b.closes,
+        isOpen: b.open,
+      }).catch(() => {});
+    }
+  }
 }
 
 /** Change a few settings from anywhere in the POS (the same as editing them in Settings). */
