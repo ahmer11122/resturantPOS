@@ -41,10 +41,51 @@ export function restoreBackup(
 
   fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
 
+  // Stage and verify the restored copy in the target directory before touching the live DB.
+  const stagedPath = `${resolvedTarget}.restoring-${Date.now()}-${process.pid}`;
+  let branchCount = 0;
+  try {
+    fs.copyFileSync(resolvedBackup, stagedPath);
+    const stagedDb = new Database(stagedPath);
+    try {
+      applyPragmas(stagedDb);
+      const check = stagedDb.pragma("integrity_check") as Array<{ integrity_check: string }>;
+      if (check.length !== 1 || check[0]?.integrity_check !== "ok") {
+        throw new Error(`Restored database failed integrity_check at ${stagedPath}`);
+      }
+      const row = stagedDb.prepare("SELECT COUNT(*) AS count FROM branches").get() as { count: number };
+      branchCount = row.count;
+      stagedDb.pragma("wal_checkpoint(TRUNCATE)");
+    } finally {
+      stagedDb.close();
+    }
+    for (const sidecar of [`${stagedPath}-wal`, `${stagedPath}-shm`]) {
+      if (fs.existsSync(sidecar)) {
+        fs.unlinkSync(sidecar);
+      }
+    }
+  } catch (err) {
+    for (const f of [stagedPath, `${stagedPath}-wal`, `${stagedPath}-shm`]) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // Best-effort cleanup of staged restore artifact
+      }
+    }
+    throw err;
+  }
+
+  // Preserve the previous DB along with any uncheckpointed WAL/SHM sidecars before swapping.
   let preRestoreCopy: string | null = null;
   if (fs.existsSync(resolvedTarget)) {
     preRestoreCopy = `${resolvedTarget}.pre-restore-${Date.now()}`;
     fs.copyFileSync(resolvedTarget, preRestoreCopy);
+    for (const ext of ["-wal", "-shm"]) {
+      const srcSidecar = `${resolvedTarget}${ext}`;
+      if (fs.existsSync(srcSidecar)) {
+        fs.copyFileSync(srcSidecar, `${preRestoreCopy}${ext}`);
+      }
+    }
   }
 
   for (const sidecar of [`${resolvedTarget}-wal`, `${resolvedTarget}-shm`]) {
@@ -53,28 +94,17 @@ export function restoreBackup(
     }
   }
 
-  fs.copyFileSync(resolvedBackup, resolvedTarget);
+  fs.renameSync(stagedPath, resolvedTarget);
 
-  const restoredDb = new Database(resolvedTarget);
-  try {
-    applyPragmas(restoredDb);
-    const check = restoredDb.pragma("integrity_check") as Array<{ integrity_check: string }>;
-    if (check.length !== 1 || check[0]?.integrity_check !== "ok") {
-      throw new Error(`Restored database failed integrity_check at ${resolvedTarget}`);
-    }
-    const row = restoredDb.prepare("SELECT COUNT(*) AS count FROM branches").get() as { count: number };
-    return {
-      ok: true,
-      backupPath: resolvedBackup,
-      targetDbPath: resolvedTarget,
-      preRestoreCopy,
-      integrity: "ok",
-      tables: verified.tables,
-      branchCount: row.count,
-    };
-  } finally {
-    restoredDb.close();
-  }
+  return {
+    ok: true,
+    backupPath: resolvedBackup,
+    targetDbPath: resolvedTarget,
+    preRestoreCopy,
+    integrity: "ok",
+    tables: verified.tables,
+    branchCount,
+  };
 }
 
 const isMain =
@@ -92,9 +122,10 @@ if (isMain) {
       throw new Error(`No backup snapshots found in ${getDefaultBackupDir()}`);
     }
 
+    console.log("Reminder: Stop the POS server before running db:restore.");
     const res = restoreBackup(backupPath);
     console.log(
-      `Restored ${res.backupPath} -> ${res.targetDbPath} (integrity=${res.integrity}, branches=${res.branchCount})`,
+      `Restored ${res.backupPath} -> ${res.targetDbPath} (integrity=${res.integrity}, branches=${res.branchCount}${res.preRestoreCopy ? `, previous=${res.preRestoreCopy}` : ""})`,
     );
   } catch (err) {
     console.error("Database restore failed:", err);

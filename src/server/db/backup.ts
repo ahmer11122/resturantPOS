@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -37,7 +38,8 @@ function assertBackupOutsideDbDir(dbPath: string, backupDir: string): void {
   const resolvedBackup = path.resolve(backupDir);
   const resolvedDbDir = path.resolve(path.dirname(dbPath));
   const rel = path.relative(resolvedDbDir, resolvedBackup);
-  if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+  const isOutside = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (rel === "" || !isOutside) {
     throw new Error(
       `Backup directory "${resolvedBackup}" must be outside the database directory "${resolvedDbDir}"`,
     );
@@ -73,7 +75,7 @@ function listBackupFiles(backupDir: string): Array<{ name: string; fullPath: str
       const stat = fs.statSync(fullPath);
       return { name, fullPath, mtimeMs: stat.mtimeMs };
     })
-    .sort((a, b) => b.name.localeCompare(a.name) || b.mtimeMs - a.mtimeMs);
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || (b.name > a.name ? 1 : b.name < a.name ? -1 : 0));
 }
 
 export function pruneBackups(backupDir: string, keep = DEFAULT_KEEP_COUNT): string[] {
@@ -89,8 +91,56 @@ export function pruneBackups(backupDir: string, keep = DEFAULT_KEEP_COUNT): stri
 
 function buildBackupFilename(reason?: string): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const rand = randomBytes(2).toString("hex");
   const suffix = reason ? `-${reason.replace(/[^a-zA-Z0-9_-]/g, "")}` : "";
-  return `pos-backup-${stamp}${suffix}.db`;
+  return `pos-backup-${stamp}-${rand}${suffix}.db`;
+}
+
+function prepareBackupTarget(
+  sqlite: Database.Database,
+  opts: { backupDir?: string; dbPath?: string; reason?: string },
+): { backupDir: string; filename: string; destPath: string } {
+  const backupDir = opts.backupDir
+    ? path.resolve(/*turbopackIgnore: true*/ opts.backupDir)
+    : getDefaultBackupDir();
+  const sourceDbPath = opts.dbPath ?? sqlite.name;
+  assertBackupOutsideDbDir(sourceDbPath, backupDir);
+  fs.mkdirSync(backupDir, { recursive: true });
+
+  const filename = buildBackupFilename(opts.reason);
+  const destPath = path.join(backupDir, filename);
+  return { backupDir, filename, destPath };
+}
+
+function finalizeBackup(
+  backupDir: string,
+  filename: string,
+  destPath: string,
+  keep = DEFAULT_KEEP_COUNT,
+): BackupResult {
+  try {
+    verifySqliteFile(destPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(destPath);
+    } catch {
+      // Best-effort cleanup of corrupt snapshot
+    }
+    throw err;
+  }
+
+  const sizeBytes = fs.statSync(destPath).size;
+  const pruned = pruneBackups(backupDir, keep);
+
+  return {
+    ok: true,
+    path: destPath,
+    filename,
+    sizeBytes,
+    integrity: "ok",
+    createdAt: Date.now(),
+    pruned,
+  };
 }
 
 /**
@@ -101,40 +151,9 @@ export async function createVerifiedBackup(
   sqlite: Database.Database,
   opts: { backupDir?: string; dbPath?: string; keep?: number; reason?: string } = {},
 ): Promise<BackupResult> {
-  const backupDir = opts.backupDir
-    ? path.resolve(/*turbopackIgnore: true*/ opts.backupDir)
-    : getDefaultBackupDir();
-  const sourceDbPath = opts.dbPath ?? sqlite.name;
-  assertBackupOutsideDbDir(sourceDbPath, backupDir);
-  fs.mkdirSync(backupDir, { recursive: true });
-
-  const filename = buildBackupFilename(opts.reason);
-  const destPath = path.join(backupDir, filename);
-
+  const { backupDir, filename, destPath } = prepareBackupTarget(sqlite, opts);
   await sqlite.backup(destPath);
-  try {
-    verifySqliteFile(destPath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(destPath);
-    } catch {
-      // Best-effort cleanup of corrupt snapshot
-    }
-    throw err;
-  }
-
-  const sizeBytes = fs.statSync(destPath).size;
-  const pruned = pruneBackups(backupDir, opts.keep ?? DEFAULT_KEEP_COUNT);
-
-  return {
-    ok: true,
-    path: destPath,
-    filename,
-    sizeBytes,
-    integrity: "ok",
-    createdAt: Date.now(),
-    pruned,
-  };
+  return finalizeBackup(backupDir, filename, destPath, opts.keep);
 }
 
 /**
@@ -144,41 +163,13 @@ export function createSyncPreMigrationBackup(
   sqlite: Database.Database,
   opts: { backupDir?: string; dbPath?: string; keep?: number } = {},
 ): BackupResult {
-  const backupDir = opts.backupDir
-    ? path.resolve(/*turbopackIgnore: true*/ opts.backupDir)
-    : getDefaultBackupDir();
-  const sourceDbPath = opts.dbPath ?? sqlite.name;
-  assertBackupOutsideDbDir(sourceDbPath, backupDir);
-  fs.mkdirSync(backupDir, { recursive: true });
-
-  const filename = buildBackupFilename("pre-migration");
-  const destPath = path.join(backupDir, filename);
+  const { backupDir, filename, destPath } = prepareBackupTarget(sqlite, {
+    ...opts,
+    reason: "pre-migration",
+  });
   const escaped = destPath.replace(/'/g, "''");
-
   sqlite.exec(`VACUUM INTO '${escaped}'`);
-  try {
-    verifySqliteFile(destPath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(destPath);
-    } catch {
-      // Best-effort cleanup of corrupt snapshot
-    }
-    throw err;
-  }
-
-  const sizeBytes = fs.statSync(destPath).size;
-  const pruned = pruneBackups(backupDir, opts.keep ?? DEFAULT_KEEP_COUNT);
-
-  return {
-    ok: true,
-    path: destPath,
-    filename,
-    sizeBytes,
-    integrity: "ok",
-    createdAt: Date.now(),
-    pruned,
-  };
+  return finalizeBackup(backupDir, filename, destPath, opts.keep);
 }
 
 export function getLatestBackupPath(backupDir = getDefaultBackupDir()): string | null {
