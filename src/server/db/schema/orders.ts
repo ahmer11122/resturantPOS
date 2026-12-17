@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { staffMembers } from "./auth";
 import { branches } from "./core";
@@ -126,6 +127,188 @@ export const kitchenTickets = sqliteTable(
   ],
 );
 
+export const shifts = sqliteTable(
+  "shifts",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    shiftKind: text("shift_kind", { enum: ["day", "afternoon", "night"] })
+      .notNull()
+      .default("day"),
+    businessDate: text("business_date").notNull(),
+    openedById: text("opened_by_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "restrict" }),
+    closedById: text("closed_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    openedAt: integer("opened_at").notNull(),
+    closedAt: integer("closed_at"),
+    openingFloat: integer("opening_float").notNull().default(0),
+    expectedCash: integer("expected_cash").notNull().default(0),
+    countedCash: integer("counted_cash"),
+    variance: integer("variance"),
+    status: text("status", { enum: ["open", "closed"] }).notNull().default("open"),
+    notes: text("notes").notNull().default(""),
+  },
+  (t) => [
+    uniqueIndex("uq_shifts_open_branch")
+      .on(t.branchId)
+      .where(sql`${t.status} = 'open'`),
+    index("idx_shifts_branch_bdate").on(t.branchId, t.businessDate),
+  ],
+);
+
+export const cashDrawerMoves = sqliteTable(
+  "cash_drawer_moves",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    shiftId: text("shift_id")
+      .notNull()
+      .references(() => shifts.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["cash_in", "cash_out", "no_sale"] }).notNull(),
+    amount: integer("amount").notNull().default(0),
+    reason: text("reason").notNull().default(""),
+    /** Linked to `expenses.id` in SLICE-09 when petty cash pays an expense. */
+    expenseId: text("expense_id"),
+    actorId: text("actor_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "restrict" }),
+    approvedById: text("approved_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("idx_cash_drawer_moves_shift").on(t.shiftId)],
+);
+
+export const promoCodes = sqliteTable(
+  "promo_codes",
+  {
+    code: text("code").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    discountPct: real("discount_pct").notNull(),
+    maxDiscount: integer("max_discount"),
+    minOrder: integer("min_order").notNull().default(0),
+    active: integer("active").notNull().default(1),
+    expiresAt: integer("expires_at"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("idx_promo_codes_branch_active").on(t.branchId, t.active)],
+);
+
+export const giftVouchers = sqliteTable(
+  "gift_vouchers",
+  {
+    code: text("code").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    initialValue: integer("initial_value").notNull(),
+    remainingValue: integer("remaining_value").notNull(),
+    active: integer("active").notNull().default(1),
+    expiresAt: integer("expires_at"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("idx_gift_vouchers_branch_active").on(t.branchId, t.active)],
+);
+
+export const orderPayments = sqliteTable(
+  "order_payments",
+  {
+    id: text("id").primaryKey(),
+    orderId: text("order_id")
+      .notNull()
+      .references(() => orders.id, { onDelete: "cascade" }),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    shiftId: text("shift_id")
+      .notNull()
+      .references(() => shifts.id, { onDelete: "restrict" }),
+    method: text("method", {
+      enum: ["Cash", "Card", "JazzCash", "Easypaisa", "Bank", "Account", "Foodpanda", "GiftVoucher"],
+    }).notNull(),
+    voucherCode: text("voucher_code").references(() => giftVouchers.code, { onDelete: "set null" }),
+    amount: integer("amount").notNull(),
+    tendered: integer("tendered"),
+    referenceNo: text("reference_no").notNull().default(""),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("idx_order_payments_order").on(t.orderId),
+    index("idx_order_payments_shift").on(t.shiftId),
+    index("idx_order_payments_branch_created").on(t.branchId, t.createdAt),
+  ],
+);
+
+export const orderRefunds = sqliteTable(
+  "order_refunds",
+  {
+    id: text("id").primaryKey(),
+    orderId: text("order_id")
+      .notNull()
+      .references(() => orders.id, { onDelete: "cascade" }),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    shiftId: text("shift_id")
+      .notNull()
+      .references(() => shifts.id, { onDelete: "restrict" }),
+    originalPaymentId: text("original_payment_id").references(() => orderPayments.id, {
+      onDelete: "set null",
+    }),
+    amount: integer("amount").notNull(),
+    method: text("method", {
+      enum: ["Cash", "Card", "JazzCash", "Easypaisa", "Bank", "Account", "Foodpanda", "GiftVoucher"],
+    }).notNull(),
+    reason: text("reason").notNull(),
+    actorId: text("actor_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "restrict" }),
+    approvedById: text("approved_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("idx_order_refunds_order").on(t.orderId),
+    index("idx_order_refunds_shift").on(t.shiftId),
+  ],
+);
+
+export const customerCreditPayments = sqliteTable(
+  "customer_credit_payments",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    shiftId: text("shift_id").references(() => shifts.id, { onDelete: "set null" }),
+    customerId: text("customer_id")
+      .notNull()
+      .references(() => customers.id, { onDelete: "cascade" }),
+    amount: integer("amount").notNull(),
+    method: text("method", {
+      enum: ["Cash", "Card", "JazzCash", "Easypaisa", "Bank"],
+    }).notNull(),
+    note: text("note").notNull().default(""),
+    actorId: text("actor_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "restrict" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("idx_customer_credit_payments_customer_created").on(t.customerId, t.createdAt)],
+);
+
 export type OrderRow = typeof orders.$inferSelect;
 export type OrderLineRow = typeof orderLines.$inferSelect;
 export type KitchenTicketRow = typeof kitchenTickets.$inferSelect;
+export type ShiftRow = typeof shifts.$inferSelect;
+export type CashDrawerMoveRow = typeof cashDrawerMoves.$inferSelect;
+export type PromoCodeRow = typeof promoCodes.$inferSelect;
+export type GiftVoucherRow = typeof giftVouchers.$inferSelect;
+export type OrderPaymentRow = typeof orderPayments.$inferSelect;
+export type OrderRefundRow = typeof orderRefunds.$inferSelect;
+export type CustomerCreditPaymentRow = typeof customerCreditPayments.$inferSelect;

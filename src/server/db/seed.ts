@@ -2,7 +2,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
-import { CATEGORY_PHOTO, DISH_PHOTO } from "@/lib/dish-media";
+import { CATEGORY_PHOTO, DISH_PHOTO, GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
+import { CREDIT_CUSTOMERS } from "@/lib/customers-data";
 import { newId } from "@/lib/id";
 import { COST_RATIO, categories, menu as defaultMenu, type BuiltInCategoryId } from "@/lib/menu-data";
 import { DEFAULT_ROLE_PERMS, type KdsStation, type Perm, type RoleId } from "@/lib/permissions";
@@ -13,10 +14,13 @@ import { hashPin } from "@/server/auth/password";
 import { closeDb, getDb, type PosDb } from "./index";
 import {
   branches,
+  customers,
   diningTables,
   floorAreas,
+  giftVouchers,
   menuItems,
   menuSections,
+  promoCodes,
   sequences,
   settings,
   staffMembers,
@@ -371,7 +375,78 @@ export function seedTables(db: PosDb): { areasSeeded: number; tablesSeeded: numb
   return { areasSeeded, tablesSeeded };
 }
 
-/** Runs core + staff + menu + tables seeding idempotently. */
+/** Idempotently seeds default promo codes, gift vouchers, and branch credit (Khata) customers. */
+export function seedPromosVouchersAndCustomers(db: PosDb): {
+  promosSeeded: number;
+  vouchersSeeded: number;
+  customersSeeded: number;
+} {
+  const now = Date.now();
+  let promosSeeded = 0;
+  let vouchersSeeded = 0;
+  let customersSeeded = 0;
+
+  db.transaction((tx) => {
+    for (const [code, spec] of Object.entries(PROMO_CODES)) {
+      const res = tx
+        .insert(promoCodes)
+        .values({
+          code: code.toUpperCase(),
+          branchId: DEFAULT_BRANCH_ID,
+          discountPct: spec.pct,
+          maxDiscount: null,
+          minOrder: 0,
+          active: 1,
+          expiresAt: null,
+          createdAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      promosSeeded += res.changes;
+    }
+
+    for (const [code, spec] of Object.entries(GIFT_VOUCHERS)) {
+      const res = tx
+        .insert(giftVouchers)
+        .values({
+          code: code.toUpperCase(),
+          branchId: DEFAULT_BRANCH_ID,
+          initialValue: spec.value,
+          remainingValue: spec.value,
+          active: 1,
+          expiresAt: null,
+          createdAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      vouchersSeeded += res.changes;
+    }
+
+    for (const c of CREDIT_CUSTOMERS.slice(0, 12)) {
+      const res = tx
+        .insert(customers)
+        .values({
+          id: `cust-${c.id}`,
+          homeBranchId: DEFAULT_BRANCH_ID,
+          name: c.name,
+          phone: c.phone,
+          area: c.area,
+          creditLimit: c.creditLimit,
+          creditBalance: c.openingCredit,
+          loyaltyPoints: c.openingPoints,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      customersSeeded += res.changes;
+    }
+  });
+
+  return { promosSeeded, vouchersSeeded, customersSeeded };
+}
+
+/** Runs core + staff + menu + tables + promos/vouchers/customers seeding idempotently. */
 export async function seedAll(
   db: PosDb,
 ): Promise<{
@@ -381,12 +456,26 @@ export async function seedAll(
   itemsSeeded: number;
   areasSeeded: number;
   tablesSeeded: number;
+  promosSeeded: number;
+  vouchersSeeded: number;
+  customersSeeded: number;
 }> {
   const { branchId } = seedDatabase(db);
   const { seeded: staffSeeded } = await seedStaff(db);
   const { sectionsSeeded, itemsSeeded } = seedMenu(db);
   const { areasSeeded, tablesSeeded } = seedTables(db);
-  return { branchId, staffSeeded, sectionsSeeded, itemsSeeded, areasSeeded, tablesSeeded };
+  const { promosSeeded, vouchersSeeded, customersSeeded } = seedPromosVouchersAndCustomers(db);
+  return {
+    branchId,
+    staffSeeded,
+    sectionsSeeded,
+    itemsSeeded,
+    areasSeeded,
+    tablesSeeded,
+    promosSeeded,
+    vouchersSeeded,
+    customersSeeded,
+  };
 }
 
 const isMain =
@@ -400,7 +489,7 @@ if (isMain) {
       const db = getDb();
       const res = await seedAll(db);
       console.log(
-        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded})`,
+        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded})`,
       );
     } catch (err) {
       console.error("Seed failed:", err);

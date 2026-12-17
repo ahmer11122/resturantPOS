@@ -3,11 +3,40 @@
 
 import { getSettings, type OrderKind, type Settings } from "./settings";
 
-export type ServiceKind = "dine-in" | "takeaway" | "delivery";
+export type ServiceKind = "dine-in" | "takeaway" | "delivery" | "foodpanda";
 /** How the bill is paid: tax on card and wallet payments can be lower (PRA 5% vs 16% on cash). */
 export type PayKind = "cash" | "card" | "wallet";
 
-const KIND: Record<ServiceKind, OrderKind> = { "dine-in": "dine", takeaway: "take", delivery: "del" };
+export const ORDER_PAYMENT_METHODS = [
+  "Cash",
+  "Card",
+  "JazzCash",
+  "Easypaisa",
+  "Bank",
+  "Account",
+  "Foodpanda",
+  "GiftVoucher",
+] as const;
+
+export type OrderPaymentMethod = (typeof ORDER_PAYMENT_METHODS)[number];
+
+/**
+ * Exact UI tax rule (matching `payment-modal.tsx`):
+ * Card / JazzCash / Easypaisa carry the card/wallet tax rate (default 5%);
+ * Cash / Bank / Account / Foodpanda / GiftVoucher carry the cash tax rate (default 16%).
+ */
+export function payKindForMethod(method: string | null | undefined): PayKind {
+  if (method === "Card") return "card";
+  if (method === "JazzCash" || method === "Easypaisa") return "wallet";
+  return "cash";
+}
+
+const KIND: Record<ServiceKind, OrderKind> = {
+  "dine-in": "dine",
+  takeaway: "take",
+  delivery: "del",
+  foodpanda: "del",
+};
 
 export interface Priced {
   items: number;
