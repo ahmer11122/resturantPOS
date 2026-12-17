@@ -48,8 +48,17 @@ export function fail(
 
 /** Deterministic JSON serialization (sorted object keys) for idempotency request hashing. */
 export function canonicalJson(value: unknown): string {
+  if (value === undefined) {
+    return "null";
+  }
   if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
+    return JSON.stringify(value) ?? "null";
+  }
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    const serialized = (value as { toJSON: () => unknown }).toJSON();
+    if (serialized !== value) {
+      return canonicalJson(serialized);
+    }
   }
   if (Array.isArray(value)) {
     return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
@@ -116,7 +125,16 @@ export function verifyLanCsrf(req: Request): void {
     }
   }
 
-  if (!requestHost || parsedOrigin.host.toLowerCase() !== requestHost.toLowerCase()) {
+  let normalizedHost = "";
+  if (requestHost && !/[/@?#\s]/.test(requestHost)) {
+    try {
+      normalizedHost = new URL(`${parsedOrigin.protocol}//${requestHost}`).host;
+    } catch {
+      normalizedHost = "";
+    }
+  }
+
+  if (!normalizedHost || parsedOrigin.host.toLowerCase() !== normalizedHost.toLowerCase()) {
     throw new ApiError(403, "CSRF_REJECTED", "Origin does not match Host");
   }
 }
@@ -131,6 +149,8 @@ export function withHandler<TContext = unknown>(
 ): (req: NextRequest, ctx: TContext) => Promise<Response> {
   return async (req: NextRequest, ctx: TContext): Promise<Response> => {
     try {
+      // Ensure Next.js 16 cacheComponents never prerenders synchronous SQLite GET handlers.
+      void req.headers;
       if (opts.csrf !== false) {
         verifyLanCsrf(req);
       }
@@ -232,7 +252,7 @@ export function withIdempotency<T>(
         actorId: opts.actorId ?? null,
         requestHash: opts.requestHash,
         statusCode: status,
-        responseJson: JSON.stringify(body),
+        responseJson: JSON.stringify(body) ?? "null",
         createdAt: Date.now(),
       })
       .run();

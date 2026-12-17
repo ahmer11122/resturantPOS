@@ -1,14 +1,22 @@
 import { sql } from "drizzle-orm";
 import type { NextRequest } from "next/server";
-import { getDb, getDbPath, getSqlite } from "@/server/db";
+import { getDb, getSqlite } from "@/server/db";
 import { getBackupHealth } from "@/server/db/backup";
 import { branches } from "@/server/db/schema";
 import { ok, withHandler } from "@/server/http";
 import { getLanBaseUrl } from "@/server/network/lan-ip";
 
+function extractHostPort(hostHeader: string | null): string {
+  if (!hostHeader) return "";
+  try {
+    return new URL(`http://${hostHeader.trim()}`).port;
+  } catch {
+    return "";
+  }
+}
+
 export const GET = withHandler(async (req: NextRequest) => {
-  const hostHeader = req.headers.get("host");
-  const hostPort = req.nextUrl.port || hostHeader?.split(":")[1] || "";
+  const hostPort = req.nextUrl.port || extractHostPort(req.headers.get("host"));
 
   const db = getDb();
   const sqlite = getSqlite();
@@ -29,14 +37,17 @@ export const GET = withHandler(async (req: NextRequest) => {
       status: "ok",
       db: {
         ok: true,
-        path: getDbPath(),
         journalMode: journalRow?.journal_mode ?? "unknown",
         synchronous: syncRow?.synchronous ?? null,
         foreignKeys: fkRow?.foreign_keys === 1,
         branchCount,
       },
       backup: {
-        ...backup,
+        snapshotCount: backup.snapshotCount,
+        latestFile: backup.latestFile,
+        latestAt: backup.latestAt,
+        ageHours: backup.ageHours,
+        stale: backup.stale,
         warning: backup.stale
           ? backup.snapshotCount === 0
             ? "No verified database backup found yet"
