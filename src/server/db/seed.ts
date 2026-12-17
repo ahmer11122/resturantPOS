@@ -3,13 +3,24 @@ import { pathToFileURL } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
 import { CATEGORY_PHOTO, DISH_PHOTO } from "@/lib/dish-media";
+import { newId } from "@/lib/id";
 import { COST_RATIO, categories, menu as defaultMenu, type BuiltInCategoryId } from "@/lib/menu-data";
 import { DEFAULT_ROLE_PERMS, type KdsStation, type Perm, type RoleId } from "@/lib/permissions";
+import { areas as defaultAreas, tables as defaultTables } from "@/lib/pos-data";
 import { FOOD_TYPE_FOR } from "@/lib/size-templates";
 import type { TeamId } from "@/lib/staff-data";
 import { hashPin } from "@/server/auth/password";
 import { closeDb, getDb, type PosDb } from "./index";
-import { branches, menuItems, menuSections, sequences, settings, staffMembers } from "./schema";
+import {
+  branches,
+  diningTables,
+  floorAreas,
+  menuItems,
+  menuSections,
+  sequences,
+  settings,
+  staffMembers,
+} from "./schema";
 
 export const DEFAULT_BRANCH_ID = "gulberg";
 
@@ -311,14 +322,71 @@ export function seedMenu(db: PosDb): { sectionsSeeded: number; itemsSeeded: numb
   return { sectionsSeeded, itemsSeeded };
 }
 
-/** Runs core + staff + menu seeding idempotently. */
+/** Idempotently seeds the 3 floor areas and 19 dining tables with stable revocable QR tokens. */
+export function seedTables(db: PosDb): { areasSeeded: number; tablesSeeded: number } {
+  const now = Date.now();
+  let areasSeeded = 0;
+  let tablesSeeded = 0;
+
+  db.transaction((tx) => {
+    defaultAreas.forEach((area, idx) => {
+      const res = tx
+        .insert(floorAreas)
+        .values({
+          id: area.id,
+          branchId: DEFAULT_BRANCH_ID,
+          name: area.name,
+          prefix: area.prefix,
+          decorJson: JSON.stringify(area.decor),
+          sortOrder: idx,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      areasSeeded += res.changes;
+    });
+
+    defaultTables.forEach((t) => {
+      const tableId = `${DEFAULT_BRANCH_ID}-${t.no.toLowerCase()}`;
+      const res = tx
+        .insert(diningTables)
+        .values({
+          id: tableId,
+          branchId: DEFAULT_BRANCH_ID,
+          areaId: t.area,
+          tableNo: t.no,
+          seats: t.seats,
+          cx: t.cx,
+          cy: t.cy,
+          status: "available",
+          qrToken: `qr-${DEFAULT_BRANCH_ID}-${t.no.toLowerCase()}-${newId().slice(0, 8)}`,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      tablesSeeded += res.changes;
+    });
+  });
+
+  return { areasSeeded, tablesSeeded };
+}
+
+/** Runs core + staff + menu + tables seeding idempotently. */
 export async function seedAll(
   db: PosDb,
-): Promise<{ branchId: string; staffSeeded: number; sectionsSeeded: number; itemsSeeded: number }> {
+): Promise<{
+  branchId: string;
+  staffSeeded: number;
+  sectionsSeeded: number;
+  itemsSeeded: number;
+  areasSeeded: number;
+  tablesSeeded: number;
+}> {
   const { branchId } = seedDatabase(db);
   const { seeded: staffSeeded } = await seedStaff(db);
   const { sectionsSeeded, itemsSeeded } = seedMenu(db);
-  return { branchId, staffSeeded, sectionsSeeded, itemsSeeded };
+  const { areasSeeded, tablesSeeded } = seedTables(db);
+  return { branchId, staffSeeded, sectionsSeeded, itemsSeeded, areasSeeded, tablesSeeded };
 }
 
 const isMain =
@@ -332,7 +400,7 @@ if (isMain) {
       const db = getDb();
       const res = await seedAll(db);
       console.log(
-        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded})`,
+        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded})`,
       );
     } catch (err) {
       console.error("Seed failed:", err);
