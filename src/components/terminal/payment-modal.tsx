@@ -1,15 +1,20 @@
 "use client";
 
 import { useLayoutEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "@/lib/toast";
 import { Banknote, BookUser, CreditCard, Info, Landmark, Minus, Plus, Printer, Smartphone, Split, Ticket, TicketPercent, X } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { computeTotals, usePos, type Order, type Totals } from "@/components/pos/pos-store";
-import { orderLabel, useOrderActions, type PayMethod } from "@/components/pos/use-order-actions";
+import { computeTotals, payWhenOf, usePos, type Order, type Totals } from "@/components/pos/pos-store";
+import { orderLabel, toApiLinePayload, useOrderActions, type PayMethod } from "@/components/pos/use-order-actions";
+import { useMenu } from "@/components/menu/menu-store";
+import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
 import { GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
 import { fmt } from "@/lib/format";
+import { newId } from "@/lib/id";
 import type { PayKind } from "@/lib/pricing";
+import { useSession } from "@/lib/session";
 import type { Settings } from "@/lib/settings";
 import { billCode, dateText, drawerOpens, orderCode, receiptPrintText, timeText, useSettings } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
@@ -54,6 +59,16 @@ interface Paid {
   rest: { label: string; amount: number; tendered: number } | null;
   tip: number;
   time: string;
+  cashierName: string;
+}
+
+interface CreditCustomerOption {
+  id: string;
+  name: string;
+  phone: string;
+  creditLimit: number;
+  creditBalance: number;
+  availableCredit: number;
 }
 
 /* ---------------------------------------------------------------- summary */
@@ -189,7 +204,7 @@ function Receipt({ paid }: { paid: Paid }) {
           <Line label="Invoice" value={billCode(order.number, s)} />
           <Line label="Date" value={`${dateText(new Date(), s)} ${paid.time}`} />
           <Line label="Order" value={orderLabel(order)} />
-          {s.showWaiter && <Line label="Cashier" value={`Ali${order.type === "dine-in" && order.guests ? ` · ${order.guests} guests` : ""}`} />}
+          {s.showWaiter && <Line label="Cashier" value={`${paid.cashierName}${order.type === "dine-in" && order.guests ? ` · ${order.guests} guests` : ""}`} />}
         </div>
 
         <div className={cn(rule, "mt-2 pt-2")}>
@@ -389,9 +404,27 @@ function InfoPanel({ icon: Icon, children }: { icon: typeof Banknote; children: 
 /* ---------------------------------------------------------------- modal body */
 
 function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => void }) {
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const isAuthed = Boolean(session && !session.locked);
+  const { items: menu } = useMenu();
   const { dispatch } = usePos();
   const { order, completePayment } = useOrderActions();
   const s = useSettings();
+  const shiftQuery = useQuery({
+    queryKey: ["shift", "current"],
+    queryFn: () => apiGet<{ shift: { id: string; status: string } | null }>("/api/shifts/current"),
+    enabled: isAuthed,
+    staleTime: 10_000,
+  });
+  const creditCustomersQuery = useQuery({
+    queryKey: ["customers", "credit"],
+    queryFn: () => apiGet<{ customers: CreditCustomerOption[] }>("/api/customers?creditOnly=1"),
+    enabled: isAuthed && s.methods.credit,
+    staleTime: 30_000,
+  });
+  const creditCustomers = creditCustomersQuery.data?.customers ?? [];
+  const shiftOpen = !isAuthed || !shiftQuery.isSuccess || Boolean(shiftQuery.data?.shift);
   const methods = METHODS.filter((m) => methodOn(m.id, s));
   const wallets = (["JazzCash", "Easypaisa"] as const).filter((w) => (w === "JazzCash" ? s.methods.jazzcash : s.methods.easypaisa));
   const restOptions = methods.filter((m) => m.id === "cash" || m.id === "card");
@@ -404,6 +437,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const [brand, setBrand] = useState<CardBrand>("Visa");
   const [wallet, setWallet] = useState<Wallet>("JazzCash");
   const [approval, setApproval] = useState("");
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>("");
   const [code, setCode] = useState("");
   const [promo, setPromo] = useState<string | null>(null);
   const [voucher, setVoucher] = useState<{ code: string; value: number } | null>(null);
@@ -411,6 +445,8 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const [split, setSplit] = useState(1);
   const [splitOpen, setSplitOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [validatingCode, setValidatingCode] = useState(false);
   const [paid, setPaid] = useState<Paid | null>(null);
 
   const voucherValue = voucher?.value ?? 0;
@@ -422,25 +458,82 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const via: Method | null = due === 0 ? null : payingBy;
   const tip = s.tips && (via === "card" || via === "wallet") ? Math.round((due * tipPct) / 100) : 0;
   const cash = Number(tendered) || 0;
-  const accountOk = via !== "account" || (!!order.customer.name.trim() && due <= s.creditLimit);
-  const ready = method !== null && (via !== "cash" || cash >= due) && accountOk;
+  const matchedCustomer =
+    creditCustomers.find((c) => c.id === selectedCustomerId) ??
+    creditCustomers.find(
+      (c) =>
+        order.customer.name.trim().length > 0 &&
+        c.name.toLowerCase() === order.customer.name.trim().toLowerCase(),
+    ) ??
+    null;
+  const accountOk =
+    via !== "account" ||
+    (creditCustomers.length > 0
+      ? Boolean(matchedCustomer && due <= matchedCustomer.availableCredit)
+      : Boolean(order.customer.name.trim()) && due <= s.creditLimit);
+  const ready = !submitting && shiftOpen && method !== null && (via !== "cash" || cash >= due) && accountOk;
   const walletName: Wallet = wallets.includes(wallet as never) ? wallet : (wallets[0] ?? "JazzCash");
 
-  const applyCode = () => {
+  const applyCode = async () => {
     const key = code.trim().toUpperCase();
-    if (!key) return;
-    if (PROMO_CODES[key]) {
-      dispatch({ type: "discount", value: PROMO_CODES[key].pct });
-      setPromo(key);
-      toast.success(`${key} applied`, { description: PROMO_CODES[key].label });
-    } else if (GIFT_VOUCHERS[key]) {
-      if (voucher) return toast.error("One gift voucher per bill");
-      setVoucher({ code: key, value: GIFT_VOUCHERS[key].value });
-      toast.success(`${key} applied`, { description: GIFT_VOUCHERS[key].label });
-    } else {
-      return toast.error("Coupon not valid", { description: "Check the code and try again." });
+    if (!key || validatingCode) return;
+
+    if (!isAuthed) {
+      if (PROMO_CODES[key]) {
+        dispatch({ type: "discount", value: PROMO_CODES[key].pct });
+        setPromo(key);
+        toast.success(`${key} applied`, { description: PROMO_CODES[key].label });
+      } else if (GIFT_VOUCHERS[key]) {
+        if (voucher) return toast.error("One gift voucher per bill");
+        setVoucher({ code: key, value: GIFT_VOUCHERS[key].value });
+        toast.success(`${key} applied`, { description: GIFT_VOUCHERS[key].label });
+      } else {
+        return toast.error("Coupon not valid", { description: "Check the code and try again." });
+      }
+      setCode("");
+      return;
     }
-    setCode("");
+
+    setValidatingCode(true);
+    try {
+      try {
+        const res = await apiPost<{
+          promo: { code: string; discountPct: number; minOrder: number };
+        }>("/api/promos/validate", { code: key, subtotal: totals.subtotal });
+        dispatch({ type: "discount", value: res.promo.discountPct });
+        setPromo(res.promo.code);
+        toast.success(`${res.promo.code} applied`, {
+          description: `${res.promo.discountPct}% off the bill`,
+        });
+        setCode("");
+        return;
+      } catch (err) {
+        if (err instanceof ApiClientError && err.code === "PROMO_MIN_ORDER") {
+          toast.error(err.message);
+          return;
+        }
+      }
+
+      try {
+        if (voucher) {
+          toast.error("One gift voucher per bill");
+          return;
+        }
+        const res = await apiPost<{
+          voucher: { code: string; remainingValue: number };
+        }>("/api/vouchers/validate", { code: key });
+        setVoucher({ code: res.voucher.code, value: res.voucher.remainingValue });
+        toast.success(`${res.voucher.code} applied`, {
+          description: `Gift voucher balance ${rs(res.voucher.remainingValue)}`,
+        });
+        setCode("");
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Coupon not valid";
+        toast.error(msg);
+      }
+    } finally {
+      setValidatingCode(false);
+    }
   };
 
   const removePromo = () => {
@@ -452,22 +545,128 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     toast.success(`Bill ${billCode(order.number, s)} printed for the guest to check`, { description: receiptPrintText(s) });
   };
 
-  const pay = () => {
+  const pay = async () => {
     if (!ready) return;
+    if (!shiftOpen) {
+      toast.error("Open a shift before taking payment");
+      return;
+    }
+
+    const primaryApiMethod =
+      via === "card"
+        ? "Card"
+        : via === "wallet"
+          ? walletName
+          : via === "bank"
+            ? "Bank"
+            : via === "account"
+              ? "Account"
+              : "Cash";
+
+    let syncedToServer = false;
+    let finalOrder = order;
+    let finalTotals = totals;
+
+    if (isAuthed) {
+      setSubmitting(true);
+      try {
+        let serverOrderId = order.serverId;
+        if (!serverOrderId) {
+          const created = await apiPost<{ order: { id: string; billNo: number } }>(
+            "/api/orders",
+            {
+              id: newId(),
+              serviceType: order.type,
+              payWhen: payWhenOf(order),
+              tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+              customerId: matchedCustomer?.id,
+              customerName: matchedCustomer?.name ?? order.customer.name,
+              guests: order.guests,
+              deliveryPhone: order.customer.phone,
+              deliveryAddress: order.customer.address,
+              sendNow: true,
+              lines: order.lines.map((l) => toApiLinePayload(l, l.qty, menu)),
+            },
+            { idempotencyKey: newId() },
+          );
+          serverOrderId = created.order.id;
+          finalOrder = { ...order, serverId: serverOrderId, number: created.order.billNo };
+        }
+
+        const payRes = await apiPost<{
+          order: {
+            id: string;
+            billNo: number;
+            subtotal: number;
+            discountAmount: number;
+            serviceCharge: number;
+            packagingFee: number;
+            deliveryFee: number;
+            taxBps: number;
+            taxAmount: number;
+            roundOff: number;
+            total: number;
+          };
+        }>(
+          `/api/orders/${encodeURIComponent(serverOrderId)}/pay`,
+          {
+            method: primaryApiMethod,
+            tendered: via === "cash" ? cash : undefined,
+            referenceNo: via === "card" ? [brand, approval].filter(Boolean).join(" ") : "",
+            voucherCode: voucher?.code,
+            promoCode: promo ?? undefined,
+            discountPct: promo ? undefined : order.discountPct,
+            tipAmount: tip,
+            customerId: via === "account" ? matchedCustomer?.id : undefined,
+          },
+          { idempotencyKey: newId() },
+        );
+
+        finalTotals = {
+          ...totals,
+          subtotal: payRes.order.subtotal,
+          discount: payRes.order.discountAmount,
+          service: payRes.order.serviceCharge,
+          packaging: payRes.order.packagingFee,
+          delivery: payRes.order.deliveryFee,
+          tax: payRes.order.taxAmount,
+          taxPct: payRes.order.taxBps / 100,
+          roundOff: payRes.order.roundOff,
+          total: payRes.order.total,
+        };
+        syncedToServer = true;
+
+        void queryClient.invalidateQueries({ queryKey: ["bills"] });
+        void queryClient.invalidateQueries({ queryKey: ["tables"] });
+        void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+        void queryClient.invalidateQueries({ queryKey: ["customers", "credit"] });
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Could not complete payment";
+        toast.error(msg);
+        setSubmitting(false);
+        return;
+      } finally {
+        setSubmitting(false);
+      }
+    }
+
     const recordAs: PayMethod =
       via === "card" ? "Card" : via === "wallet" ? walletName : via === "bank" ? "Bank" : via === "account" ? "Account" : via === "cash" ? (voucher ? "Coupon" : "Cash") : "Coupon";
-    completePayment(recordAs, totals.total + tip);
+    completePayment(recordAs, finalTotals.total + tip, { skipServerSync: syncedToServer });
     onPaid();
+    const accountHolder = matchedCustomer?.name ?? order.customer.name.trim();
     const label =
-      via === "card" ? `Card · ${brand}${approval ? ` · ${approval}` : ""}` : via === "wallet" ? walletName : via === "bank" ? "Bank transfer" : via === "account" ? `On account · ${order.customer.name.trim()}` : "Cash received";
+      via === "card" ? `Card · ${brand}${approval ? ` · ${approval}` : ""}` : via === "wallet" ? walletName : via === "bank" ? "Bank transfer" : via === "account" ? `On account · ${accountHolder}` : "Cash received";
     setPaid({
-      order,
-      totals,
+      order: finalOrder,
+      totals: finalTotals,
       voucher,
       promo,
       tip,
-      rest: via ? { label, amount: due, tendered: via === "cash" ? cash : due + tip } : null,
+      rest: via ? { label, amount: Math.max(0, finalTotals.total - voucherValue), tendered: via === "cash" ? cash : Math.max(0, finalTotals.total - voucherValue) + tip } : null,
       time: timeText(new Date(), s),
+      cashierName: session?.member?.name ?? "Ali",
     });
     // Settings › Payments / Printers & devices: the drawer, and the receipt printing by itself
     if (via && drawerOpens(via === "cash" ? "cash" : via === "card" ? "card" : via === "wallet" ? "wallet" : "other", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
@@ -513,20 +712,23 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const cardLike = via === "card";
   const charge = due + tip;
 
-  const cta =
-    method === null
-      ? "No payment method is switched on"
-      : via === null
-        ? "Complete with coupon"
-        : cardLike
-          ? `Card approved · ${rs(charge)}`
-          : via === "wallet"
-            ? `${walletName} received · ${rs(charge)}`
-            : via === "bank"
-              ? `Transfer received · ${rs(due)}`
-              : via === "account"
-                ? `Put ${rs(due)} on account`
-                : `Complete payment · ${rs(charge)}`;
+  const cta = !shiftOpen
+    ? "Open a shift first"
+    : submitting
+      ? "Recording payment…"
+      : method === null
+        ? "No payment method is switched on"
+        : via === null
+          ? "Complete with coupon"
+          : cardLike
+            ? `Card approved · ${rs(charge)}`
+            : via === "wallet"
+              ? `${walletName} received · ${rs(charge)}`
+              : via === "bank"
+                ? `Transfer received · ${rs(due)}`
+                : via === "account"
+                  ? `Put ${rs(due)} on account`
+                  : `Complete payment · ${rs(charge)}`;
   const canSplit = s.splitBill && due > 0;
 
   return (
@@ -609,8 +811,8 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                       <span className="text-[13px] font-medium">Coupon or gift voucher</span>
                       <div className="flex gap-2">
                         <input autoFocus value={code} onChange={(e) => setCode(e.target.value)} placeholder="Enter code" className={cn(FIELD, "min-w-0 flex-1 tracking-wide uppercase placeholder:tracking-normal placeholder:normal-case")} />
-                        <button type="submit" disabled={!code.trim()} className="h-11 rounded-lg bg-[#231d19] px-5 text-[13px] font-semibold text-white disabled:opacity-40 dark:bg-white dark:text-[#231d19]">
-                          Apply
+                        <button type="submit" disabled={!code.trim() || validatingCode} className="h-11 rounded-lg bg-[#231d19] px-5 text-[13px] font-semibold text-white disabled:opacity-40 dark:bg-white dark:text-[#231d19]">
+                          {validatingCode ? "Checking…" : "Apply"}
                         </button>
                       </div>
                       <p className="text-[12px] text-muted-foreground">Discount codes take a % off the bill; gift vouchers pay a fixed amount.</p>
@@ -670,10 +872,58 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                   </Prompt>
                 )}
                 {method === "account" && (
-                  <Prompt icon={BookUser} title={order.customer.name.trim() ? `${order.customer.name.trim()} pays later` : "Add the guest's name first"} grow>
-                    {order.customer.name.trim() ? <>{rs(due)} goes on their account. Limit per customer: {rs(s.creditLimit)}.</> : "On-account bills are kept under a name: add it on the order."}
-                    {due > s.creditLimit && <span className="mt-1 block font-medium text-red-600">Over the {rs(s.creditLimit)} on-account limit set in Settings › Payments.</span>}
-                  </Prompt>
+                  <div className="flex flex-1 flex-col gap-3">
+                    {creditCustomers.length > 0 && (
+                      <label className="block space-y-1.5">
+                        <span className="text-[13px] font-medium">Khata account</span>
+                        <select
+                          value={matchedCustomer?.id ?? ""}
+                          onChange={(e) => setSelectedCustomerId(e.target.value)}
+                          className={FIELD}
+                        >
+                          <option value="">Select credit customer…</option>
+                          {creditCustomers.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name} · Available {rs(c.availableCredit)} / {rs(c.creditLimit)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <Prompt
+                      icon={BookUser}
+                      title={
+                        matchedCustomer
+                          ? `${matchedCustomer.name} pays later`
+                          : order.customer.name.trim()
+                            ? `${order.customer.name.trim()} pays later`
+                            : "Choose a credit account first"
+                      }
+                      grow
+                    >
+                      {matchedCustomer ? (
+                        <>
+                          {rs(due)} goes on their Khata. Current balance: {rs(matchedCustomer.creditBalance)} / limit {rs(matchedCustomer.creditLimit)}.
+                          {due > matchedCustomer.availableCredit && (
+                            <span className="mt-1 block font-medium text-red-600">
+                              Exceeds available credit ({rs(matchedCustomer.availableCredit)}).
+                            </span>
+                          )}
+                        </>
+                      ) : order.customer.name.trim() && creditCustomers.length === 0 ? (
+                        <>
+                          {rs(due)} goes on their account. Limit per customer: {rs(s.creditLimit)}.
+                          {due > s.creditLimit && (
+                            <span className="mt-1 block font-medium text-red-600">
+                              Over the {rs(s.creditLimit)} on-account limit set in Settings › Payments.
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        "Pick a Khata customer above to put this bill on account."
+                      )}
+                    </Prompt>
+                  </div>
                 )}
               </motion.div>
             </AnimatePresence>
@@ -711,11 +961,16 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                 )}
               </div>
             )}
+            {!shiftOpen && (
+              <div className="rounded-lg border border-amber-300/70 bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-200">
+                No active shift is open. Open a shift from the terminal before taking payment.
+              </div>
+            )}
             <motion.button
               type="button"
               whileTap={{ scale: 0.99 }}
               disabled={!ready}
-              onClick={pay}
+              onClick={() => void pay()}
               className="flex h-12 w-full items-center justify-center rounded-xl bg-[#ea580c] text-[14.5px] font-semibold text-white transition-colors hover:bg-[#dc520b] disabled:opacity-45"
             >
               {cta}

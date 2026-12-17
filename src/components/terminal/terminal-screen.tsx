@@ -1,11 +1,16 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import { PauseCircle, ShoppingCart } from "lucide-react";
+import { Clock, PauseCircle, PlayCircle, ShoppingCart } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Topbar } from "@/components/dashboard/topbar";
 import { usePos } from "@/components/pos/pos-store";
+import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
+import { useHasPerm, useSession } from "@/lib/session";
+import { toast } from "@/lib/toast";
 import { useSettings } from "@/lib/use-settings";
 import { fmt } from "@/lib/format";
 import { SideNav } from "@/components/side-nav";
@@ -23,10 +28,47 @@ const DOCKED = "(min-width: 1280px)"; // xl: the cart docks on the right from he
  * floating bar opens it as a sheet. Closing it hides it until the cart changes again.
  */
 export function TerminalScreen() {
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const canOpenShift = useHasPerm("dayClose");
+  const isAuthed = Boolean(session && !session.locked);
+  const shiftQuery = useQuery({
+    queryKey: ["shift", "current"],
+    queryFn: () =>
+      apiGet<{ shift: { id: string; shiftKind: string; businessDate: string; openingFloat: number } | null }>(
+        "/api/shifts/current",
+      ),
+    enabled: isAuthed,
+    staleTime: 15_000,
+  });
+  const [openShiftModal, setOpenShiftModal] = useState(false);
+  const [shiftKind, setShiftKind] = useState<"day" | "afternoon" | "night">("day");
+  const [openingFloat, setOpeningFloat] = useState("5000");
+  const [openingShiftBusy, setOpeningShiftBusy] = useState(false);
+
   const { state, totals } = usePos();
   const mainRef = useRef<HTMLElement>(null);
   const [query, setQuery] = useState("");
   const { menuSort } = useSettings();
+
+  const handleOpenShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (openingShiftBusy) return;
+    setOpeningShiftBusy(true);
+    try {
+      const floatNum = Math.max(0, Math.round(Number(openingFloat) || 0));
+      await apiPost("/api/shifts/open", { shiftKind, openingFloat: floatNum });
+      await queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+      toast.success("Shift opened", { description: `${shiftKind} shift · Rs ${fmt(floatNum)} opening float` });
+      setOpenShiftModal(false);
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : "Could not open shift";
+      toast.error(msg);
+    } finally {
+      setOpeningShiftBusy(false);
+    }
+  };
+  const noActiveShift = isAuthed && shiftQuery.isSuccess && !shiftQuery.data?.shift;
   // Settings › Menu › default sort, until the cashier picks another one here
   const [picked, setSort] = useState<SortId | null>(null);
   const sort: SortId = picked ?? (menuSort === "az" ? "name" : menuSort === "popular" ? "popular" : "menu");
@@ -88,6 +130,29 @@ export function TerminalScreen() {
       <main ref={mainRef} className="flex min-w-0 flex-1 flex-col overflow-hidden dark:[color-scheme:dark]">
         <div className="flex min-h-0 flex-1">
           <div className="min-w-0 flex-1 overflow-y-auto px-4 pt-5 pb-24 sm:px-6 md:px-px md:pt-[calc(5.5rem+1px)] md:scroll-pt-[5.5rem] xl:pb-8 [scrollbar-width:thin]">
+            {noActiveShift && (
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/80 bg-amber-50/90 px-4 py-3 text-[13px] text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/35 dark:text-amber-100">
+                <div className="flex items-center gap-2.5">
+                  <Clock className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    <strong>No shift open.</strong> Payments and refunds require an active shift.
+                  </span>
+                </div>
+                {canOpenShift ? (
+                  <button
+                    type="button"
+                    onClick={() => setOpenShiftModal(true)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#ea580c] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#dc520b]"
+                  >
+                    <PlayCircle className="size-3.5" /> Open shift
+                  </button>
+                ) : (
+                  <span className="text-[12px] text-amber-800 dark:text-amber-300">
+                    Ask a cashier or manager to open the shift.
+                  </span>
+                )}
+              </div>
+            )}
             <ProductList
               globalQuery={query}
               sort={sort}
@@ -147,6 +212,61 @@ export function TerminalScreen() {
           <CartPanel className="h-full" onClose={() => setCartOpen(false)} flash={added} />
         </SheetContent>
       </Sheet>
+
+      <Dialog open={openShiftModal} onOpenChange={setOpenShiftModal}>
+        <DialogContent className="sm:max-w-md">
+          <DialogTitle>Open shift</DialogTitle>
+          <DialogDescription>Enter the starting till cash float to begin taking payments.</DialogDescription>
+          <form onSubmit={(e) => void handleOpenShift(e)} className="mt-2 space-y-4">
+            <div className="space-y-1.5">
+              <span className="text-[13px] font-medium">Shift</span>
+              <div className="grid grid-cols-3 gap-2">
+                {(["day", "afternoon", "night"] as const).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setShiftKind(k)}
+                    className={`h-9 rounded-lg border text-[13px] capitalize transition-colors ${
+                      shiftKind === k
+                        ? "border-[#231d19] bg-[#231d19] font-semibold text-white dark:border-white dark:bg-white dark:text-[#231d19]"
+                        : "border-border text-foreground/80 hover:bg-muted"
+                    }`}
+                  >
+                    {k}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <label className="block space-y-1.5">
+              <span className="text-[13px] font-medium">Opening cash float (Rs)</span>
+              <input
+                type="number"
+                min={0}
+                step={100}
+                value={openingFloat}
+                onChange={(e) => setOpeningFloat(e.target.value)}
+                className="h-11 w-full rounded-lg border border-input bg-background px-3.5 text-[15px] font-semibold tabular-nums outline-none focus:border-foreground"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setOpenShiftModal(false)}
+                className="h-10 rounded-lg border px-4 text-[13px] font-medium hover:bg-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={openingShiftBusy}
+                className="h-10 rounded-lg bg-[#ea580c] px-5 text-[13px] font-semibold text-white hover:bg-[#dc520b] disabled:opacity-50"
+              >
+                {openingShiftBusy ? "Opening…" : "Start shift"}
+              </button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

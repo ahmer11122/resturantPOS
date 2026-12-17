@@ -150,7 +150,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
 
   const [localAreas, setLocalAreas] = useState<Area[]>(seedAreas);
   const [localTables, setLocalTables] = useState<StoredTable[]>(INITIAL_FALLBACK);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(0);
   const layoutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -162,6 +162,8 @@ export function TablesProvider({ children }: { children: ReactNode }) {
   }, [query.data]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), TICK_MS);
     return () => clearInterval(id);
   }, []);
@@ -555,7 +557,10 @@ export function TablesProvider({ children }: { children: ReactNode }) {
     () =>
       localTables.map((t) => ({
         ...t,
-        mins: t.seatedAt !== undefined ? Math.max(0, Math.floor((nowMs - t.seatedAt) / 60_000)) : 0,
+        mins:
+          t.seatedAt !== undefined && nowMs > 0
+            ? Math.max(0, Math.floor((nowMs - t.seatedAt) / 60_000))
+            : 0,
       })),
     [localTables, nowMs],
   );

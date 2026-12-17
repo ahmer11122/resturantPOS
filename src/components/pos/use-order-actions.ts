@@ -54,7 +54,7 @@ function kotPrinted(items: KitchenItem[]) {
   return names.length ? ` · printed on ${names.join(", ")}` : " · no kitchen printer is switched on";
 }
 
-function toApiLinePayload(line: CartLine, qty: number, menu: ReturnType<typeof useMenu>["items"]) {
+export function toApiLinePayload(line: CartLine, qty: number, menu: ReturnType<typeof useMenu>["items"]) {
   const catalog = !line.isCustom && line.itemId !== "custom" ? menu.find((m) => m.id === line.itemId) : undefined;
   if (!catalog) {
     return {
@@ -107,7 +107,7 @@ export function useOrderActions() {
   const order = state.order;
 
   /** Sends only the items not yet in the kitchen. Returns false if nothing was sent. */
-  const sendToKitchen = (opts: { silent?: boolean } = {}) => {
+  const sendToKitchen = (opts: { silent?: boolean; skipServerSync?: boolean } = {}) => {
     const problem = validateOrder(order);
     if (problem) {
       toast.error(problem);
@@ -142,6 +142,7 @@ export function useOrderActions() {
     if (order.type === "dine-in" && order.table) tables.occupyFromOrder(order.table, order.guests);
 
     // Persist authoritatively to SQLite via POST /api/orders or POST /api/orders/[id]/send-round
+    if (!opts.skipServerSync) {
     const idemKey = newId();
     const localNumber = order.number;
     if (!order.serverId) {
@@ -194,6 +195,7 @@ export function useOrderActions() {
         })
         .catch(() => {});
     }
+    }
 
     if (!opts.silent) toast.success(`Kitchen ticket ${id} sent`, { description: `${items.reduce((a, i) => a + i.qty, 0)} items · ${source}${kotPrinted(items)}` });
     return true;
@@ -232,10 +234,14 @@ export function useOrderActions() {
   };
 
   /** `amount` is what was charged (the card rate of tax and any tip can change it); defaults to the cash total. */
-  const completePayment = (method: PayMethod, amount?: number) => {
+  const completePayment = (
+    method: PayMethod,
+    amount?: number,
+    opts: { skipServerSync?: boolean } = {},
+  ) => {
     // food not yet in the kitchen means this was paid before the meal
     const early = payWhenOf(order) === "before";
-    sendToKitchen({ silent: true });
+    sendToKitchen({ silent: true, skipServerSync: opts.skipServerSync });
     const key = order.type === "dine-in" ? `t-${order.table}` : `pos-${order.number}`;
     const pay: PayKind = method === "Card" ? "card" : method === "JazzCash" || method === "Easypaisa" ? "wallet" : "cash";
     const charged = amount ?? computeTotals(order, { pay }).total;

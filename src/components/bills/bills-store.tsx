@@ -1,10 +1,16 @@
 "use client";
 
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePos, type CartLine, type Order } from "@/components/pos/pos-store";
 import { useTables } from "@/components/tables/tables-store";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { useMenu } from "@/components/menu/menu-store";
+import { askManagerToken } from "@/components/manager-approval";
+import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
+import { newId } from "@/lib/id";
+import { useSession } from "@/lib/session";
+import { toast } from "@/lib/toast";
 import {
   billTotals,
   CLOSED_TODAY,
@@ -21,10 +27,116 @@ import {
 } from "@/lib/bills-data";
 import type { ServiceType } from "@/lib/pos-data";
 
+/* ------------------------------------------------------------ server DTO adapter */
+
+interface ServerBillLineDto {
+  id: string;
+  name: string;
+  detail: string;
+  unitPrice: number;
+  qty: number;
+  roundNo: number;
+}
+
+interface ServerPaymentDto {
+  id: string;
+  method: "Cash" | "Card" | "JazzCash" | "Easypaisa" | "Bank" | "Account" | "Foodpanda" | "GiftVoucher";
+  amount: number;
+  tendered: number | null;
+}
+
+interface ServerRefundDto {
+  id: string;
+  amount: number;
+  reason: string;
+  actorName: string | null;
+  createdAt: number;
+}
+
+interface ServerBillDto {
+  id: string;
+  billNo: number;
+  serviceType: "dine-in" | "takeaway" | "delivery" | "foodpanda";
+  status: "open" | "parked" | "closed" | "cancelled" | "voided";
+  tableNo: string | null;
+  customerName: string;
+  guests: number;
+  serverName: string | null;
+  cashierName: string | null;
+  voidedByName: string | null;
+  voidReason: string | null;
+  discountPct: number;
+  prepaid: boolean;
+  openedAt: number;
+  closedAt: number | null;
+  lines: ServerBillLineDto[];
+  payments: ServerPaymentDto[];
+  refunds: ServerRefundDto[];
+}
+
+function fmtClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+}
+
+function minutesOfDay(ms: number): number {
+  const d = new Date(ms);
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+function mapServerMethod(m: ServerPaymentDto["method"]): BillMethod {
+  return m === "GiftVoucher" ? "Coupon" : m;
+}
+
+function mapServiceType(t: ServerBillDto["serviceType"]): ServiceType {
+  return t === "foodpanda" ? "delivery" : t;
+}
+
+function serverToClosedBill(b: ServerBillDto): ClosedBill {
+  const closedMs = b.closedAt ?? b.openedAt;
+  return {
+    no: b.billNo,
+    type: mapServiceType(b.serviceType),
+    table: b.tableNo ?? undefined,
+    customer: b.customerName.trim() || undefined,
+    guests: b.serviceType === "dine-in" ? b.guests : undefined,
+    server: b.serverName ?? undefined,
+    cashier: b.cashierName ?? CASHIER,
+    openedAt: fmtClock(b.openedAt),
+    closedAt: fmtClock(closedMs),
+    sortAt: minutesOfDay(closedMs),
+    lines: b.lines.map((l) => ({
+      name: l.name,
+      detail: l.detail || undefined,
+      qty: l.qty,
+      unit: l.unitPrice,
+      round: l.roundNo,
+    })),
+    discountPct: b.discountPct,
+    payments: b.payments.map((p) => ({
+      method: mapServerMethod(p.method),
+      amount: p.amount,
+      tendered: p.tendered ?? undefined,
+    })),
+    refunds: b.refunds.map((r) => ({
+      amount: r.amount,
+      reason: r.reason,
+      at: fmtClock(r.createdAt),
+      by: r.actorName ?? CASHIER,
+    })),
+    voided:
+      b.status === "voided" || b.status === "cancelled"
+        ? { reason: b.voidReason ?? "Voided", by: b.voidedByName ?? CASHIER }
+        : undefined,
+    prepaid: b.prepaid || undefined,
+  };
+}
+
 /* ------------------------------------------------------------ closed bills (shared state) */
 
 interface BillsState {
   closed: ClosedBill[];
+  /** DB `orders.id` indexed by `billNo` for live SQLite bills */
+  serverIdByBillNo: Record<number, string>;
   /** tables whose seeded tab has been settled, so a new party there starts a fresh bill */
   usedTabs: Set<string>;
   addClosed: (b: ClosedBill, fromTab?: string) => void;
@@ -51,19 +163,94 @@ const nowMinutes = () => {
 };
 
 export function BillsProvider({ children }: { children: ReactNode }) {
-  const [closed, setClosed] = useState<ClosedBill[]>(CLOSED_TODAY);
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const canReadBills = Boolean(
+    session &&
+      !session.locked &&
+      (session.perms?.includes("orders") || session.perms?.includes("reports")),
+  );
+
+  const billsQuery = useQuery({
+    queryKey: ["bills"],
+    queryFn: () => apiGet<{ bills: ServerBillDto[] }>("/api/bills"),
+    enabled: canReadBills,
+    staleTime: 10_000,
+  });
+
+  const [localClosed, setLocalClosed] = useState<ClosedBill[]>(CLOSED_TODAY);
   const [usedTabs, setUsedTabs] = useState<Set<string>>(new Set());
   const [discounts, setDiscounts] = useState<Record<string, number>>({});
   const [edits, setEdits] = useState<BillsState["edits"]>({});
 
+  const serverIdByBillNo = useMemo(() => {
+    const map: Record<number, string> = {};
+    for (const b of billsQuery.data?.bills ?? []) {
+      map[b.billNo] = b.id;
+    }
+    return map;
+  }, [billsQuery.data]);
+
+  const closed = useMemo(() => {
+    if (!billsQuery.isSuccess) return localClosed;
+    const serverClosed = billsQuery.data.bills
+      .filter((b) => b.status === "closed" || b.status === "voided" || b.status === "cancelled")
+      .map(serverToClosedBill);
+    if (serverClosed.length > 0) return serverClosed;
+    return localClosed;
+  }, [billsQuery.isSuccess, billsQuery.data, localClosed]);
+
   const addClosed = useCallback((b: ClosedBill, fromTab?: string) => {
-    setClosed((l) => [b, ...l.filter((x) => x.no !== b.no)]);
+    setLocalClosed((l) => [b, ...l.filter((x) => x.no !== b.no)]);
     if (fromTab) setUsedTabs((s) => new Set(s).add(fromTab));
   }, []);
 
-  const refund = useCallback((no: number, amount: number, reason: string) => {
-    setClosed((l) => l.map((b) => (b.no === no ? { ...b, refunds: [...b.refunds, { amount, reason, at: clockTime(), by: CASHIER }] } : b)));
-  }, []);
+  const refund = useCallback(
+    (no: number, amount: number, reason: string) => {
+      const serverId = serverIdByBillNo[no];
+      const actor = session?.member?.name ?? CASHIER;
+
+      if (!serverId) {
+        setLocalClosed((l) =>
+          l.map((b) =>
+            b.no === no
+              ? { ...b, refunds: [...b.refunds, { amount, reason, at: clockTime(), by: actor }] }
+              : b,
+          ),
+        );
+        return;
+      }
+
+      void (async () => {
+        try {
+          let approvalToken: string | undefined;
+          if (!session?.perms?.includes("refunds")) {
+            const approved = await askManagerToken({
+              title: `Approve Rs ${amount} refund`,
+              detail: `Bill #${no} · ${reason}`,
+              action: "refund",
+              entityId: serverId,
+              maxAmount: amount,
+            });
+            if (!approved) return;
+            approvalToken = approved.approvalToken;
+          }
+
+          await apiPost(
+            `/api/bills/${encodeURIComponent(serverId)}/refund`,
+            { amount, reason },
+            { idempotencyKey: newId(), approvalToken },
+          );
+          await queryClient.invalidateQueries({ queryKey: ["bills"] });
+          await queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+        } catch (err) {
+          const message = err instanceof ApiClientError ? err.message : "Could not record refund";
+          toast.error(message);
+        }
+      })();
+    },
+    [serverIdByBillNo, session, queryClient],
+  );
 
   const setDiscount = useCallback((key: string, pct: number | null) => {
     setDiscounts((d) => {
@@ -92,8 +279,32 @@ export function BillsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ closed, usedTabs, addClosed, refund, discounts, setDiscount, edits, saveEdit, clearEdit, keepHistoryOnly }),
-    [closed, usedTabs, addClosed, refund, discounts, setDiscount, edits, saveEdit, clearEdit, keepHistoryOnly],
+    () => ({
+      closed,
+      serverIdByBillNo,
+      usedTabs,
+      addClosed,
+      refund,
+      discounts,
+      setDiscount,
+      edits,
+      saveEdit,
+      clearEdit,
+      keepHistoryOnly,
+    }),
+    [
+      closed,
+      serverIdByBillNo,
+      usedTabs,
+      addClosed,
+      refund,
+      discounts,
+      setDiscount,
+      edits,
+      saveEdit,
+      clearEdit,
+      keepHistoryOnly,
+    ],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
@@ -111,6 +322,8 @@ export type BillState = "open" | "paid" | "part-refunded" | "refunded" | "voided
 export interface BillView {
   /** stable list key */
   key: string;
+  /** DB `orders.id` when backed by SQLite */
+  serverId?: string;
   no?: number;
   state: BillState;
   type: ServiceType;
@@ -153,9 +366,10 @@ export function stateOf(b: ClosedBill): BillState {
   return refunded >= paidAmount(b) ? "refunded" : "part-refunded";
 }
 
-function fromClosed(b: ClosedBill): BillView {
+function fromClosed(b: ClosedBill, serverId?: string): BillView {
   return {
     key: `c-${b.no}`,
+    serverId,
     no: b.no,
     state: stateOf(b),
     type: b.type,
@@ -182,6 +396,7 @@ function openFromOrder(o: Order, extra: Partial<BillView> = {}): BillView {
   const lines = posLines(o.lines);
   return {
     key: `pos-${o.number}`,
+    serverId: o.serverId,
     no: o.number,
     state: "open",
     type: o.type,
@@ -203,7 +418,7 @@ function openFromOrder(o: Order, extra: Partial<BillView> = {}): BillView {
 
 /** Every bill of the day: open ones from the floor and the terminal, then the closed ones. */
 export function useAllBills(): BillView[] {
-  const { closed, usedTabs, discounts, edits } = useBills();
+  const { closed, serverIdByBillNo, usedTabs, discounts, edits } = useBills();
   const { tables } = useTables();
   const { state } = usePos();
 
@@ -225,6 +440,7 @@ export function useAllBills(): BillView[] {
         const lines = tab?.lines ?? [];
         open.push({
           key: `t-${t.no}`,
+          serverId: tab?.no ? serverIdByBillNo[tab.no] : undefined,
           no: tab?.no,
           state: "open",
           type: "dine-in",
@@ -252,25 +468,56 @@ export function useAllBills(): BillView[] {
       open[i] = { ...b, lines, changes: mergeChanges(edit?.changes, b.changes), discountPct: pct, totals: billTotals(lines, b.type, pct) };
     }
 
-    const done = closed.map(fromClosed).sort((a, b) => b.sortAt - a.sortAt || (b.no ?? 0) - (a.no ?? 0));
+    const done = closed
+      .map((b) => fromClosed(b, serverIdByBillNo[b.no]))
+      .sort((a, b) => b.sortAt - a.sortAt || (b.no ?? 0) - (a.no ?? 0));
     open.sort((a, b) => Number(b.billRequested) - Number(a.billRequested) || a.sortAt - b.sortAt);
     return [...open, ...done];
-  }, [closed, usedTabs, discounts, edits, tables, state.order, state.held]);
+  }, [closed, serverIdByBillNo, usedTabs, discounts, edits, tables, state.order, state.held]);
 }
 
 /* ------------------------------------------------------------ actions that touch several stores */
 
 export function useBillActions() {
-  const { addClosed, refund, setDiscount, clearEdit, keepHistoryOnly } = useBills();
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const { addClosed, refund, setDiscount, clearEdit, keepHistoryOnly, serverIdByBillNo } = useBills();
   const { state, dispatch } = usePos();
   const { items } = useMenu();
   const tables = useTables();
   const { recordSale } = useDashboard();
+  const actorName = session?.member?.name ?? CASHIER;
 
   /** Take payment for an open bill: it closes, the table goes to cleaning and the sale counts. */
   const settle = (b: BillView, payments: BillPayment[]) => {
     const no = b.no ?? b.posNumber ?? Math.floor(Date.now() / 1000) % 100000;
     const at = clockTime();
+    const serverId = b.serverId ?? (b.no ? serverIdByBillNo[b.no] : undefined);
+    const primary = payments[0];
+
+    if (serverId && primary) {
+      const apiMethod = primary.method === "Coupon" ? "Cash" : primary.method;
+      void apiPost(
+        `/api/orders/${encodeURIComponent(serverId)}/pay`,
+        {
+          method: apiMethod,
+          tendered: primary.tendered,
+          discountPct: b.discountPct,
+        },
+        { idempotencyKey: newId() },
+      )
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["bills"] });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+        })
+        .catch((err) => {
+          const msg = err instanceof ApiClientError ? err.message : "Server payment failed";
+          toast.error(msg);
+        });
+    }
+
     addClosed(
       {
         no,
@@ -279,7 +526,7 @@ export function useBillActions() {
         customer: b.customer,
         guests: b.guests,
         server: b.server,
-        cashier: CASHIER,
+        cashier: actorName,
         openedAt: b.opened || (b.minutesOpen ? timeAgo(b.minutesOpen) : at),
         closedAt: at,
         sortAt: nowMinutes(),
@@ -296,7 +543,7 @@ export function useBillActions() {
     setDiscount(b.key, null);
     clearEdit(b.key);
     const main = payments[0]?.method ?? "Cash";
-    recordSale({ cashier: CASHIER, where: b.table ? `Table ${b.table}` : b.type === "takeaway" ? "Takeaway" : "Delivery", amount: b.totals.total, pay: main === "Foodpanda" ? "Online" : main, branch: "gulberg" });
+    recordSale({ cashier: actorName, where: b.table ? `Table ${b.table}` : b.type === "takeaway" ? "Takeaway" : "Delivery", amount: b.totals.total, pay: main === "Foodpanda" ? "Online" : main, branch: "gulberg" });
     return no;
   };
 
@@ -304,6 +551,38 @@ export function useBillActions() {
   const voidOpen = (b: BillView, reason: string) => {
     const at = clockTime();
     const no = b.no ?? b.posNumber ?? Math.floor(Date.now() / 1000) % 100000;
+    const serverId = b.serverId ?? (b.no ? serverIdByBillNo[b.no] : undefined);
+
+    if (serverId) {
+      void (async () => {
+        try {
+          let approvalToken: string | undefined;
+          if (!session?.perms?.includes("voids")) {
+            const approved = await askManagerToken({
+              title: `Void bill #${no}`,
+              detail: reason,
+              action: "void",
+              entityId: serverId,
+              maxAmount: b.totals.total,
+            });
+            if (!approved) return;
+            approvalToken = approved.approvalToken;
+          }
+          await apiPost(
+            `/api/bills/${encodeURIComponent(serverId)}/void`,
+            { reason },
+            { approvalToken },
+          );
+          await queryClient.invalidateQueries({ queryKey: ["bills"] });
+          await queryClient.invalidateQueries({ queryKey: ["tables"] });
+          await queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        } catch (err) {
+          const msg = err instanceof ApiClientError ? err.message : "Could not void bill";
+          toast.error(msg);
+        }
+      })();
+    }
+
     addClosed(
       {
         no,
@@ -312,7 +591,7 @@ export function useBillActions() {
         customer: b.customer,
         guests: b.guests,
         server: b.server,
-        cashier: CASHIER,
+        cashier: actorName,
         openedAt: b.opened || (b.minutesOpen ? timeAgo(b.minutesOpen) : at),
         closedAt: at,
         sortAt: nowMinutes(),
@@ -320,7 +599,7 @@ export function useBillActions() {
         discountPct: b.discountPct,
         payments: [],
         refunds: [],
-        voided: { reason, by: CASHIER },
+        voided: { reason, by: actorName },
         changes: b.changes,
       },
       b.table,
@@ -377,6 +656,7 @@ export function useBillActions() {
     dispatch({
       type: "loadBill",
       order: {
+        serverId: b.serverId,
         number: b.no,
         type: b.type,
         table: b.table ?? null,
