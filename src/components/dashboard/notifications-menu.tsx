@@ -1,0 +1,186 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { Popover } from "radix-ui";
+import { Bell, BellOff, Bike, Boxes, CalendarClock, CalendarX2, CheckCheck, ChevronRight, Clock3, ConciergeBell, type LucideIcon } from "lucide-react";
+import { useKitchen } from "./kitchen-store";
+import { notifiesInApp, useSettings } from "@/lib/use-settings";
+import { cn } from "@/lib/utils";
+
+type Kind = "late" | "ready" | "stock" | "booking" | "rider" | "staff-late" | "absent";
+
+interface Note {
+  id: string;
+  kind: Kind;
+  title: string;
+  body: string;
+  /** "8 min ago", "1 d ago" */
+  time: string;
+  href?: string;
+}
+
+const ICON: Record<Kind, LucideIcon> = {
+  late: Clock3,
+  ready: ConciergeBell,
+  stock: Boxes,
+  booking: CalendarClock,
+  rider: Bike,
+  "staff-late": Clock3,
+  absent: CalendarX2,
+};
+/** Kinds that need someone to act: their icon is drawn in red rather than brand orange. */
+const URGENT = new Set<Kind>(["late", "absent"]);
+
+/** Earlier alerts of the day, newest first. Demo data until the backend sends them. */
+const HISTORY: Note[] = [
+  { id: "stock-chicken", kind: "stock", title: "Chicken (boneless) is running low", body: "6 kg left, below the reorder level of 15 kg. Order more before dinner.", time: "12 min ago", href: "/settings" },
+  { id: "book-zain", kind: "booking", title: "New booking: Zain & family", body: "6 guests tonight at 9:00 PM, table T11 held.", time: "25 min ago", href: "/reservations" },
+  { id: "rider-1046", kind: "rider", title: "Rider picked up order #1046", body: "Kashif is on the way to DHA Phase 5, about 18 min.", time: "31 min ago" },
+  { id: "staff-imran", kind: "staff-late", title: "Imran Ali came in late", body: "In at 7:10 PM, 40 min after the shift started.", time: "1 h ago", href: "/staff" },
+  { id: "absent-sana", kind: "absent", title: "Sana Iqbal marked absent", body: "No check-in by the end of the shift. Ask the manager to correct it if she was at work.", time: "1 d ago", href: "/staff" },
+  { id: "stock-mint", kind: "stock", title: "Fresh mint is running low", body: "4 bunches left, below the reorder level of 10.", time: "1 d ago", href: "/settings" },
+  { id: "staff-hamza", kind: "staff-late", title: "Hamza Tariq came in late", body: "In at 3:22 PM, 22 min after the shift started.", time: "1 d ago", href: "/staff" },
+  { id: "book-farah", kind: "booking", title: "Booking changed: Farah Siddiqui", body: "Moved to 8:30 PM, still 2 guests.", time: "2 d ago", href: "/reservations" },
+];
+/** What was unread when the app opened: the newest three. */
+const FIRST_UNREAD = ["stock-chicken", "book-zain", "rider-1046"];
+
+/**
+ * The bell in the top bar and its panel: every alert newest first, unread ones tinted with a dot,
+ * "Mark all read" in the header and "Clear read" in the footer. Live kitchen alerts sit on top.
+ */
+export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
+  const { tickets, lateTickets } = useKitchen();
+  const s = useSettings();
+  const [read, setRead] = useState<Set<string>>(() => new Set(HISTORY.map((n) => n.id).filter((id) => !FIRST_UNREAD.includes(id))));
+  const [cleared, setCleared] = useState<Set<string>>(() => new Set());
+
+  // Settings › Notifications: only the alerts set to show "In the app" appear here
+  const kindSetting: Partial<Record<Kind, string>> = { late: "late", stock: "stock", booking: "reservations" };
+  const allowed = (k: Kind) => !kindSetting[k] || notifiesInApp(kindSetting[k] as Parameters<typeof notifiesInApp>[0], s);
+
+  const list = useMemo(() => {
+    const live: Note[] = [
+      ...lateTickets.map((t) => ({ id: `late-${t.id}`, kind: "late" as const, title: `Order ${t.id} is running late`, body: `Open for ${Math.floor(t.elapsed / 60)} min at the kitchen. Check with the station.`, time: "Now", href: "/kitchen" })),
+      ...tickets.filter((t) => t.status === "ready").map((t) => ({ id: `ready-${t.id}`, kind: "ready" as const, title: `Order ${t.id} is ready at the pass`, body: `${t.source}. Serve or hand it to the rider.`, time: "Now", href: "/kitchen" })),
+    ];
+    return [...live, ...HISTORY].filter((n) => allowed(n.kind) && !cleared.has(n.id));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- allowed only reads settings
+  }, [tickets, lateTickets, s, cleared]);
+
+  const unread = list.filter((n) => !read.has(n.id)).length;
+  const readCount = list.length - unread;
+  const markRead = (id: string) => setRead((r) => new Set(r).add(id));
+  const markAll = () => setRead((r) => new Set([...r, ...list.map((n) => n.id)]));
+  const clearRead = () => setCleared((c) => new Set([...c, ...list.filter((n) => read.has(n.id)).map((n) => n.id)]));
+
+  return (
+    <Popover.Root>
+      <Popover.Trigger asChild>
+        <button type="button" aria-label={unread ? `Notifications, ${unread} new` : "Notifications"} className={buttonClass}>
+          <Bell className="size-[19px]" strokeWidth={1.9} />
+          {unread > 0 && <span className="absolute top-2 right-2.5 size-2 rounded-full bg-[#ea580c] ring-2 ring-[#fdfbf9] dark:ring-card" />}
+        </button>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          align="end"
+          sideOffset={10}
+          collisionPadding={12}
+          aria-label="Notifications"
+          className="z-50 flex max-h-[min(480px,calc(100svh-90px))] w-[min(340px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-[18px] bg-white text-foreground shadow-[0_24px_60px_-18px_rgba(43,29,22,0.28)] ring-1 ring-[#efe4dc] outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 dark:bg-popover dark:ring-white/10"
+        >
+          {/* header */}
+          <div className="flex items-start gap-3 border-b border-[#f3ece6] px-4 pt-3 pb-2.5 dark:border-white/[0.07]">
+            <div className="min-w-0 flex-1">
+              <p className="text-[14.5px] font-semibold tracking-[-0.015em] text-[#2b1d16] dark:text-white">Notifications</p>
+              <p className="text-[11.5px] text-[#8a7466] dark:text-white/50">{unread ? `${unread} new` : "All caught up"}</p>
+            </div>
+            <button
+              type="button"
+              onClick={markAll}
+              disabled={!unread}
+              className="-mr-1.5 inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-semibold text-[#c2410c] transition-colors hover:bg-[#fff3ea] disabled:pointer-events-none disabled:text-[#c9bcb2] dark:text-[#fdba74] dark:hover:bg-white/[0.06] dark:disabled:text-white/25"
+            >
+              <CheckCheck className="size-3.5" /> Mark all read
+            </button>
+          </div>
+
+          {/* list */}
+          {list.length ? (
+            <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5 [scrollbar-width:thin]">
+              {list.map((n) => {
+                const Icon = ICON[n.kind];
+                const isNew = !read.has(n.id);
+                const body = (
+                  <>
+                    <span
+                      className={cn(
+                        "grid size-8 shrink-0 place-items-center rounded-[10px] border",
+                        isNew ? "border-[#f6d5c0] bg-white dark:border-[#f26b2a]/30 dark:bg-white/[0.04]" : "border-[#efe8e2] bg-[#faf8f6] dark:border-white/10 dark:bg-white/[0.03]",
+                        URGENT.has(n.kind) ? "text-[#b91c1c] dark:text-[#f87171]" : "text-[#e2541b] dark:text-[#ff8a4c]",
+                      )}
+                    >
+                      <Icon className="size-[15px]" strokeWidth={1.8} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-start gap-2">
+                        <span className={cn("min-w-0 flex-1 text-[12.5px] leading-[18px] tracking-[-0.01em] text-[#2b1d16] dark:text-white", isNew ? "font-semibold" : "font-medium")}>{n.title}</span>
+                        {isNew && <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-[#ea580c]" aria-label="Unread" />}
+                      </span>
+                      <span className="block text-[11.5px] leading-4 text-[#78716c] dark:text-white/55">{n.body}</span>
+                      <span className="mt-1 block text-[9.5px] font-semibold tracking-[0.08em] text-[#a8a29e] uppercase dark:text-white/55 dark:text-white/35">{n.time}</span>
+                    </span>
+                  </>
+                );
+                const cls = cn(
+                  "flex w-full items-start gap-2.5 rounded-[12px] px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]/40",
+                  isNew ? "bg-[#fff6f0] hover:bg-[#fff0e6] dark:bg-[#f26b2a]/[0.08] dark:hover:bg-[#f26b2a]/[0.12]" : "hover:bg-[#faf8f6] dark:hover:bg-white/[0.04]",
+                );
+                return (
+                  <li key={n.id}>
+                    {n.href ? (
+                      <Popover.Close asChild>
+                        <Link href={n.href} onClick={() => markRead(n.id)} className={cls}>
+                          {body}
+                        </Link>
+                      </Popover.Close>
+                    ) : (
+                      <button type="button" onClick={() => markRead(n.id)} className={cls}>
+                        {body}
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="flex flex-col items-center px-6 py-12 text-center">
+              <span className="grid size-12 place-items-center rounded-2xl bg-[#faf8f6] text-[#a8a29e] dark:bg-white/[0.05]">
+                <BellOff className="size-5" />
+              </span>
+              <p className="mt-3 text-[14px] font-medium">No notifications</p>
+              <p className="mt-1 text-[12.5px] text-muted-foreground">New alerts from the kitchen, stock and staff show here.</p>
+            </div>
+          )}
+
+          {/* footer */}
+          <div className="flex h-10 items-center border-t border-[#f3ece6] bg-[#fdfbf9] px-4 dark:border-white/[0.07] dark:bg-white/[0.02]">
+            <span className="text-[11.5px] text-[#8a7466] tabular-nums dark:text-white/50">Last {list.length}</span>
+            <span className="flex-1" />
+            <button
+              type="button"
+              onClick={clearRead}
+              disabled={!readCount}
+              className="-mr-2 inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-semibold text-[#c2410c] transition-colors hover:bg-[#fff3ea] disabled:pointer-events-none disabled:text-[#c9bcb2] dark:text-[#fdba74] dark:hover:bg-white/[0.06] dark:disabled:text-white/25"
+            >
+              Clear read <ChevronRight className="size-3.5" />
+            </button>
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+

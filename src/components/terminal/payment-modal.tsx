@@ -1,0 +1,756 @@
+"use client";
+
+import { useLayoutEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { toast } from "@/lib/toast";
+import { Banknote, BookUser, CreditCard, Info, Landmark, Minus, Plus, Printer, Smartphone, Split, Ticket, TicketPercent, X } from "lucide-react";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { computeTotals, usePos, type Order, type Totals } from "@/components/pos/pos-store";
+import { orderLabel, useOrderActions, type PayMethod } from "@/components/pos/use-order-actions";
+import { GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
+import { fmt } from "@/lib/format";
+import type { PayKind } from "@/lib/pricing";
+import type { Settings } from "@/lib/settings";
+import { billCode, dateText, drawerOpens, orderCode, receiptPrintText, timeText, useSettings } from "@/lib/use-settings";
+import { cn } from "@/lib/utils";
+
+const rs = (n: number) => `Rs ${fmt(n)}`;
+
+/** The ways to pay, each switched on or off in Settings › Payments. */
+type Method = "cash" | "card" | "wallet" | "bank" | "account" | "coupon";
+const CARD_BRANDS = ["Visa", "Mastercard", "UnionPay", "PayPak"] as const;
+type CardBrand = (typeof CARD_BRANDS)[number];
+type Wallet = "JazzCash" | "Easypaisa";
+
+const METHODS: { id: Method; label: string; sub: string; icon: typeof Banknote }[] = [
+  { id: "cash", label: "Cash", sub: "Notes & coins", icon: Banknote },
+  { id: "card", label: "Bank card", sub: "Debit / credit", icon: CreditCard },
+  { id: "wallet", label: "Wallet", sub: "JazzCash · Easypaisa", icon: Smartphone },
+  { id: "bank", label: "Bank transfer", sub: "IBFT / Raast", icon: Landmark },
+  { id: "account", label: "On account", sub: "Pay later", icon: BookUser },
+  { id: "coupon", label: "Coupon", sub: "Code or voucher", icon: Ticket },
+];
+
+/** Short names for the “Paying by” buttons. */
+const SHORT: Record<Method, string> = { cash: "Cash", card: "Card", wallet: "Wallet", bank: "Bank transfer", account: "On account", coupon: "Coupon" };
+
+const methodOn = (m: Method, s: Settings) =>
+  m === "cash" ? s.methods.cash : m === "card" ? s.methods.card : m === "wallet" ? s.methods.jazzcash || s.methods.easypaisa : m === "bank" ? s.methods.bank : m === "account" ? s.methods.credit : s.promoCodes;
+
+/** Tax follows how the money is paid: card and wallets can carry the lower rate (Settings › Taxes). */
+const kindOf = (m: Method | null): PayKind => (m === "card" ? "card" : m === "wallet" ? "wallet" : "cash");
+
+/** Exact, then the round notes a customer is likely to hand over. */
+function quickCash(due: number) {
+  const ups = [500, 1000, 5000].map((step) => Math.ceil(due / step) * step);
+  return [...new Set([due, ...ups])].filter((v) => v >= due).slice(0, 4);
+}
+
+interface Paid {
+  order: Order;
+  totals: Totals;
+  voucher: { code: string; value: number } | null;
+  promo: string | null;
+  rest: { label: string; amount: number; tendered: number } | null;
+  tip: number;
+  time: string;
+}
+
+/* ---------------------------------------------------------------- summary */
+
+function SumRow({ label, value, strong, accent }: { label: string; value: string; strong?: boolean; accent?: boolean }) {
+  return (
+    <div className={cn("flex items-center justify-between gap-3", strong ? "text-[15px] font-semibold text-foreground" : "text-[13px] text-muted-foreground")}>
+      <span>{label}</span>
+      <span className={cn("tabular-nums", accent && "text-green-600")}>{value}</span>
+    </div>
+  );
+}
+
+/* Shared looks for the payment sheet: plain white cards on a warm grey, ink for what is chosen, orange only on the pay button. */
+const CARD = "rounded-2xl border border-[#e7e1da] bg-white dark:border-white/10 dark:bg-white/[0.04]";
+const CHOICE = "grid h-10 place-items-center rounded-lg border text-[13px] transition-colors";
+const CHOICE_ON = "border-[#231d19] bg-[#231d19] font-semibold text-white dark:border-white dark:bg-white dark:text-[#231d19]";
+const CHOICE_OFF = "border-[#e7e1da] text-[#3b332d] hover:border-[#cfc6bc] dark:border-white/10 dark:text-white/80 dark:hover:border-white/25";
+const FIELD =
+  "h-11 w-full rounded-lg border border-[#e7e1da] bg-white px-3.5 text-[13px] outline-none placeholder:text-[#a89c92] focus:border-[#231d19] dark:border-white/10 dark:bg-transparent dark:focus:border-white/40";
+
+/** Every charge line the settings put on a bill, shared by the summary and the receipt. */
+function chargeLines(t: Totals, order: Order, s: Settings, short = false) {
+  const out: { label: string; value: string; accent?: boolean }[] = [];
+  if (t.discount > 0) out.push({ label: `Discount (${order.discountPct}%)`, value: `−${fmt(t.discount)}`, accent: true });
+  if (t.service > 0) out.push({ label: `Service (${t.servicePct}%)`, value: fmt(t.service) });
+  if (t.packaging > 0) out.push({ label: "Packaging", value: fmt(t.packaging) });
+  if (t.delivery > 0) out.push({ label: "Delivery fee", value: fmt(t.delivery) });
+  if (t.freeDelivery) out.push({ label: "Delivery", value: "Free", accent: true });
+  if (s.showTaxBreak || !short) out.push({ label: `${t.inclusive ? "Incl. sales tax" : "Sales tax"} (${t.taxPct}%)`, value: fmt(t.tax) });
+  if (t.roundOff) out.push({ label: "Round off", value: `${t.roundOff > 0 ? "+" : "−"}${fmt(Math.abs(t.roundOff))}` });
+  return out;
+}
+
+/** The left card: the order written out like a printed slip. */
+function OrderSlip({ order, totals, voucher, tip, tipPct }: { order: Order; totals: Totals; voucher: number; tip: number; tipPct: number }) {
+  const s = useSettings();
+  const now = new Date();
+  const badge = order.type === "dine-in" ? (order.table ? `Table ${order.table}` : "Dine-in") : order.type === "takeaway" ? "Takeaway" : "Delivery";
+  const who = order.type === "dine-in" ? `${order.guests} guest${order.guests === 1 ? "" : "s"}` : order.customer.name.trim() || (order.type === "takeaway" ? "Walk-in" : "Customer");
+  return (
+    <div className={cn(CARD, "flex min-h-0 flex-1 flex-col px-6 py-5")}>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[17px] font-semibold">Order {orderCode(order.number, s)}</p>
+        <span className="shrink-0 rounded-md border border-[#e7e1da] px-2 py-0.5 text-[12.5px] font-medium text-[#3b332d] dark:border-white/15 dark:text-white/80">{badge}</span>
+      </div>
+      <p className="mt-1 text-[12.5px] leading-snug text-muted-foreground">
+        {who}, {dateText(now, s)}, {timeText(now, s)}. {totals.items} item{totals.items === 1 ? "" : "s"}.
+      </p>
+
+      <ul className="mt-4 min-h-0 flex-1 space-y-3.5 overflow-y-auto border-t border-dashed border-[#dcd3c9] pt-4 [scrollbar-width:thin] dark:border-white/15">
+        {order.lines.map((l) => (
+          <li key={l.key} className="flex gap-3 text-[13.5px]">
+            <span className="grid h-6 min-w-7 shrink-0 place-items-center rounded-md bg-[#f4f0ec] px-1 text-[12px] font-medium text-[#3b332d] tabular-nums dark:bg-white/10 dark:text-white/80">{l.qty}×</span>
+            <span className="min-w-0 flex-1 leading-snug">
+              <span className="block truncate font-medium">{l.name}</span>
+              {(l.variant || l.modifiers.length > 0) && <span className="block truncate text-[12px] text-muted-foreground">{[l.variant, ...l.modifiers].filter(Boolean).join(" · ")}</span>}
+            </span>
+            <span className="tabular-nums">{fmt(l.qty * l.unitPrice)}</span>
+          </li>
+        ))}
+      </ul>
+
+      <div className="space-y-1.5 border-t border-dashed border-[#dcd3c9] pt-4 dark:border-white/15">
+        <SumRow label="Subtotal" value={fmt(totals.subtotal)} />
+        {chargeLines(totals, order, s).map((r) => (
+          <SumRow key={r.label} label={r.label} value={r.value} accent={r.accent} />
+        ))}
+        {tip > 0 && <SumRow label={`Tip, ${tipPct}%`} value={fmt(tip)} />}
+        <div className="pt-1.5">
+          <SumRow label="Total" value={rs(totals.total + tip)} strong />
+        </div>
+        {voucher > 0 && <SumRow label="Gift voucher" value={`−${fmt(Math.min(voucher, totals.total))}`} accent />}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- receipt */
+
+/** A small QR-like stamp for the PRA invoice number (decorative: the real one comes from PRA's server). */
+function qrCells(seed: string) {
+  let h = [...seed].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  return Array.from({ length: 121 }, () => {
+    h = (h * 1103515245 + 12345) >>> 0;
+    return (h >> 16) & 1;
+  });
+}
+
+function InvoiceQr({ seed }: { seed: string }) {
+  const cells = qrCells(seed);
+  const finder = (x: number, y: number) => (x < 3 && y < 3) || (x > 7 && y < 3) || (x < 3 && y > 7);
+  return (
+    <svg viewBox="0 0 11 11" className="mx-auto size-16" shapeRendering="crispEdges" aria-label="PRA invoice QR code">
+      {cells.map((on, i) => {
+        const x = i % 11, y = Math.floor(i / 11);
+        return (finder(x, y) ? !(x % 10 === 1 && y % 10 === 1) && !(x === 9 && y === 1) : on) ? <rect key={i} x={x} y={y} width={1} height={1} fill="currentColor" /> : null;
+      })}
+    </svg>
+  );
+}
+
+const URDU_THANKS = "تشریف آوری کا شکریہ! دوبارہ ضرور آئیں";
+
+/** The receipt as Settings › Billing & receipt lays it out: name, address, tax numbers, lines, QR and footer — drawn as the printed paper slip. */
+function Receipt({ paid }: { paid: Paid }) {
+  const s = useSettings();
+  const { order, totals } = paid;
+  const voucherUsed = paid.voucher ? Math.min(paid.voucher.value, totals.total) : 0;
+  const branch = s.branches.gulberg;
+  const rule = "border-t border-dashed border-[#bdb5ad]";
+  return (
+    <div className="[filter:drop-shadow(0_1px_1px_rgba(35,29,25,0.08))_drop-shadow(0_6px_14px_rgba(35,29,25,0.08))] print:[filter:none]">
+      <div className={cn("receipt bg-white px-5 pt-6 pb-4 font-mono text-[11.5px] leading-[1.55] text-[#231d19]", s.paper === "58" ? "w-[236px]" : "w-[300px]")}>
+        <div className="text-center">
+          <p className="text-[14px] font-bold tracking-wide uppercase">{s.receiptName || s.name}</p>
+          <p>Gulberg branch</p>
+          {s.showAddress && (
+            <p className="text-[#5e554d]">
+              {branch.address}
+              <br />
+              Tel {branch.phone}
+            </p>
+          )}
+          {s.showNtn && (
+            <p className="text-[#5e554d]">
+              NTN {s.ntn} · {s.authority} {s.praNo}
+            </p>
+          )}
+        </div>
+
+        <div className={cn(rule, "mt-3 space-y-0.5 pt-2")}>
+          <Line label="Invoice" value={billCode(order.number, s)} />
+          <Line label="Date" value={`${dateText(new Date(), s)} ${paid.time}`} />
+          <Line label="Order" value={orderLabel(order)} />
+          {s.showWaiter && <Line label="Cashier" value={`Ali${order.type === "dine-in" && order.guests ? ` · ${order.guests} guests` : ""}`} />}
+        </div>
+
+        <div className={cn(rule, "mt-2 pt-2")}>
+          <div className="flex justify-between border-b border-dashed border-[#bdb5ad] pb-1 text-[11.5px] font-bold tracking-wider uppercase">
+            <span>Item</span>
+            <span>Amount</span>
+          </div>
+          <div className="mt-1.5 space-y-1">
+            {order.lines.map((l) => (
+              <div key={l.key}>
+                <div className="flex justify-between gap-3">
+                  <span className="min-w-0">
+                    {l.qty} × {l.name}
+                    {l.variant ? ` (${l.variant})` : ""}
+                  </span>
+                  <span className="shrink-0 tabular-nums">{fmt(l.qty * l.unitPrice)}</span>
+                </div>
+                {l.qty > 1 && <p className="pl-4 text-[#5e554d]">@ {fmt(l.unitPrice)} each</p>}
+                {s.showNotes && l.note && <p className="pl-4 text-[#5e554d]">↳ {l.note}</p>}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className={cn(rule, "mt-2 space-y-0.5 pt-2")}>
+          <Line label="Subtotal" value={fmt(totals.subtotal)} strong />
+          {chargeLines(totals, order, s, true).map((r) => (
+            <Line key={r.label} label={r.label === `Discount (${order.discountPct}%)` && paid.promo ? `Discount ${paid.promo} (${order.discountPct}%)` : r.label} value={r.value} />
+          ))}
+        </div>
+        <div className="mt-2 flex justify-between border-y-2 border-double border-[#231d19] py-1.5 text-[14px] font-bold">
+          <span>TOTAL</span>
+          <span className="tabular-nums">{rs(totals.total)}</span>
+        </div>
+        <div className="mt-2 space-y-0.5">
+          {!s.showTaxBreak && <p className="text-right text-[#5e554d]">incl. {fmt(totals.tax)} sales tax</p>}
+          {paid.voucher && <Line label={`Voucher ${paid.voucher.code}`} value={fmt(voucherUsed)} />}
+          {paid.tip > 0 && <Line label="Tip" value={fmt(paid.tip)} />}
+          {paid.rest && <Line label={paid.rest.label} value={fmt(paid.rest.tendered)} />}
+          {paid.rest && paid.rest.tendered > paid.rest.amount + paid.tip && <Line label="Change" value={fmt(paid.rest.tendered - paid.rest.amount - paid.tip)} />}
+        </div>
+
+        {s.showQr && s.connected.pra && (
+          <div className={cn(rule, "mt-3 pt-3 text-center")}>
+            <InvoiceQr seed={`${s.praNo}-${order.number}`} />
+            <p className="mt-1 text-[10.5px] text-[#5e554d]">
+              {s.authority} invoice {s.praNo}-{order.number}
+            </p>
+          </div>
+        )}
+        <div className={cn(rule, "mt-3 space-y-1 pt-3 text-center text-[#5e554d]")}>
+          {s.footerLang !== "ur" && s.footer && <p>{s.footer}</p>}
+          {s.footerLang !== "en" && (
+            <p dir="rtl" lang="ur" className="font-sans">
+              {URDU_THANKS}
+            </p>
+          )}
+        </div>
+      </div>
+      {/* the torn edge where the printer cut the paper */}
+      <div aria-hidden className="h-2 w-full bg-[linear-gradient(135deg,#fff_50%,transparent_50%),linear-gradient(-135deg,#fff_50%,transparent_50%)] bg-[length:10px_10px] bg-repeat-x print:hidden" />
+    </div>
+  );
+}
+
+/** Shows the whole slip at once: when the window is too short it shrinks the slip to fit, the way a print preview does. */
+function FitSlip({ children, reserve }: { children: React.ReactNode; reserve: number }) {
+  const slip = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState<{ scale: number; w: number; h: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = slip.current;
+    if (!el) return;
+    const fit = () => {
+      const room = Math.min(window.innerHeight * 0.92, 900) - reserve;
+      const scale = Math.min(1, room / el.offsetHeight);
+      setSize({ scale, w: el.offsetWidth * scale, h: el.offsetHeight * scale });
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    window.addEventListener("resize", fit);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", fit);
+    };
+  }, [reserve]);
+  return (
+    <div className="relative mx-auto overflow-hidden print:overflow-visible" style={size ? { width: size.w, height: size.h } : undefined}>
+      <div ref={slip} style={{ transform: `scale(${size?.scale ?? 1})`, transformOrigin: "top left" }} className="w-max print:!transform-none">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Line({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
+  return (
+    <div className={cn("flex justify-between gap-3", strong && "text-[12.5px] font-bold")}>
+      <span className="truncate">{label}</span>
+      <span className="tabular-nums">{value}</span>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- method panels */
+
+function CashPanel({ due, tendered, setTendered, onEnter, quick }: { due: number; tendered: string; setTendered: (v: string) => void; onEnter: () => void; quick: boolean }) {
+  const cash = Number(tendered.replace(/[^\d]/g, "")) || 0;
+  const short = cash > 0 && cash < due;
+  return (
+    <div className="space-y-3">
+      <label className="block space-y-1.5">
+        <span className="text-[13px] font-medium">Cash received</span>
+        <div className="flex h-12 items-center gap-2 rounded-lg border border-[#e7e1da] px-4 focus-within:border-[#231d19] dark:border-white/10 dark:focus-within:border-white/40">
+          <span className="text-[13px] text-muted-foreground">Rs</span>
+          <input
+            autoFocus
+            inputMode="numeric"
+            value={tendered}
+            onChange={(e) => setTendered(e.target.value.replace(/[^\d]/g, ""))}
+            onKeyDown={(e) => e.key === "Enter" && onEnter()}
+            placeholder={fmt(due)}
+            className="h-full min-w-0 flex-1 bg-transparent text-[18px] font-semibold tabular-nums outline-none placeholder:font-normal placeholder:text-[#c9bfb5]"
+          />
+        </div>
+      </label>
+      {/* Settings › Payments › quick cash buttons */}
+      {quick && (
+        <div className="grid grid-cols-4 gap-1.5">
+          {quickCash(due).map((v, i) => (
+            <button key={v} type="button" onClick={() => setTendered(String(v))} className={cn(CHOICE, "tabular-nums", cash === v ? CHOICE_ON : CHOICE_OFF)}>
+              {i === 0 ? "Exact" : fmt(v)}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="flex items-baseline justify-between border-t border-dashed border-[#dcd3c9] pt-3 dark:border-white/15">
+        <span className="text-[13px] text-muted-foreground">{short ? "Still short" : "Change to give"}</span>
+        <span className={cn("text-[20px] font-semibold tabular-nums", short && "text-red-600")}>{short ? rs(due - cash) : rs(Math.max(0, cash - due))}</span>
+      </div>
+    </div>
+  );
+}
+
+function Seg<T extends string>({ value, options, onChange }: { value: T; options: readonly T[]; onChange: (v: T) => void }) {
+  return (
+    <div role="radiogroup" className="grid gap-1.5" style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0,1fr))` }}>
+      {options.map((b) => (
+        <button key={b} type="button" role="radio" aria-checked={value === b} onClick={() => onChange(b)} className={cn(CHOICE, "h-9 truncate px-1 text-[12px]", value === b ? CHOICE_ON : CHOICE_OFF)}>
+          {b}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** The dashed “what to do now” box from the chosen design: one icon, one line, one hint. */
+function Prompt({ icon: Icon, title, children, grow }: { icon: typeof Banknote; title: string; children?: React.ReactNode; grow?: boolean }) {
+  return (
+    <div className={cn("flex flex-col items-center justify-center rounded-xl border border-dashed border-[#d6ccc1] px-6 py-5 text-center dark:border-white/15", grow && "min-h-[140px] flex-1")}>
+      <Icon className="size-6 text-[#3b332d] dark:text-white/80" strokeWidth={1.6} />
+      <p className="mt-2 text-[14.5px] font-semibold">{title}</p>
+      {children && <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted-foreground">{children}</div>}
+    </div>
+  );
+}
+
+function CardPanel({ due, brand, setBrand, approval, setApproval }: { due: number; brand: CardBrand; setBrand: (b: CardBrand) => void; approval: string; setApproval: (v: string) => void }) {
+  return (
+    <div className="flex flex-1 flex-col gap-3">
+      <Prompt icon={CreditCard} title="Tap, insert or swipe the card" grow>
+        Charge <span className="tabular-nums">{rs(due)}</span> on the card machine, then confirm here
+      </Prompt>
+      <div className="grid gap-2">
+        <Seg value={brand} options={CARD_BRANDS} onChange={setBrand} />
+        <input
+          value={approval}
+          onChange={(e) => setApproval(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8))}
+          placeholder="Approval code"
+          aria-label="Approval code from the card slip (optional)"
+          className={cn(FIELD, "h-9 tracking-wider uppercase placeholder:tracking-normal placeholder:normal-case")}
+        />
+      </div>
+    </div>
+  );
+}
+
+function InfoPanel({ icon: Icon, children }: { icon: typeof Banknote; children: React.ReactNode }) {
+  return (
+    <div className="flex gap-3 rounded-xl border border-dashed border-[#d6ccc1] p-3.5 text-[12.5px] leading-relaxed text-muted-foreground dark:border-white/15">
+      <Icon className="mt-0.5 size-4 shrink-0 text-foreground" />
+      <div>{children}</div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- modal body */
+
+function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => void }) {
+  const { dispatch } = usePos();
+  const { order, completePayment } = useOrderActions();
+  const s = useSettings();
+  const methods = METHODS.filter((m) => methodOn(m.id, s));
+  const wallets = (["JazzCash", "Easypaisa"] as const).filter((w) => (w === "JazzCash" ? s.methods.jazzcash : s.methods.easypaisa));
+  const restOptions = methods.filter((m) => m.id === "cash" || m.id === "card");
+  const [picked, setMethod] = useState<Method | null>(null);
+  const method: Method | null = picked && methods.some((m) => m.id === picked) ? picked : (methods[0]?.id ?? null);
+  // what pays whatever a gift voucher leaves over
+  const [restPicked, setRestMethod] = useState<"cash" | "card">("cash");
+  const restMethod = restOptions.some((m) => m.id === restPicked) ? restPicked : ((restOptions[0]?.id as "cash" | "card" | undefined) ?? "cash");
+  const [tendered, setTendered] = useState("");
+  const [brand, setBrand] = useState<CardBrand>("Visa");
+  const [wallet, setWallet] = useState<Wallet>("JazzCash");
+  const [approval, setApproval] = useState("");
+  const [code, setCode] = useState("");
+  const [promo, setPromo] = useState<string | null>(null);
+  const [voucher, setVoucher] = useState<{ code: string; value: number } | null>(null);
+  const [tipPct, setTipPct] = useState(0);
+  const [split, setSplit] = useState(1);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [paid, setPaid] = useState<Paid | null>(null);
+
+  const voucherValue = voucher?.value ?? 0;
+  // the bill at the tax rate for how it is being paid
+  const payingBy: Method | null = method === "coupon" ? restMethod : method;
+  const totals = computeTotals(order, { s, pay: kindOf(payingBy) });
+  const due = Math.max(0, totals.total - voucherValue);
+  // which way the money (if any is left) is collected
+  const via: Method | null = due === 0 ? null : payingBy;
+  const tip = s.tips && (via === "card" || via === "wallet") ? Math.round((due * tipPct) / 100) : 0;
+  const cash = Number(tendered) || 0;
+  const accountOk = via !== "account" || (!!order.customer.name.trim() && due <= s.creditLimit);
+  const ready = method !== null && (via !== "cash" || cash >= due) && accountOk;
+  const walletName: Wallet = wallets.includes(wallet as never) ? wallet : (wallets[0] ?? "JazzCash");
+
+  const applyCode = () => {
+    const key = code.trim().toUpperCase();
+    if (!key) return;
+    if (PROMO_CODES[key]) {
+      dispatch({ type: "discount", value: PROMO_CODES[key].pct });
+      setPromo(key);
+      toast.success(`${key} applied`, { description: PROMO_CODES[key].label });
+    } else if (GIFT_VOUCHERS[key]) {
+      if (voucher) return toast.error("One gift voucher per bill");
+      setVoucher({ code: key, value: GIFT_VOUCHERS[key].value });
+      toast.success(`${key} applied`, { description: GIFT_VOUCHERS[key].label });
+    } else {
+      return toast.error("Coupon not valid", { description: "Check the code and try again." });
+    }
+    setCode("");
+  };
+
+  const removePromo = () => {
+    dispatch({ type: "discount", value: 0 });
+    setPromo(null);
+  };
+
+  const printBill = () => {
+    toast.success(`Bill ${billCode(order.number, s)} printed for the guest to check`, { description: receiptPrintText(s) });
+  };
+
+  const pay = () => {
+    if (!ready) return;
+    const recordAs: PayMethod =
+      via === "card" ? "Card" : via === "wallet" ? walletName : via === "bank" ? "Bank" : via === "account" ? "Account" : via === "cash" ? (voucher ? "Coupon" : "Cash") : "Coupon";
+    completePayment(recordAs, totals.total + tip);
+    onPaid();
+    const label =
+      via === "card" ? `Card · ${brand}${approval ? ` · ${approval}` : ""}` : via === "wallet" ? walletName : via === "bank" ? "Bank transfer" : via === "account" ? `On account · ${order.customer.name.trim()}` : "Cash received";
+    setPaid({
+      order,
+      totals,
+      voucher,
+      promo,
+      tip,
+      rest: via ? { label, amount: due, tendered: via === "cash" ? cash : due + tip } : null,
+      time: timeText(new Date(), s),
+    });
+    // Settings › Payments / Printers & devices: the drawer, and the receipt printing by itself
+    if (via && drawerOpens(via === "cash" ? "cash" : via === "card" ? "card" : via === "wallet" ? "wallet" : "other", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
+    if (s.autoPrint) toast.success("Receipt printed", { description: receiptPrintText(s) });
+  };
+
+  if (paid) {
+    const change = paid.rest && paid.rest.tendered > paid.rest.amount + paid.tip ? paid.rest.tendered - paid.rest.amount - paid.tip : 0;
+    return (
+      <div className="bg-[#f1eeea] px-7 pt-12 pb-6 dark:bg-[#161312]">
+        <DialogTitle className="sr-only">Payment received</DialogTitle>
+        <DialogDescription className="sr-only">
+          {rs(paid.totals.total + paid.tip)} paid{change > 0 ? `, give ${rs(change)} change` : ""}
+        </DialogDescription>
+        <FitSlip reserve={140}>
+          <Receipt paid={paid} />
+        </FitSlip>
+        <div className={cn("mx-auto mt-5 grid grid-cols-2 gap-2", s.paper === "58" ? "w-[236px]" : "w-[300px]")}>
+          <button type="button" onClick={() => window.print()} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#ddd5cc] bg-white text-[13.5px] font-medium transition-colors hover:border-[#c9bfb5] dark:border-white/10 dark:bg-white/5">
+            <Printer className="size-4" /> {s.autoPrint ? "Print again" : "Print"}
+            {s.copies > 1 ? ` × ${s.copies}` : ""}
+          </button>
+          <button type="button" autoFocus onClick={onClose} className="h-11 rounded-xl bg-[#ea580c] text-[13.5px] font-semibold text-white transition-colors hover:bg-[#dc520b]">
+            New order
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // "Paying by": cash, card and each wallet on its own; the rest sit behind More
+  type Choice = { key: string; label: string; method: Method; wallet: Wallet | null };
+  const choices: Choice[] = methods.flatMap((m): Choice[] => (m.id === "wallet" ? wallets.map((w) => ({ key: w, label: w, method: "wallet", wallet: w })) : [{ key: m.id, label: SHORT[m.id], method: m.id, wallet: null }]));
+  const choiceKey = method === "wallet" ? walletName : method;
+  const fits = choices.length <= 5;
+  const first = fits ? choices : choices.slice(0, 4);
+  const extra = fits ? [] : choices.slice(4);
+  const extraOn = extra.some((c) => c.key === choiceKey);
+  const pick = (c: Choice) => {
+    setMethod(c.method);
+    if (c.wallet) setWallet(c.wallet);
+  };
+  const cardLike = via === "card";
+  const charge = due + tip;
+
+  const cta =
+    method === null
+      ? "No payment method is switched on"
+      : via === null
+        ? "Complete with coupon"
+        : cardLike
+          ? `Card approved · ${rs(charge)}`
+          : via === "wallet"
+            ? `${walletName} received · ${rs(charge)}`
+            : via === "bank"
+              ? `Transfer received · ${rs(due)}`
+              : via === "account"
+                ? `Put ${rs(due)} on account`
+                : `Complete payment · ${rs(charge)}`;
+  const canSplit = s.splitBill && due > 0;
+
+  return (
+    <div className="flex h-[min(88svh,660px)] flex-col bg-[#f4f1ee] dark:bg-[#161312]">
+      <header className="flex h-12 shrink-0 items-center px-6 pt-1 pr-12">
+        <DialogTitle className="text-[15px] font-semibold">Payment</DialogTitle>
+        <DialogDescription className="sr-only">
+          Order {orderCode(order.number, s)} · {orderLabel(order)}
+        </DialogDescription>
+      </header>
+
+      <div className="grid min-h-0 flex-1 gap-4 px-5 pb-5 md:grid-cols-[372px_minmax(0,1fr)]">
+        <div className="hidden min-h-0 md:flex md:flex-col">
+          <OrderSlip order={order} totals={totals} voucher={voucherValue} tip={tip} tipPct={tipPct} />
+        </div>
+
+        {/* the payment */}
+        <div className={cn(CARD, "flex min-h-0 flex-col")}>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-7 pt-5 [scrollbar-width:thin]">
+            <p className="text-center text-[13px] text-muted-foreground">{voucherValue ? "Left to pay" : "Ready to pay"}</p>
+            <p className="mt-0.5 text-center text-[40px] leading-tight font-semibold tracking-[-0.02em] tabular-nums">{rs(charge)}</p>
+            {split > 1 && <p className="text-center text-[12.5px] text-muted-foreground tabular-nums">{split} people · {rs(Math.ceil(charge / split))} each</p>}
+
+            {methods.length ? (
+              <>
+                <p className="mt-4 text-[13px] font-medium">Paying by</p>
+                <div role="radiogroup" aria-label="Payment method" className="mt-2 grid gap-1.5" style={{ gridTemplateColumns: `repeat(${first.length + (extra.length ? 1 : 0)}, minmax(0,1fr))` }}>
+                  {first.map((c) => (
+                    <button key={c.key} type="button" role="radio" aria-checked={choiceKey === c.key} onClick={() => pick(c)} className={cn(CHOICE, "truncate px-1", choiceKey === c.key ? CHOICE_ON : CHOICE_OFF)}>
+                      {c.label}
+                    </button>
+                  ))}
+                  {extra.length > 0 && (
+                    <button type="button" aria-expanded={moreOpen || extraOn} onClick={() => setMoreOpen((o) => !o)} className={cn(CHOICE, "truncate px-1", extraOn ? CHOICE_ON : CHOICE_OFF)}>
+                      {extraOn ? choices.find((c) => c.key === choiceKey)?.label : "More"}
+                    </button>
+                  )}
+                </div>
+                {extra.length > 0 && (moreOpen || extraOn) && (
+                  <div role="radiogroup" aria-label="More payment methods" className="mt-1.5 grid grid-cols-3 gap-1.5">
+                    {extra.map((c) => (
+                      <button key={c.key} type="button" role="radio" aria-checked={choiceKey === c.key} onClick={() => pick(c)} className={cn(CHOICE, "truncate px-1", choiceKey === c.key ? CHOICE_ON : CHOICE_OFF)}>
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="mt-4">
+                <InfoPanel icon={Info}>Every payment method is switched off. Turn one on in Settings › Payments.</InfoPanel>
+              </div>
+            )}
+
+            {/* Settings › Payments › tips, on card and wallet payments */}
+            {s.tips && (via === "card" || via === "wallet") && (
+              <>
+                <p className="mt-4 text-[13px] font-medium">Add a tip for the team</p>
+                <div className="mt-2 grid grid-cols-4 gap-1.5">
+                  {[0, 5, 10, 15].map((p) => (
+                    <button key={p} type="button" onClick={() => setTipPct(p)} className={cn(CHOICE, "rounded-full tabular-nums", tipPct === p ? CHOICE_ON : CHOICE_OFF)}>
+                      {p ? `${p}%` : "No tip"}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div key={`${method}-${walletName}`} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }} className="mt-4 flex flex-1 flex-col gap-3 pb-4">
+                {method === "coupon" && (
+                  <>
+                    <form
+                      className="space-y-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        applyCode();
+                      }}
+                    >
+                      <span className="text-[13px] font-medium">Coupon or gift voucher</span>
+                      <div className="flex gap-2">
+                        <input autoFocus value={code} onChange={(e) => setCode(e.target.value)} placeholder="Enter code" className={cn(FIELD, "min-w-0 flex-1 tracking-wide uppercase placeholder:tracking-normal placeholder:normal-case")} />
+                        <button type="submit" disabled={!code.trim()} className="h-11 rounded-lg bg-[#231d19] px-5 text-[13px] font-semibold text-white disabled:opacity-40 dark:bg-white dark:text-[#231d19]">
+                          Apply
+                        </button>
+                      </div>
+                      <p className="text-[12px] text-muted-foreground">Discount codes take a % off the bill; gift vouchers pay a fixed amount.</p>
+                    </form>
+
+                    {promo && (
+                      <div className="flex h-11 items-center gap-2.5 rounded-lg border border-[#e7e1da] px-3 text-[13px] dark:border-white/10">
+                        <TicketPercent className="size-4 text-green-600" />
+                        <span className="font-semibold">{promo}</span>
+                        <span className="truncate text-muted-foreground">{order.discountPct}% off the bill</span>
+                        <button type="button" onClick={removePromo} aria-label={`Remove ${promo}`} className="ml-auto grid size-7 place-items-center rounded-full hover:bg-black/5 dark:hover:bg-white/10">
+                          <X className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    {voucher && (
+                      <div className="flex h-11 items-center gap-2.5 rounded-lg border border-[#e7e1da] px-3 text-[13px] dark:border-white/10">
+                        <Ticket className="size-4 text-green-600" />
+                        <span className="font-semibold">{voucher.code}</span>
+                        <span className="truncate text-muted-foreground">pays {rs(Math.min(voucher.value, totals.total))}</span>
+                        <button type="button" onClick={() => setVoucher(null)} aria-label={`Remove ${voucher.code}`} className="ml-auto grid size-7 place-items-center rounded-full hover:bg-black/5 dark:hover:bg-white/10">
+                          <X className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {due > 0 && restOptions.length > 0 && (
+                      <div className="space-y-3 pt-1">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-[13px] font-medium">Pay the remaining {rs(due)} by</span>
+                          {restOptions.length > 1 && (
+                            <div className="grid w-40 grid-cols-2 gap-1.5">
+                              {(["cash", "card"] as const).map((r) => (
+                                <button key={r} type="button" onClick={() => setRestMethod(r)} className={cn(CHOICE, "h-9 capitalize", restMethod === r ? CHOICE_ON : CHOICE_OFF)}>
+                                  {r}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        {restMethod === "cash" ? <CashPanel due={due} tendered={tendered} setTendered={setTendered} onEnter={pay} quick={s.quickCash} /> : <CardPanel due={charge} brand={brand} setBrand={setBrand} approval={approval} setApproval={setApproval} />}
+                      </div>
+                    )}
+                  </>
+                )}
+                {method === "cash" && <CashPanel due={due} tendered={tendered} setTendered={setTendered} onEnter={pay} quick={s.quickCash} />}
+                {method === "card" && <CardPanel due={charge} brand={brand} setBrand={setBrand} approval={approval} setApproval={setApproval} />}
+                {method === "wallet" && (
+                  <Prompt icon={Smartphone} title={`Ask for ${rs(charge)} on ${walletName}`} grow>
+                    The guest sends it to the restaurant&apos;s {walletName} account or scans the till QR. Confirm once the payment message arrives.
+                    {!(walletName === "JazzCash" ? s.connected.jazzcash : s.connected.easypaisa) && <span className="mt-1 block text-[#b45309] dark:text-[#fcd34d]">{walletName} is not connected in Settings, so check the payment on your phone.</span>}
+                  </Prompt>
+                )}
+                {method === "bank" && (
+                  <Prompt icon={Landmark} title={`Bank transfer of ${rs(due)}`} grow>
+                    Share the restaurant&apos;s account for an IBFT or Raast transfer. Confirm once the money shows in the bank app.
+                  </Prompt>
+                )}
+                {method === "account" && (
+                  <Prompt icon={BookUser} title={order.customer.name.trim() ? `${order.customer.name.trim()} pays later` : "Add the guest's name first"} grow>
+                    {order.customer.name.trim() ? <>{rs(due)} goes on their account. Limit per customer: {rs(s.creditLimit)}.</> : "On-account bills are kept under a name: add it on the order."}
+                    {due > s.creditLimit && <span className="mt-1 block font-medium text-red-600">Over the {rs(s.creditLimit)} on-account limit set in Settings › Payments.</span>}
+                  </Prompt>
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </div>
+
+          <div className="shrink-0 space-y-2 px-7 pt-1 pb-5">
+            {/* Settings › Billing › split the bill equally */}
+            {canSplit && splitOpen && (
+              <div className="flex items-center gap-2 rounded-lg border border-[#e7e1da] px-3 py-2 text-[13px] dark:border-white/10">
+                <span className="text-muted-foreground">Split equally between</span>
+                <span className="ml-auto flex items-center gap-1.5">
+                  <button type="button" aria-label="Fewer people" onClick={() => setSplit((n) => Math.max(1, n - 1))} className="grid size-7 place-items-center rounded-md border border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10">
+                    <Minus className="size-3.5" />
+                  </button>
+                  <span className="w-6 text-center font-semibold tabular-nums">{split}</span>
+                  <button type="button" aria-label="More people" onClick={() => setSplit((n) => Math.min(20, n + 1))} className="grid size-7 place-items-center rounded-md border border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10">
+                    <Plus className="size-3.5" />
+                  </button>
+                </span>
+                <span className="w-28 text-right font-semibold tabular-nums">{split > 1 ? `${rs(Math.ceil(charge / split))} each` : "one payer"}</span>
+              </div>
+            )}
+            {(canSplit || s.printBeforePay) && (
+              <div className={cn("grid gap-2", canSplit && s.printBeforePay && "grid-cols-2")}>
+                {canSplit && (
+                  <button type="button" aria-expanded={splitOpen} onClick={() => setSplitOpen((o) => !o)} className={cn("flex h-11 items-center justify-center gap-2 rounded-xl border text-[13.5px] font-medium transition-colors", splitOpen ? "border-[#231d19] dark:border-white/60" : "border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10")}>
+                    <Split className="size-4" /> Split the bill
+                  </button>
+                )}
+                {/* Settings › Billing › print the bill before payment */}
+                {s.printBeforePay && (
+                  <button type="button" onClick={printBill} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#e7e1da] text-[13.5px] font-medium transition-colors hover:border-[#cfc6bc] dark:border-white/10">
+                    <Printer className="size-4" /> Print bill
+                  </button>
+                )}
+              </div>
+            )}
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.99 }}
+              disabled={!ready}
+              onClick={pay}
+              className="flex h-12 w-full items-center justify-center rounded-xl bg-[#ea580c] text-[14.5px] font-semibold text-white transition-colors hover:bg-[#dc520b] disabled:opacity-45"
+            >
+              {cta}
+            </motion.button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Payment for the terminal's current order, with the methods, rates and receipt from Settings. */
+export function PaymentModal({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+  const { dispatch } = usePos();
+  const paid = useRef(false);
+  const [done, setDone] = useState(false);
+
+  // however the modal closes after a payment (New order, X, Esc), start a fresh order
+  const change = (next: boolean) => {
+    if (!next && paid.current) {
+      paid.current = false;
+      setDone(false);
+      dispatch({ type: "reset" });
+    }
+    onOpenChange(next);
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={change}>
+      <DialogContent className={cn("gap-0 overflow-hidden rounded-[20px] p-0", done ? "w-auto sm:max-w-fit" : "sm:max-w-[880px]")} onInteractOutside={(e) => e.preventDefault()}>
+        {open && <PaymentBody onClose={() => change(false)} onPaid={() => {
+              paid.current = true;
+              setDone(true);
+            }} />}
+      </DialogContent>
+    </Dialog>
+  );
+}

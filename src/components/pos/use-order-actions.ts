@@ -1,0 +1,167 @@
+"use client";
+
+import { toast } from "@/lib/toast";
+import { payWhenOf, usePos, type Order } from "./pos-store";
+import { useKitchen } from "@/components/dashboard/kitchen-store";
+import { useDashboard } from "@/components/dashboard/dashboard-context";
+import type { KitchenItem, Station } from "@/lib/pos-data";
+import { useTables } from "@/components/tables/tables-store";
+import { CASHIER, clockTime, closedFromOrder, mergeChanges, useBills } from "@/components/bills/bills-store";
+import { useMenu } from "@/components/menu/menu-store";
+import { resolveParts } from "@/lib/deals";
+import { getSettings, type Settings } from "@/lib/settings";
+import { KIND_LABEL, KIND_OF, orderCode, printersFor, timeText } from "@/lib/use-settings";
+import { computeTotals } from "./pos-store";
+import type { PayKind } from "@/lib/pricing";
+
+export type PayMethod = "Cash" | "Card" | "JazzCash" | "Easypaisa" | "Bank" | "Account" | "Coupon";
+
+/** The branch this terminal belongs to (from device settings later). */
+const TERMINAL_BRANCH = "gulberg" as const;
+
+export function orderLabel(o: Order) {
+  if (o.type === "dine-in") return o.table ? `Table ${o.table}` : "Dine-in";
+  const who = o.customer.name.trim() || (o.type === "takeaway" ? "Walk-in" : "Customer");
+  return o.type === "takeaway" ? `Takeaway · ${who}` : `Delivery · ${who}`;
+}
+
+/** Returns a message if the order can't go to the kitchen or be charged yet (rules from Settings › Orders and Tables). */
+export function validateOrder(o: Order, s: Settings = getSettings()): string | null {
+  if (!o.lines.length) return "Add at least one item first.";
+  if (s.orderTypes.length && !s.orderTypes.includes(KIND_OF[o.type])) return `${KIND_LABEL[KIND_OF[o.type]]} orders are switched off in Settings.`;
+  if (o.type === "dine-in" && s.tableService && !o.table) return "Choose a table for this dine-in order.";
+  if (o.type === "dine-in" && s.guestsRequired && !(o.guests > 0)) return "Enter how many guests are at the table.";
+  if (s.phoneRequired.includes(KIND_OF[o.type]) && !o.customer.phone.trim()) return `${KIND_LABEL[KIND_OF[o.type]]} orders need the customer's phone number.`;
+  if (o.type === "delivery") {
+    if (!o.customer.name.trim()) return "Delivery needs the customer's name.";
+    if (!o.customer.address.trim()) return "Delivery needs an address.";
+    const sub = o.lines.reduce((a, l) => a + l.unitPrice * l.qty, 0);
+    if (s.minDelivery > 0 && sub < s.minDelivery) return `Delivery orders start at Rs ${s.minDelivery.toLocaleString("en-PK")}. Add Rs ${(s.minDelivery - sub).toLocaleString("en-PK")} more.`;
+  }
+  return null;
+}
+
+/** Where the kitchen ticket printed, from Settings › Kitchen and Printers (an empty string when it did not). */
+function kotPrinted(items: KitchenItem[]) {
+  const s = getSettings();
+  if (!s.kotAutoPrint) return " · not printed (KOT printing is off)";
+  const stations = s.kotPerStation ? [...new Set(items.map((i) => i.station))] : ["Kitchen"];
+  const names = [...new Set(stations.flatMap((st) => printersFor(st, s).map((p) => p.name.replace(/ printer$/i, ""))))];
+  return names.length ? ` · printed on ${names.join(", ")}` : " · no kitchen printer is switched on";
+}
+
+export function useOrderActions() {
+  const { state, dispatch, totals } = usePos();
+  const { addTicket } = useKitchen();
+  const { recordSale } = useDashboard();
+  const tables = useTables();
+  const { addClosed, edits, clearEdit } = useBills();
+  const { items: menu } = useMenu();
+  const order = state.order;
+
+  /** Sends only the items not yet in the kitchen. Returns false if nothing was sent. */
+  const sendToKitchen = (opts: { silent?: boolean } = {}) => {
+    const problem = validateOrder(order);
+    if (problem) {
+      toast.error(problem);
+      return false;
+    }
+    const items: KitchenItem[] = order.lines
+      .filter((l) => l.qty > l.sentQty)
+      .flatMap((l): KitchenItem[] => {
+        const qty = l.qty - l.sentQty;
+        // a deal goes to the kitchen as the dishes inside it, each at its own station
+        const deal = menu.find((m) => m.id === l.itemId)?.deal;
+        if (deal?.length) {
+          return resolveParts(deal, menu).map((r) => ({
+            qty: qty * r.part.qty,
+            name: r.item.name,
+            station: r.item.station,
+            detail: [r.size, l.name].filter(Boolean).join(" · "),
+            note: l.note,
+          }));
+        }
+        return [{ qty, name: l.name, station: l.station as Station, detail: [l.variant, ...l.modifiers].filter(Boolean).join(" · ") || undefined, note: l.note }];
+      });
+    if (!items.length) {
+      if (!opts.silent) toast.info("Everything on this order is already in the kitchen.");
+      return true;
+    }
+    const id = `#${order.number}${order.kots ? `-${order.kots + 1}` : ""}`;
+    const source = order.type === "dine-in" ? `Dine-in · ${order.table}` : orderLabel(order);
+    addTicket({ id, source, type: order.type, items });
+    dispatch({ type: "markSent" });
+    // first kitchen ticket for a table seats it on the floor plan
+    if (order.type === "dine-in" && order.table) tables.occupyFromOrder(order.table, order.guests);
+    if (!opts.silent) toast.success(`Kitchen ticket ${id} sent`, { description: `${items.reduce((a, i) => a + i.qty, 0)} items · ${source}${kotPrinted(items)}` });
+    return true;
+  };
+
+  /** Take food off after it has gone to the kitchen (one portion, or the whole dish): they get a cancel ticket and the bill keeps a record. */
+  const cancelSent = (key: string, whole: boolean) => {
+    const line = order.lines.find((l) => l.key === key);
+    if (!line?.sentQty) return false;
+    const n = whole ? line.sentQty : 1;
+    const left = whole ? 0 : line.qty - n;
+    // an order with nothing left on it is not an edit any more, it is a void
+    if (!left && order.lines.length === 1) {
+      toast.error("This is the last item on the bill", { description: "To call off the whole order, use Cancel order in the ⋯ menu." });
+      return false;
+    }
+    const detail = [line.variant, ...line.modifiers].filter(Boolean).join(" · ") || undefined;
+    const label = detail ? `${line.name} (${detail})` : line.name;
+    const no = (order.changes?.length ?? 0) + 1;
+    const source = order.type === "dine-in" ? `Dine-in · ${order.table}` : orderLabel(order);
+    addTicket({ id: `#${order.number}-x${no}`, source, type: order.type, items: [{ qty: n, name: line.name, station: line.station as Station, detail, note: "Cancel" }] });
+    dispatch({ type: "cancelSent", key, qty: n, whole, change: { at: clockTime(), by: CASHIER, added: [], removed: [{ name: label, qty: n }], reason: "Removed on order screen" } });
+    // one toast per dish, so tapping minus a few times doesn't stack them up
+    toast.success(`${n} × ${line.name} taken off`, { id: `cancel-${key}`, description: "Kitchen told to cancel" });
+    return true;
+  };
+
+  /** `amount` is what was charged (the card rate of tax and any tip can change it); defaults to the cash total. */
+  const completePayment = (method: PayMethod, amount?: number) => {
+    // food not yet in the kitchen means this was paid before the meal
+    const early = payWhenOf(order) === "before";
+    sendToKitchen({ silent: true });
+    const key = order.type === "dine-in" ? `t-${order.table}` : `pos-${order.number}`;
+    const pay: PayKind = method === "Card" ? "card" : method === "JazzCash" || method === "Easypaisa" ? "wallet" : "cash";
+    const charged = amount ?? computeTotals(order, { pay }).total;
+    addClosed(
+      { ...closedFromOrder(order, [{ method, amount: charged }]), prepaid: early, changes: mergeChanges(edits[key]?.changes, order.changes) },
+      order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+    );
+    clearEdit(key);
+    recordSale({
+      cashier: "Ali",
+      where: order.type === "dine-in" ? `Table ${order.table}` : order.type === "takeaway" ? "Takeaway" : "Delivery",
+      amount: charged,
+      pay: method === "Easypaisa" ? "JazzCash" : method,
+      branch: TERMINAL_BRANCH,
+    });
+    // paid up front: the party is still eating. Paid after: they are leaving, so the table needs resetting
+    // (or is free at once, when Settings › Tables frees tables on payment).
+    if (order.type === "dine-in" && order.table) {
+      if (early) tables.markPrepaid(order.table);
+      else if (getSettings().autoFreeTable) tables.free(order.table);
+      else tables.settle(order.table);
+    }
+  };
+
+  /** Pay-after-meal: send what is new to the kitchen and leave the bill open for later. */
+  const sendAndKeepOpen = () => {
+    if (!sendToKitchen({ silent: true })) return false;
+    dispatch({ type: "hold", at: timeText(new Date()) });
+    toast.success(`Bill ${orderCode(order.number)} sent to the kitchen`, { description: `${orderLabel(order)} · payment after the meal, from Bills` });
+    return true;
+  };
+
+  const hold = () => {
+    if (!order.lines.length) return;
+    if (!getSettings().holdOrders) return toast.error("Holding orders is switched off", { description: "Turn it on in Settings › Orders." });
+    dispatch({ type: "hold", at: timeText(new Date()) });
+    toast(`Order ${orderCode(order.number)} put on hold`, { description: orderLabel(order) });
+  };
+
+  return { order, totals, sendToKitchen, cancelSent, completePayment, sendAndKeepOpen, hold };
+}

@@ -1,0 +1,586 @@
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import { ArrowLeft, Ban, Check, ChevronDown, Ellipsis, Hash, Minus, Pencil, Percent, Plus, Printer, ReceiptText, RotateCcw, Split, Timer, UserRound, Users, Wallet, X } from "lucide-react";
+import { toast } from "@/lib/toast";
+import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { PRIMARY } from "@/components/tables/layout-editor";
+import { paidAmount, refundedAmount, type BillMethod } from "@/lib/bills-data";
+import { rs } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import { timeAgo, useBillActions, type BillView } from "./bills-store";
+import { billTitle, METHOD_ICON, quickCash, settleMethods } from "./bill-dialogs";
+import { approveIf } from "@/components/manager-approval";
+import { drawerOpens, receiptPrintText, useSettings } from "@/lib/use-settings";
+import { BillTile, shortDuration, StateChip, timeTone, titleOf } from "./bill-bits";
+
+export const duration = (mins: number) => (mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h ${mins % 60} min`);
+
+const CARD = "rounded-[20px] bg-white ring-1 ring-[#ece7e2] dark:bg-card dark:ring-white/[0.07]";
+const Rule = () => <div className="my-4 border-t border-dashed border-[#e7e1db] dark:border-white/10" />;
+
+const openedAt = (b: BillView) => b.opened || (b.minutesOpen ? timeAgo(b.minutesOpen) : "");
+const today = () => new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }).toUpperCase();
+
+function Line({ label, value, tone, strong }: { label: React.ReactNode; value: string; tone?: "muted" | "save" | "minus"; strong?: boolean }) {
+  return (
+    <div
+      className={cn(
+        "flex items-baseline justify-between gap-3 tabular-nums",
+        strong ? "mt-2 text-[22px] font-bold tracking-[-0.03em]" : "py-[3px] text-[13.5px]",
+        tone === "muted" && "text-muted-foreground",
+        tone === "save" && "text-[#16a34a] dark:text-[#4ade80]",
+        tone === "minus" && "text-[#7c3aed] dark:text-[#c4b5fd]",
+      )}
+    >
+      <span>{label}</span>
+      <span>{value}</span>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ receipt */
+
+/** The bill's lines grouped by the kitchen round they went out in, each with a heading. */
+function rounds(bill: BillView) {
+  const by = bill.server ? `by ${bill.server}` : bill.cashier ? `by ${bill.cashier}` : "";
+  const nos = [...new Set(bill.lines.map((l) => l.round ?? 1))].sort((a, b) => a - b);
+  if (nos.length <= 1 && (nos[0] ?? 1) === 1) return [{ title: "Items", meta: by, lines: bill.lines }];
+  return nos.map((n) => {
+    const change = bill.changes?.find((c) => c.round === n);
+    return {
+      title: `Round ${n}`,
+      meta: n === 1 ? by : change ? `added ${change.at}` : "",
+      lines: bill.lines.filter((l) => (l.round ?? 1) === n),
+    };
+  });
+}
+
+function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
+  const t = bill.totals;
+  const empty = !bill.lines.length;
+  const at = openedAt(bill);
+  const removedNow = (bill.changes ?? []).flatMap((c) => c.removed.map((r) => ({ ...r, reason: c.reason })));
+
+  return (
+    <div
+      className="relative bg-white px-6 pt-5 pb-9 shadow-[0_1px_2px_rgba(28,25,23,0.05),0_18px_40px_-30px_rgba(28,25,23,0.45)] dark:bg-white/[0.05] dark:shadow-none"
+      style={{
+        borderRadius: "20px 20px 0 0",
+        WebkitMaskImage: "radial-gradient(circle at 10px 100%, transparent 7px, black 7.5px)",
+        maskImage: "radial-gradient(circle at 10px 100%, transparent 7px, black 7.5px)",
+        WebkitMaskSize: "20px 100%",
+        maskSize: "20px 100%",
+      }}
+    >
+      <div className="flex justify-between gap-3 font-mono text-[11.5px] tracking-[0.04em] text-muted-foreground uppercase">
+        <span>{billTitle(bill)}</span>
+        <span>
+          {today()}
+          {at && ` · ${at}`}
+        </span>
+      </div>
+      <Rule />
+
+      {bill.voided && (
+        <span className="pointer-events-none absolute top-24 right-8 rotate-[-12deg] rounded-lg border-2 border-[#dc2626]/60 px-3 py-0.5 text-[20px] font-bold tracking-[0.2em] text-[#dc2626]/70 dark:text-[#f87171]">VOID</span>
+      )}
+
+      {empty ? (
+        <div className="py-8 text-center">
+          <p className="text-sm font-medium">Nothing ordered yet</p>
+          <p className="mt-1 text-xs text-muted-foreground">Add the first items straight to this bill.</p>
+          {onEdit ? (
+            <Button variant="outline" size="sm" className="mt-3 rounded-full" onClick={onEdit}>
+              <Plus /> Add items
+            </Button>
+          ) : (
+            <Button asChild variant="outline" size="sm" className="mt-3 rounded-full">
+              <Link href="/pos">Open Order</Link>
+            </Button>
+          )}
+        </div>
+      ) : (
+        <>
+          {rounds(bill).map((r, ri) => (
+            <div key={r.title} className={cn(ri > 0 && "mt-3")}>
+              <p className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
+                <span className="inline-flex items-center gap-2">
+                  {r.title}
+                  {ri > 0 && <span className="rounded-full bg-[#fff1e8] px-1.5 py-px text-[10px] tracking-normal text-[#c2410c] normal-case dark:bg-[#f26b2a]/15 dark:text-[#fdba74]">Added</span>}
+                </span>
+                <span className="flex items-center gap-2 font-medium tracking-normal normal-case">
+                  {r.meta}
+                  {ri === 0 && onEdit && (
+                    <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold text-[#c2410c] transition-colors hover:bg-[#fff1e8] dark:text-[#fdba74] dark:hover:bg-[#f26b2a]/15">
+                      <Pencil className="size-3" /> Edit
+                    </button>
+                  )}
+                </span>
+              </p>
+              <ul className={cn(bill.voided && "opacity-60")}>
+                {r.lines.map((l, i) => (
+                  <li key={i} className="grid grid-cols-[34px_minmax(0,1fr)_auto] gap-x-1 py-[7px] text-[14px]">
+                    <span className="font-medium text-muted-foreground tabular-nums">{l.qty}×</span>
+                    <span className="min-w-0">
+                      <span className="block truncate">{l.name}</span>
+                      {l.detail && <span className="mt-px block truncate text-[12px] text-muted-foreground">{l.detail}</span>}
+                    </span>
+                    <span className="font-medium tabular-nums">{rs(l.unit * l.qty)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+          {removedNow.length > 0 && (
+            <div className="mt-3 rounded-[12px] bg-[#fef2f2] px-3 py-2 dark:bg-[#dc2626]/10">
+              <p className="text-[11px] font-semibold tracking-[0.06em] text-[#b91c1c] uppercase dark:text-[#fca5a5]">Taken off</p>
+              {removedNow.map((r, i) => (
+                <p key={i} className="mt-0.5 flex justify-between gap-3 text-[12.5px] text-[#7f1d1d] dark:text-[#fecaca]">
+                  <span className="truncate line-through decoration-1">
+                    {r.qty}× {r.name}
+                  </span>
+                  <span className="shrink-0 text-[#b91c1c]/80 dark:text-[#fca5a5]/80">{r.reason}</span>
+                </p>
+              ))}
+            </div>
+          )}
+          <Rule />
+          <Line label={`Subtotal · ${t.items} item${t.items === 1 ? "" : "s"}`} value={rs(t.subtotal)} tone="muted" />
+          {t.discount > 0 && <Line label={`Discount ${bill.discountPct}%`} value={`− ${rs(t.discount)}`} tone="save" />}
+          {t.service > 0 && <Line label="Service charge 5%" value={rs(t.service)} tone="muted" />}
+          {t.delivery > 0 && <Line label="Delivery" value={rs(t.delivery)} tone="muted" />}
+          <Line label="Sales tax 16%" value={rs(t.tax)} tone="muted" />
+          <Line label="Total" value={rs(t.total)} strong />
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ take payment, right here */
+
+const PAY_LABEL: Record<string, (v: string) => string> = {
+  Cash: (v) => `Pay ${v} cash`,
+  Card: (v) => `Charge ${v} to card`,
+  JazzCash: (v) => `Paid ${v} by JazzCash`,
+  Easypaisa: (v) => `Paid ${v} by Easypaisa`,
+  Bank: (v) => `Paid ${v} by bank transfer`,
+};
+
+const METHOD_TINT: Partial<Record<BillMethod, string>> = { JazzCash: "text-[#d6336c]", Easypaisa: "text-[#16a34a]" };
+
+function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPaid: (no: number) => void; onSplit: () => void; onDiscount: () => void }) {
+  const { settle } = useBillActions();
+  const s = useSettings();
+  const options = settleMethods(s);
+  const due = bill.totals.total;
+  const empty = !bill.lines.length;
+  const [picked, setMethod] = useState<BillMethod>("Cash");
+  const method = options.includes(picked) ? picked : options[0];
+  const [cash, setCash] = useState("");
+  const given = cash ? Number(cash.replace(/[^\d]/g, "")) || 0 : due;
+  const short = method === "Cash" && given < due;
+  const change = method === "Cash" ? given - due : 0;
+
+  const pay = () => {
+    if (empty || short) return;
+    const no = settle(bill, [{ method, amount: due, tendered: change > 0 ? given : undefined }]);
+    toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} by ${method}${change > 0 ? ` · give back ${rs(change)}` : ""}` });
+    if (drawerOpens(method === "Cash" ? "cash" : method === "Card" ? "card" : method === "Bank" ? "other" : "wallet", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
+    if (s.autoPrint) toast.success("Receipt printed", { description: receiptPrintText(s) });
+    onPaid(no);
+  };
+
+  return (
+    <div className={cn(CARD, "p-5")}>
+      <p className="text-[12.5px] text-muted-foreground">Amount due</p>
+      <p className="mt-0.5 text-[32px] leading-none font-bold tracking-[-0.04em] tabular-nums">{rs(due)}</p>
+      {bill.discountPct > 0 && <p className="mt-1.5 text-[12px] text-[#16a34a] dark:text-[#4ade80]">{bill.discountPct}% discount included</p>}
+
+      <div className="mt-4 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Paid by">
+        {options.map((m) => {
+          const Icon = METHOD_ICON[m];
+          const on = method === m;
+          return (
+            <button
+              key={m}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              disabled={empty}
+              onClick={() => setMethod(m)}
+              className={cn(
+                "flex h-[62px] flex-col justify-between rounded-[14px] border px-3 py-2.5 text-left text-[13px] font-semibold transition-all disabled:opacity-50",
+                on ? "border-foreground shadow-[0_0_0_3px_rgba(28,25,23,0.06)] dark:shadow-[0_0_0_3px_rgba(255,255,255,0.08)]" : "hover:bg-muted/60",
+              )}
+            >
+              <Icon className={cn("size-[18px]", METHOD_TINT[m])} strokeWidth={1.8} />
+              {m}
+            </button>
+          );
+        })}
+      </div>
+
+      {method === "Cash" && !empty && (
+        <div className="mt-3 space-y-2">
+          <div className={cn("grid grid-cols-3 gap-1.5", !s.quickCash && "hidden")}>
+            {quickCash(due)
+              .slice(0, 3)
+              .map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setCash(v === due ? "" : String(v))}
+                  className={cn(
+                    "h-9 rounded-[10px] text-[12.5px] font-medium tabular-nums transition-colors",
+                    given === v ? "bg-foreground text-background" : "bg-muted text-foreground/80 hover:bg-muted/70",
+                  )}
+                >
+                  {v === due ? "Exact" : rs(v)}
+                </button>
+              ))}
+          </div>
+          <label className="flex h-10 items-center gap-2 rounded-[10px] border px-3 text-[13px] focus-within:ring-2 focus-within:ring-ring/40">
+            <span className="text-muted-foreground">Cash received</span>
+            <input
+              inputMode="numeric"
+              value={cash}
+              onChange={(e) => setCash(e.target.value)}
+              placeholder={String(due)}
+              aria-invalid={short}
+              className="h-full min-w-0 flex-1 bg-transparent text-right font-semibold tabular-nums outline-none placeholder:text-foreground/40"
+            />
+          </label>
+          <p className={cn("text-[12.5px] tabular-nums", short ? "text-destructive" : "text-muted-foreground")}>
+            {short ? `${rs(due - given)} short` : change > 0 ? <>Give back <span className="font-semibold text-foreground">{rs(change)}</span></> : "No change due"}
+          </p>
+        </div>
+      )}
+
+      <Button className={cn(PRIMARY, "mt-4 h-12 w-full rounded-[14px] text-[15px]")} disabled={empty || short} onClick={pay}>
+        <Check /> {PAY_LABEL[method](rs(due))}
+      </Button>
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        <Button variant="outline" className="h-10 rounded-[12px]" disabled={empty || due < 2 || !s.splitBill} title={s.splitBill ? undefined : "Splitting is switched off in Settings › Billing"} onClick={onSplit}>
+          <Split /> Split bill
+        </Button>
+        <Button variant="outline" className="h-10 rounded-[12px]" disabled={empty} onClick={onDiscount}>
+          <Percent /> {bill.discountPct ? `${bill.discountPct}% off` : "Discount"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ how a closed bill was paid */
+
+function PaidPanel({ bill, onRefund, onPrint, actions = true }: { bill: BillView; onRefund: () => void; onPrint: () => void; actions?: boolean }) {
+  const paid = paidAmount(bill);
+  const refunded = refundedAmount(bill);
+
+  if (bill.voided) {
+    return (
+      <div className={cn(CARD, "p-5")}>
+        <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground">
+          <Ban className="size-[18px]" />
+        </span>
+        <p className="mt-3 text-[15px] font-semibold">Voided, no money taken</p>
+        <p className="mt-1 text-[13px] text-muted-foreground">
+          {bill.voided.reason} · by {bill.voided.by}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn(CARD, "p-5")}>
+      <p className="text-[12.5px] text-muted-foreground">{refunded ? "Kept after refund" : "Paid in full"}</p>
+      <p className="mt-0.5 text-[32px] leading-none font-bold tracking-[-0.04em] tabular-nums">{rs(paid - refunded)}</p>
+      <ul className="mt-4 space-y-2">
+        {bill.payments.map((p, i) => {
+          const Icon = METHOD_ICON[p.method];
+          return (
+            <li key={i} className="flex items-center gap-3 rounded-[14px] bg-muted/60 px-3 py-2.5">
+              <span className="grid size-8 place-items-center rounded-[10px] bg-white dark:bg-white/10">
+                <Icon className={cn("size-4", METHOD_TINT[p.method])} strokeWidth={1.9} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] font-semibold">{p.method}</span>
+                {p.tendered && p.tendered > p.amount && (
+                  <span className="block text-[11.5px] text-muted-foreground tabular-nums">
+                    Given {rs(p.tendered)} · change {rs(p.tendered - p.amount)}
+                  </span>
+                )}
+              </span>
+              <span className="text-[13.5px] font-semibold tabular-nums">{rs(p.amount)}</span>
+            </li>
+          );
+        })}
+        {bill.refunds.map((r, i) => (
+          <li key={`r${i}`} className="flex items-center gap-3 rounded-[14px] bg-[#f5f1ff] px-3 py-2.5 dark:bg-[#7c3aed]/10">
+            <span className="grid size-8 place-items-center rounded-[10px] bg-white text-[#7c3aed] dark:bg-white/10 dark:text-[#c4b5fd]">
+              <RotateCcw className="size-4" strokeWidth={1.9} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-semibold">Refunded</span>
+              <span className="block truncate text-[11.5px] text-muted-foreground">{r.reason}</span>
+            </span>
+            <span className="text-[13.5px] font-semibold text-[#6d28d9] tabular-nums dark:text-[#c4b5fd]">− {rs(r.amount)}</span>
+          </li>
+        ))}
+      </ul>
+      {actions && (
+      <div className="mt-4 grid grid-cols-2 gap-2">
+        <Button variant="outline" className="h-10 rounded-[12px]" onClick={onPrint}>
+          <Printer /> Print
+        </Button>
+        <Button variant="outline" className="h-10 rounded-[12px]" disabled={bill.state === "refunded"} onClick={onRefund}>
+          <RotateCcw /> Refund
+        </Button>
+      </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ activity */
+
+function Activity({ bill }: { bill: BillView }) {
+  const at = openedAt(bill);
+  const ev: { color: string; title: string; sub: string }[] = [];
+  ev.push({
+    color: "#16a34a",
+    title: bill.type === "dine-in" ? "Table seated" : "Order placed",
+    sub: [at || "Just now", bill.guests ? `${bill.guests} guests` : bill.customer, bill.server].filter(Boolean).join(" · "),
+  });
+  const first = bill.lines.filter((l) => (l.round ?? 1) === 1).reduce((a, l) => a + l.qty, 0);
+  const firstOut = first + (bill.changes ?? []).flatMap((c) => c.removed).reduce((a, r) => a + r.qty, 0);
+  if (firstOut) ev.push({ color: "#2563eb", title: "Sent to kitchen", sub: `${firstOut} item${firstOut === 1 ? "" : "s"}` });
+  for (const c of bill.changes ?? []) {
+    const n = c.added.reduce((a, x) => a + x.qty, 0);
+    if (n) ev.push({ color: "#ea580c", title: `Round ${c.round} sent to kitchen`, sub: `${c.at} · ${c.added.map((x) => `${x.qty}× ${x.name}`).join(", ")}` });
+    if (c.removed.length) ev.push({ color: "#dc2626", title: `Took off ${c.removed.map((x) => `${x.qty}× ${x.name}`).join(", ")}`, sub: `${c.at} · ${c.by} · ${c.reason}` });
+  }
+  if (bill.discountPct) ev.push({ color: "#16a34a", title: `${bill.discountPct}% discount given`, sub: `− ${rs(bill.totals.discount)}` });
+  if (bill.state === "open" && bill.billRequested) ev.push({ color: "#d97706", title: "Guest asked for the bill", sub: "Waiting to pay" });
+  if (bill.voided) ev.push({ color: "#a1a1aa", title: "Bill voided", sub: `${bill.closed} · ${bill.voided.by}` });
+  else if (bill.state !== "open") {
+    const methods = bill.payments.map((p) => p.method).filter((m, i, a) => a.indexOf(m) === i).join(" + ");
+    ev.push({ color: "#16a34a", title: `Paid by ${methods}`, sub: `${bill.closed}${bill.cashier ? ` · ${bill.cashier}` : ""}` });
+  }
+  for (const r of bill.refunds) ev.push({ color: "#7c3aed", title: `${rs(r.amount)} refunded`, sub: `${r.at} · ${r.by} · ${r.reason}` });
+
+  return (
+    <div className={cn(CARD, "px-5 py-4")}>
+      <p className="mb-3 text-[13px] font-semibold">Activity</p>
+      <ol>
+        {ev.map((e, i) => (
+          <li key={i} className="relative flex gap-3 pb-3 last:pb-0">
+            {i < ev.length - 1 && <span className="absolute top-4 bottom-0 left-[5px] w-[1.5px] bg-[#ece7e2] dark:bg-white/10" />}
+            <span className="mt-[3px] size-3 shrink-0 rounded-full border-[2.5px] border-white dark:border-card" style={{ background: e.color, boxShadow: `0 0 0 1.5px ${e.color}` }} />
+            <span className="min-w-0">
+              <span className="block text-[13px] font-medium">{e.title}</span>
+              <span className="block truncate text-[12px] text-muted-foreground tabular-nums">{e.sub}</span>
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------ the whole pane */
+
+/**
+ * The opened bill, in two steps. First just the receipt, with the two things a cashier does next:
+ * edit the order or take payment. Taking payment swaps the receipt for the payment panel (with a
+ * way back); closed bills show the receipt with how it was paid, and print / refund.
+ */
+export function BillDetail({
+  bill,
+  area,
+  onClose,
+  onPaid,
+  onSplit,
+  onDiscount,
+  onEdit,
+  onTakeOff,
+  onRefund,
+  onVoid,
+}: {
+  bill: BillView;
+  area?: string;
+  onClose?: () => void;
+  onPaid: (no: number) => void;
+  onSplit: () => void;
+  onDiscount: () => void;
+  /** add more to an open bill: opens it on the order terminal */
+  onEdit: () => void;
+  /** take items that were already ordered off the bill, with a reason */
+  onTakeOff: () => void;
+  onRefund: () => void;
+  onVoid: () => void;
+}) {
+  const open = bill.state === "open";
+  const empty = !bill.lines.length;
+  const [step, setStep] = useState<"receipt" | "pay">("receipt");
+  const paying = open && step === "pay";
+  const s = useSettings();
+  // Settings › Billing: reprinting a paid bill can need a manager's PIN
+  const print = async () => {
+    if (!(await approveIf(s.reprintNeedsPin && !open, `Approve reprinting ${billTitle(bill)}`, "Reprints are logged against the manager."))) return;
+    toast.success("Receipt sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+  };
+
+  return (
+    <div className="@container flex h-full flex-col">
+      {/* who and how long */}
+      <div className="flex items-start gap-3.5 border-b border-[#ece8e4] px-5 pt-5 pb-4 dark:border-white/[0.07]">
+        {paying ? (
+          <Button variant="outline" size="icon" className="size-12 shrink-0 rounded-[14px] bg-white dark:bg-white/[0.03]" onClick={() => setStep("receipt")} aria-label="Back to the bill">
+            <ArrowLeft />
+          </Button>
+        ) : (
+          <BillTile bill={bill} inverted className="size-12 rounded-[14px] text-[17px]" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h2 className="truncate text-[19px] leading-6 font-bold tracking-[-0.02em]">{paying ? "Take payment" : titleOf(bill)}</h2>
+            {!paying && <StateChip bill={bill} />}
+          </div>
+          <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12.5px] text-muted-foreground tabular-nums [&_svg]:size-3.5">
+            {paying ? (
+              <span>
+                {titleOf(bill)} · {billTitle(bill)}
+              </span>
+            ) : (
+              <>
+                {bill.no && (
+                  <span className="inline-flex items-center gap-1">
+                    <Hash /> {bill.no}
+                  </span>
+                )}
+                {(bill.guests || area) && (
+                  <span className="inline-flex items-center gap-1">
+                    <Users /> {[bill.guests && `${bill.guests} guests`, area].filter(Boolean).join(" · ")}
+                  </span>
+                )}
+                {(bill.server || bill.cashier) && (
+                  <span className="inline-flex items-center gap-1">
+                    <UserRound /> {bill.server ?? bill.cashier}
+                  </span>
+                )}
+                {open && bill.minutesOpen ? (
+                  <span className={cn("inline-flex items-center gap-1 font-medium", timeTone(bill.minutesOpen))}>
+                    <Timer /> {shortDuration(bill.minutesOpen)}
+                  </span>
+                ) : (
+                  !open && <span>Closed {bill.closed}</span>
+                )}
+              </>
+            )}
+          </p>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {open && !paying && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="icon" className="size-9 rounded-full" aria-label="More actions">
+                  <Ellipsis />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-48 rounded-xl">
+                <DropdownMenuItem onSelect={print} disabled={empty}>
+                  <Printer /> Print bill
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={onTakeOff} disabled={empty}>
+                  <Minus /> Take items off
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={onDiscount} disabled={empty}>
+                  <Percent /> Discount
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={onSplit} disabled={empty || !s.splitBill}>
+                  <Split /> Split bill
+                </DropdownMenuItem>
+                <DropdownMenuItem variant="destructive" onSelect={onVoid}>
+                  <Ban /> Void bill
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+          {onClose && (
+            <Button variant="ghost" size="icon" className="size-9 rounded-full" onClick={onClose} aria-label="Close bill">
+              <X />
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+        {paying ? (
+          <div className="space-y-4">
+            {/* what is being paid for, in one line, so the cashier can check it at a glance */}
+            <button
+              type="button"
+              onClick={() => setStep("receipt")}
+              className="flex w-full items-center gap-3 rounded-[16px] bg-white px-4 py-3 text-left ring-1 ring-[#ece8e4] transition-colors hover:bg-[#fbfaf8] dark:bg-card dark:ring-white/[0.07]"
+            >
+              <ReceiptText className="size-5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13.5px] font-semibold">
+                  {bill.totals.items} item{bill.totals.items === 1 ? "" : "s"} · {billTitle(bill)}
+                </span>
+                <span className="block truncate text-[12px] text-muted-foreground">{[...new Set(bill.lines.map((l) => l.name))].join(", ")}</span>
+              </span>
+              <span className="text-[12.5px] font-medium text-[#c2410c] dark:text-[#fdba74]">View bill</span>
+            </button>
+            <PayPanel key={`${bill.key}-${bill.totals.total}`} bill={bill} onPaid={onPaid} onSplit={onSplit} onDiscount={onDiscount} />
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <Receipt bill={bill} onEdit={open ? onEdit : undefined} />
+            {!open && <PaidPanel bill={bill} onRefund={onRefund} onPrint={print} actions={false} />}
+            <details className="group rounded-[16px] bg-white ring-1 ring-[#ece8e4] dark:bg-card dark:ring-white/[0.07] [&_summary::-webkit-details-marker]:hidden">
+              <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[13px] font-semibold">
+                Bill history
+                <ChevronDown className="size-4 text-muted-foreground transition-transform group-open:rotate-180" />
+              </summary>
+              <div className="-mt-1 [&>div]:rounded-none [&>div]:bg-transparent [&>div]:pt-0 [&>div]:ring-0 [&>div>p:first-child]:hidden">
+                <Activity bill={bill} />
+              </div>
+            </details>
+          </div>
+        )}
+      </div>
+
+      {/* the two next steps, always in reach */}
+      {!paying && bill.state !== "voided" && (
+        <div className="border-t border-[#ece8e4] bg-white/80 px-5 py-4 backdrop-blur dark:border-white/[0.07] dark:bg-card/80">
+          {open ? (
+            <div className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.4fr)] gap-2.5">
+              <Button variant="outline" className="h-12 rounded-[14px] text-[14.5px]" onClick={onEdit}>
+                <Plus /> Add to order
+              </Button>
+              <Button className={cn(PRIMARY, "h-12 rounded-[14px] text-[14.5px]")} disabled={empty} onClick={() => setStep("pay")}>
+                <Wallet /> Pay {rs(bill.totals.total)}
+              </Button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2.5">
+              <Button variant="outline" className="h-12 rounded-[14px] text-[14.5px]" disabled={bill.state === "refunded"} onClick={onRefund}>
+                <RotateCcw /> Refund
+              </Button>
+              <Button className="h-12 rounded-[14px] bg-foreground text-[14.5px] text-background hover:bg-foreground/90" onClick={print}>
+                <Printer /> Print receipt
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

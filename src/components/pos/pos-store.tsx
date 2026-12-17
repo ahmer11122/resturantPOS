@@ -1,0 +1,282 @@
+"use client";
+
+import { createContext, useContext, useEffect, useMemo, useReducer, type ReactNode } from "react";
+import type { BillChange } from "@/lib/bills-data";
+import { priceOrder, type PayKind, type Priced } from "@/lib/pricing";
+import { getSettings, type Settings } from "@/lib/settings";
+import { happyHourNow, KIND_OF, useSettings } from "@/lib/use-settings";
+
+export type OrderType = "dine-in" | "takeaway" | "delivery";
+
+export interface CartLine {
+  key: string; // item + variant + modifiers, so identical picks stack
+  itemId: string;
+  name: string;
+  emoji: string;
+  station: string;
+  variant?: string;
+  modifiers: string[];
+  unitPrice: number;
+  qty: number;
+  sentQty: number; // already sent to the kitchen
+  note?: string;
+}
+
+export interface Customer {
+  name: string;
+  phone: string;
+  address: string;
+}
+
+/** when the guest pays: before the food is made, or after they have eaten */
+export type PayWhen = "before" | "after";
+
+export interface Order {
+  /** the cashier's choice; unset means the usual one for the order type (see payWhenOf) */
+  payWhen?: PayWhen;
+  number: number;
+  type: OrderType;
+  table: string | null;
+  guests: number;
+  customer: Customer;
+  lines: CartLine[];
+  discountPct: number;
+  /** how many kitchen tickets (KOTs) this order has produced */
+  kots: number;
+  /** food taken off after the kitchen had it, with the reason; goes onto the bill's history */
+  changes?: BillChange[];
+}
+
+export interface HeldOrder extends Order {
+  heldAt: string;
+}
+
+interface State {
+  order: Order;
+  held: HeldOrder[];
+  nextNumber: number;
+}
+
+type Action =
+  | { type: "add"; line: Omit<CartLine, "qty" | "sentQty">; qty?: number }
+  | { type: "qty"; key: string; delta: number }
+  | { type: "remove"; key: string }
+  | { type: "note"; key: string; note: string }
+  | { type: "orderType"; value: OrderType }
+  | { type: "table"; value: string | null }
+  | { type: "guests"; value: number }
+  | { type: "customer"; value: Partial<Customer> }
+  | { type: "discount"; value: number }
+  | { type: "payWhen"; value: PayWhen }
+  | { type: "markSent" }
+  /** take food off that the kitchen already has; `whole` drops the dish, unsent ones too */
+  | { type: "cancelSent"; key: string; qty: number; whole: boolean; change: BillChange }
+  | { type: "hold"; at: string }
+  | { type: "resume"; number: number }
+  | { type: "reset" }
+  /** the bill was settled or voided elsewhere (Bills screen): drop that order */
+  | { type: "close"; number: number }
+  /** bring up the order for a table: its current/held order, or a fresh one (holding whatever was open) */
+  | { type: "openTable"; table: string; guests: number }
+  /** guests moved tables — carry their open orders with them */
+  | { type: "retable"; from: string; to: string }
+  /**
+   * open an existing bill on the terminal to add to it (Bills screen → Edit order). If the bill is
+   * already a terminal order it is brought up; otherwise it becomes the current order under its own
+   * number, with everything on it marked as already in the kitchen. Whatever was open is held.
+   */
+  | { type: "loadBill"; order: Order }
+  /** a guest order from the QR menu, accepted and already in the kitchen: joins the table's open bill, or opens one */
+  | { type: "qrOrder"; table: string; guests: number; lines: Omit<CartLine, "sentQty">[]; at: string; number?: number };
+
+/** Dine-in guests usually pay after eating; takeaway and delivery pay up front. */
+export const payWhenOf = (o: Pick<Order, "payWhen" | "type">): PayWhen => o.payWhen ?? (o.type === "dine-in" ? "after" : "before");
+
+const emptyOrder = (number: number): Order => ({
+  number,
+  type: "dine-in",
+  table: null,
+  guests: 2,
+  customer: { name: "", phone: "", address: "" },
+  lines: [],
+  discountPct: 0,
+  kots: 0,
+});
+
+const FIRST_ORDER_NO = 1054;
+const initial: State = { order: emptyOrder(FIRST_ORDER_NO), held: [], nextNumber: FIRST_ORDER_NO + 1 };
+
+/** The next order number: in sequence, or from Settings › Orders when it has been set higher. */
+const nextNo = (state: State) => Math.max(state.nextNumber, getSettings().nextOrderNo);
+
+/** The type a new order starts as: dine-in, unless Settings › Orders has switched it off. */
+const firstType = (): OrderType => {
+  const on = getSettings().orderTypes;
+  return on.includes("dine") || !on.length ? "dine-in" : on.includes("take") ? "takeaway" : "delivery";
+};
+
+function reducer(state: State, a: Action): State {
+  const o = state.order;
+  const setOrder = (order: Order): State => ({ ...state, order });
+
+  switch (a.type) {
+    case "add": {
+      const qty = a.qty ?? 1;
+      // happy hour (Settings › Discounts): drinks, or everything, at a lower price while it runs
+      const st = getSettings();
+      let line = a.line;
+      if (happyHourNow(st) && (st.happyOn === "all" || line.station === "Bar") && !line.modifiers.some((m) => m.startsWith("Happy hour"))) {
+        line = { ...line, key: `${line.key}|hh`, unitPrice: Math.round(line.unitPrice * (1 - st.happyPct / 100)), modifiers: [...line.modifiers, `Happy hour −${st.happyPct}%`] };
+      }
+      const existing = o.lines.find((l) => l.key === line.key);
+      const lines = existing ? o.lines.map((l) => (l === existing ? { ...l, qty: l.qty + qty } : l)) : [...o.lines, { ...line, qty, sentQty: 0 }];
+      return setOrder({ ...o, lines });
+    }
+    case "qty":
+      return setOrder({
+        ...o,
+        lines: o.lines
+          .map((l) => (l.key === a.key ? { ...l, qty: Math.max(l.sentQty, l.qty + a.delta) } : l))
+          .filter((l) => l.qty > 0),
+      });
+    case "remove":
+      // lines already in the kitchen can't be silently deleted — they need a void, so keep the sent qty
+      return setOrder({
+        ...o,
+        lines: o.lines.map((l) => (l.key === a.key ? { ...l, qty: l.sentQty } : l)).filter((l) => l.qty > 0),
+      });
+    case "note":
+      return setOrder({
+        ...o,
+        lines: o.lines.map((l) => {
+          if (l.key !== a.key) return l;
+          const note = a.note.trim();
+          // keep the key in step with the note so later taps don't merge into a noted line
+          return { ...l, note: note || undefined, key: l.key.split("|note:")[0] + (note ? `|note:${note}` : "") };
+        }),
+      });
+    case "orderType":
+      return setOrder({ ...o, type: a.value, table: a.value === "dine-in" ? o.table : null });
+    case "table":
+      return setOrder({ ...o, table: a.value });
+    case "guests":
+      return setOrder({ ...o, guests: Math.max(1, Math.min(30, a.value)) });
+    case "customer":
+      return setOrder({ ...o, customer: { ...o.customer, ...a.value } });
+    case "discount":
+      return setOrder({ ...o, discountPct: a.value });
+    case "payWhen":
+      return setOrder({ ...o, payWhen: a.value });
+    case "markSent":
+      return setOrder({ ...o, kots: o.kots + 1, lines: o.lines.map((l) => ({ ...l, sentQty: l.qty })) });
+    case "cancelSent":
+      return setOrder({
+        ...o,
+        changes: [...(o.changes ?? []), a.change],
+        lines: o.lines
+          .map((l) => {
+            if (l.key !== a.key) return l;
+            const n = Math.min(a.qty, l.sentQty);
+            return { ...l, sentQty: l.sentQty - n, qty: a.whole ? l.sentQty - n : l.qty - n };
+          })
+          .filter((l) => l.qty > 0),
+      });
+    case "hold":
+      if (!o.lines.length) return state;
+      return {
+        held: [...state.held, { ...o, heldAt: a.at }],
+        order: emptyOrder(nextNo(state)),
+        nextNumber: nextNo(state) + 1,
+      };
+    case "resume": {
+      const h = state.held.find((x) => x.number === a.number);
+      if (!h) return state;
+      const resumed: Order = { ...h };
+      delete (resumed as Partial<HeldOrder>).heldAt;
+      const held = state.held.filter((x) => x.number !== a.number);
+      // park the current order if it has items, so nothing is lost
+      if (o.lines.length) held.push({ ...o, heldAt: "just now" });
+      return { ...state, held, order: resumed };
+    }
+    case "openTable": {
+      if (o.table === a.table && o.type === "dine-in") return state;
+      const existing = state.held.find((x) => x.type === "dine-in" && x.table === a.table);
+      if (existing) return reducer(state, { type: "resume", number: existing.number });
+      const held = o.lines.length ? [...state.held, { ...o, heldAt: "just now" }] : state.held;
+      const fresh: Order = { ...emptyOrder(o.lines.length ? nextNo(state) : o.number), table: a.table, guests: a.guests };
+      return { held, order: fresh, nextNumber: o.lines.length ? nextNo(state) + 1 : state.nextNumber };
+    }
+    case "retable": {
+      const fix = <T extends Order>(x: T): T => (x.type === "dine-in" && x.table === a.from ? { ...x, table: a.to } : x);
+      return { ...state, order: fix(o), held: state.held.map(fix) };
+    }
+    case "loadBill": {
+      if (o.number === a.order.number) return state;
+      if (state.held.some((x) => x.number === a.order.number)) return reducer(state, { type: "resume", number: a.order.number });
+      const held = o.lines.length ? [...state.held, { ...o, heldAt: "just now" }] : state.held;
+      return { ...state, held, order: a.order };
+    }
+    case "qrOrder": {
+      const join = (x: Order): Order => {
+        const lines = [...x.lines];
+        for (const l of a.lines) {
+          const i = lines.findIndex((y) => y.key === l.key);
+          if (i >= 0) lines[i] = { ...lines[i], qty: lines[i].qty + l.qty, sentQty: lines[i].sentQty + l.qty };
+          else lines.push({ ...l, sentQty: l.qty });
+        }
+        return { ...x, lines, kots: x.kots + 1, guests: Math.max(x.guests, a.guests) };
+      };
+      const isTable = (x: Order) => x.type === "dine-in" && x.table === a.table && x.lines.length > 0;
+      if (isTable(o)) return setOrder(join(o));
+      if (state.held.some(isTable)) return { ...state, held: state.held.map((h) => (isTable(h) ? { ...join(h), heldAt: h.heldAt } : h)) };
+      // a guest's order keeps the number the guest was given; the till's count moves past it
+      const n = a.number ?? nextNo(state);
+      const fresh = join({ ...emptyOrder(n), table: a.table, guests: a.guests });
+      return { ...state, held: [...state.held, { ...fresh, heldAt: a.at }], nextNumber: Math.max(nextNo(state), n) + 1 };
+    }
+    case "reset":
+      return { ...state, order: { ...emptyOrder(nextNo(state)), type: firstType() }, nextNumber: nextNo(state) + 1 };
+    case "close":
+      if (o.number === a.number) return { ...state, order: { ...emptyOrder(nextNo(state)), type: firstType() }, nextNumber: nextNo(state) + 1 };
+      return { ...state, held: state.held.filter((h) => h.number !== a.number) };
+  }
+}
+
+export interface Totals extends Priced {
+  unsent: number;
+}
+
+/** The order's bill, with every rate and rule from Settings (see lib/pricing). */
+export function computeTotals(order: Order, opts: { s?: Settings; pay?: PayKind } = {}): Totals {
+  return {
+    ...priceOrder(order.lines.map((l) => ({ unit: l.unitPrice, qty: l.qty })), order.type, order.discountPct, opts),
+    unsent: order.lines.reduce((a, l) => a + (l.qty - l.sentQty), 0),
+  };
+}
+
+interface PosCtx {
+  state: State;
+  dispatch: React.Dispatch<Action>;
+  totals: Totals;
+}
+
+const Ctx = createContext<PosCtx | null>(null);
+
+export function PosProvider({ children }: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(reducer, initial);
+  const settings = useSettings();
+  // a setting changed: the total follows at once
+  const totals = useMemo(() => computeTotals(state.order, { s: settings }), [state.order, settings]);
+  // an order type switched off in Settings › Orders: an empty order moves to one that is on
+  const off = settings.orderTypes.length > 0 && !settings.orderTypes.includes(KIND_OF[state.order.type]);
+  useEffect(() => {
+    if (off && !state.order.lines.length) dispatch({ type: "orderType", value: firstType() });
+  }, [off, state.order.lines.length]);
+  return <Ctx.Provider value={{ state, dispatch, totals }}>{children}</Ctx.Provider>;
+}
+
+export function usePos() {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error("usePos must be used inside <PosProvider>");
+  return ctx;
+}

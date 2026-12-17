@@ -1,0 +1,102 @@
+"use client";
+
+import { useState } from "react";
+import { Pencil } from "lucide-react";
+import { toast } from "@/lib/toast";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { MIN_SEATS } from "@/lib/floor-layout";
+import { cn } from "@/lib/utils";
+import { useTables, type LiveTable } from "./tables-store";
+import { STATUS, TableIllustration, tableName } from "./floor-plan";
+import { FloorSelect, PRIMARY, SeatPicker, useNumberCheck } from "./layout-editor";
+
+/** Edit one table from the list: number, seats and floor, with a live picture of the table. */
+export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTable; onClose: () => void; onRenamed: (no: string) => void }) {
+  const { editTable, areas } = useTables();
+  const check = useNumberCheck(table.no);
+  const [no, setNo] = useState(table.no);
+  const [seats, setSeats] = useState(table.seats);
+  const [floor, setFloor] = useState(table.area);
+
+  const free = table.status === "available" || table.status === "cleaning";
+  const seated = table.status === "occupied" || table.status === "billing" ? (table.guests ?? 0) : 0;
+  const minSeats = Math.max(MIN_SEATS, seated, table.status === "reserved" ? (table.reservation?.guests ?? 0) : 0);
+  const code = no.trim().toUpperCase();
+  const error = check(no);
+  const dirty = code !== table.no || seats !== table.seats || floor !== table.area;
+  const s = STATUS[table.status];
+  const floorName = areas.find((a) => a.id === floor)?.name;
+
+  const save = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (error || !dirty) return;
+    editTable(table.no, { no: code, seats, area: floor });
+    toast.success(`${tableName(code)} updated`, { description: `${seats} seats · ${floorName}` });
+    if (code !== table.no) onRenamed(code);
+    onClose();
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="gap-0 overflow-hidden rounded-[28px] p-0 sm:max-w-[760px]">
+        <form onSubmit={save} className="grid max-h-[90svh] grid-rows-[auto_minmax(0,1fr)_auto]">
+          <div className="flex items-start gap-4 border-b px-6 pt-6 pb-5">
+            <span className="grid size-12 shrink-0 place-items-center rounded-2xl bg-muted text-foreground">
+              <Pencil className="size-5" />
+            </span>
+            <div className="min-w-0 pr-8">
+              <DialogTitle className="text-xl font-semibold tracking-tight">Edit {tableName(table.no)}</DialogTitle>
+              <DialogDescription className="mt-1 flex items-center gap-2">
+                Change the number, seats or floor.
+                <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium", s.chip)}>
+                  <span className={cn("size-1.5 rounded-full", s.dot)} />
+                  {s.label}
+                </span>
+              </DialogDescription>
+            </div>
+          </div>
+
+          <div className="grid min-h-0 overflow-y-auto md:grid-cols-[minmax(0,1fr)_280px]">
+            <div className="space-y-6 p-6">
+              <div className="grid gap-1.5">
+                <Label htmlFor="et-no">Table number</Label>
+                <Input id="et-no" autoFocus={free} value={no} disabled={!free} onChange={(e) => setNo(e.target.value.toUpperCase())} aria-invalid={!!error} className="h-11 rounded-2xl font-semibold uppercase" />
+                {error ? <p className="text-xs text-destructive">{error}</p> : !free && <p className="text-xs text-muted-foreground">The number can change once the table is free.</p>}
+              </div>
+              <div className="grid gap-2">
+                <Label>Seats</Label>
+                <SeatPicker value={seats} onChange={setSeats} min={minSeats} />
+                {minSeats > MIN_SEATS && <p className="text-xs text-muted-foreground">At least {minSeats} while this party is here.</p>}
+              </div>
+              <div className="grid gap-1.5">
+                <Label>Floor</Label>
+                <FloorSelect value={floor} onChange={setFloor} />
+                {floor !== table.area && <p className="text-xs text-muted-foreground">It moves to the first free spot on {floorName}.</p>}
+              </div>
+            </div>
+
+            <div className="flex flex-col border-t bg-[#faf6f0] p-6 md:border-t-0 md:border-l dark:bg-white/[0.03]">
+              <p className="text-xs font-medium text-muted-foreground">Preview</p>
+              <div className="my-3 grid flex-1 place-items-center">
+                <TableIllustration key={seats} no={code || table.no} seats={seats} fit={{ w: 230, h: 190 }} wood />
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">Drag it on the floor plan (Arrange tables) to move it around.</p>
+            </div>
+          </div>
+
+          <div className="flex flex-col-reverse gap-2 border-t bg-muted/40 px-6 py-4 sm:flex-row sm:justify-end">
+            <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" className={cn(PRIMARY, "h-10 px-5")} disabled={!dirty || !!error}>
+              Save changes
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
