@@ -1,7 +1,11 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { apiPatch, apiPost } from "@/lib/api-client";
+import { newId } from "@/lib/id";
+import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
 import { toast } from "@/lib/toast";
-import { payWhenOf, usePos, type Order } from "./pos-store";
+import { payWhenOf, usePos, type CartLine, type Order } from "./pos-store";
 import { useKitchen } from "@/components/dashboard/kitchen-store";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import type { KitchenItem, Station } from "@/lib/pos-data";
@@ -50,7 +54,50 @@ function kotPrinted(items: KitchenItem[]) {
   return names.length ? ` · printed on ${names.join(", ")}` : " · no kitchen printer is switched on";
 }
 
+function toApiLinePayload(line: CartLine, qty: number, menu: ReturnType<typeof useMenu>["items"]) {
+  const catalog = !line.isCustom && line.itemId !== "custom" ? menu.find((m) => m.id === line.itemId) : undefined;
+  if (!catalog) {
+    return {
+      customName: line.name,
+      customPrice: Math.round(line.unitPrice),
+      station: (line.station as Station) || "Kitchen",
+      qty,
+      note: line.note ?? "",
+    };
+  }
+
+  const variantId = line.variant
+    ? catalog.variants?.find((v) => v.label === line.variant)?.id
+    : undefined;
+
+  const modifierIds: string[] = [];
+  const addOnIds: string[] = [];
+  const sectionAddOns = CATEGORY_ADD_ONS[catalog.category as keyof typeof CATEGORY_ADD_ONS] ?? [];
+
+  for (const label of line.modifiers) {
+    const modOpt = catalog.modifiers
+      ?.flatMap((g) => g.options)
+      .find((opt) => opt.label === label);
+    if (modOpt) {
+      modifierIds.push(modOpt.id);
+      continue;
+    }
+    const addOn = sectionAddOns.find((a) => a.label === label);
+    if (addOn) addOnIds.push(addOn.id);
+  }
+
+  return {
+    menuItemId: catalog.id,
+    variantId,
+    modifierIds,
+    addOnIds,
+    qty,
+    note: line.note ?? "",
+  };
+}
+
 export function useOrderActions() {
+  const queryClient = useQueryClient();
   const { state, dispatch, totals } = usePos();
   const { addTicket } = useKitchen();
   const { recordSale } = useDashboard();
@@ -66,8 +113,8 @@ export function useOrderActions() {
       toast.error(problem);
       return false;
     }
-    const items: KitchenItem[] = order.lines
-      .filter((l) => l.qty > l.sentQty)
+    const unsentLines = order.lines.filter((l) => l.qty > l.sentQty);
+    const items: KitchenItem[] = unsentLines
       .flatMap((l): KitchenItem[] => {
         const qty = l.qty - l.sentQty;
         // a deal goes to the kitchen as the dishes inside it, each at its own station
@@ -93,6 +140,61 @@ export function useOrderActions() {
     dispatch({ type: "markSent" });
     // first kitchen ticket for a table seats it on the floor plan
     if (order.type === "dine-in" && order.table) tables.occupyFromOrder(order.table, order.guests);
+
+    // Persist authoritatively to SQLite via POST /api/orders or POST /api/orders/[id]/send-round
+    const idemKey = newId();
+    const localNumber = order.number;
+    if (!order.serverId) {
+      const payloadLines = unsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
+      void apiPost<{ order: { id: string; billNo: number; lines: Array<{ id: string }> } }>(
+        "/api/orders",
+        {
+          id: newId(),
+          serviceType: order.type,
+          payWhen: payWhenOf(order),
+          tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+          customerName: order.customer.name,
+          guests: order.guests,
+          deliveryPhone: order.customer.phone,
+          deliveryAddress: order.customer.address,
+          sendNow: true,
+          lines: payloadLines,
+        },
+        { idempotencyKey: idemKey },
+      )
+        .then((res) => {
+          dispatch({
+            type: "bindServer",
+            localNumber,
+            serverId: res.order.id,
+            billNo: res.order.billNo,
+            lineIds: unsentLines
+              .map((l, idx) => ({ key: l.key, serverLineId: res.order.lines[idx]?.id ?? "" }))
+              .filter((x) => x.serverLineId),
+          });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        })
+        .catch(() => {});
+    } else {
+      const lineIncrements = unsentLines
+        .filter((l) => l.serverLineId)
+        .map((l) => ({ lineId: l.serverLineId!, addQty: l.qty - l.sentQty }));
+      const newLines = unsentLines
+        .filter((l) => !l.serverLineId)
+        .map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
+      void apiPost(
+        `/api/orders/${encodeURIComponent(order.serverId)}/send-round`,
+        { lines: newLines, lineIncrements },
+        { idempotencyKey: idemKey },
+      )
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        })
+        .catch(() => {});
+    }
+
     if (!opts.silent) toast.success(`Kitchen ticket ${id} sent`, { description: `${items.reduce((a, i) => a + i.qty, 0)} items · ${source}${kotPrinted(items)}` });
     return true;
   };
@@ -114,6 +216,16 @@ export function useOrderActions() {
     const source = order.type === "dine-in" ? `Dine-in · ${order.table}` : orderLabel(order);
     addTicket({ id: `#${order.number}-x${no}`, source, type: order.type, items: [{ qty: n, name: line.name, station: line.station as Station, detail, note: "Cancel" }] });
     dispatch({ type: "cancelSent", key, qty: n, whole, change: { at: clockTime(), by: CASHIER, added: [], removed: [{ name: label, qty: n }], reason: "Removed on order screen" } });
+
+    if (order.serverId && line.serverLineId) {
+      void apiPatch(
+        `/api/orders/${encodeURIComponent(order.serverId)}/lines/${encodeURIComponent(line.serverLineId)}`,
+        { qty: left, reason: "Removed on order screen" },
+      )
+        .then(() => queryClient.invalidateQueries({ queryKey: ["orders", "open"] }))
+        .catch(() => {});
+    }
+
     // one toast per dish, so tapping minus a few times doesn't stack them up
     toast.success(`${n} × ${line.name} taken off`, { id: `cancel-${key}`, description: "Kitchen told to cancel" });
     return true;
@@ -159,6 +271,9 @@ export function useOrderActions() {
   const hold = () => {
     if (!order.lines.length) return;
     if (!getSettings().holdOrders) return toast.error("Holding orders is switched off", { description: "Turn it on in Settings › Orders." });
+    if (order.serverId) {
+      void apiPatch(`/api/orders/${encodeURIComponent(order.serverId)}/park`, { parked: true }).catch(() => {});
+    }
     dispatch({ type: "hold", at: timeText(new Date()) });
     toast(`Order ${orderCode(order.number)} put on hold`, { description: orderLabel(order) });
   };

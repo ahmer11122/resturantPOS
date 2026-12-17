@@ -20,6 +20,10 @@ export interface CartLine {
   qty: number;
   sentQty: number; // already sent to the kitchen
   note?: string;
+  /** DB `order_lines.id` once synced to the server */
+  serverLineId?: string;
+  /** true for open-price manual items (`menu_item_id = null`) */
+  isCustom?: boolean;
 }
 
 export interface Customer {
@@ -32,6 +36,8 @@ export interface Customer {
 export type PayWhen = "before" | "after";
 
 export interface Order {
+  /** DB `orders.id` once persisted to SQLite */
+  serverId?: string;
   /** the cashier's choice; unset means the usual one for the order type (see payWhenOf) */
   payWhen?: PayWhen;
   number: number;
@@ -87,7 +93,9 @@ type Action =
    */
   | { type: "loadBill"; order: Order }
   /** a guest order from the QR menu, accepted and already in the kitchen: joins the table's open bill, or opens one */
-  | { type: "qrOrder"; table: string; guests: number; lines: Omit<CartLine, "sentQty">[]; at: string; number?: number };
+  | { type: "qrOrder"; table: string; guests: number; lines: Omit<CartLine, "sentQty">[]; at: string; number?: number }
+  /** binds authoritative server `id`, `billNo`, and line IDs back onto the open draft order */
+  | { type: "bindServer"; localNumber: number; serverId: string; billNo: number; lineIds: Array<{ key: string; serverLineId: string }> };
 
 /** Dine-in guests usually pay after eating; takeaway and delivery pay up front. */
 export const payWhenOf = (o: Pick<Order, "payWhen" | "type">): PayWhen => o.payWhen ?? (o.type === "dine-in" ? "after" : "before");
@@ -239,6 +247,27 @@ function reducer(state: State, a: Action): State {
     case "close":
       if (o.number === a.number) return { ...state, order: { ...emptyOrder(nextNo(state)), type: firstType() }, nextNumber: nextNo(state) + 1 };
       return { ...state, held: state.held.filter((h) => h.number !== a.number) };
+    case "bindServer": {
+      const idByKey = new Map(a.lineIds.map((x) => [x.key, x.serverLineId]));
+      const patch = <T extends Order>(x: T): T =>
+        x.number !== a.localNumber
+          ? x
+          : {
+              ...x,
+              serverId: a.serverId,
+              number: a.billNo,
+              lines: x.lines.map((l) => ({
+                ...l,
+                serverLineId: idByKey.get(l.key) ?? l.serverLineId,
+              })),
+            };
+      return {
+        ...state,
+        order: patch(o),
+        held: state.held.map(patch),
+        nextNumber: Math.max(state.nextNumber, a.billNo + 1),
+      };
+    }
   }
 }
 

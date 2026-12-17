@@ -10,7 +10,8 @@ import { orderIdOf, useKitchen, type LiveTicket } from "@/components/dashboard/k
 import { useAllBills, useBillActions, useBills, type BillView } from "@/components/bills/bills-store";
 import { Chips, Foot, Head } from "@/components/bills/bill-dialogs";
 import { useTables } from "@/components/tables/tables-store";
-import { approveIf } from "@/components/manager-approval";
+import { approveIf, askManagerToken } from "@/components/manager-approval";
+import { apiPost } from "@/lib/api-client";
 import { paidAmount, refundedAmount, type ClosedBill } from "@/lib/bills-data";
 import { orderCode, useSettings } from "@/lib/use-settings";
 import { usePos, type Order } from "@/components/pos/pos-store";
@@ -59,6 +60,8 @@ export interface ActiveOrder {
   started?: boolean;
   /** the terminal order behind it, so the panel clears even when there is no bill to void */
   posNumber?: number;
+  /** DB `orders.id` when backed by SQLite */
+  serverOrderId?: string;
   /** "SR-1039", as the order panel shows it */
   code?: string;
 }
@@ -138,6 +141,7 @@ export function useCancelTarget(o: Order): ActiveOrder {
       items,
       started: found ? found.status !== "new" : sent,
       posNumber: o.number,
+      serverOrderId: o.serverId,
     };
   }, [o, active, bills]);
 }
@@ -184,7 +188,37 @@ export function CancelOrderDialog({ order: file, onClose }: { order: ActiveOrder
     setTried(true);
     if (!why) return;
     const detail = `${where} · ${why}`;
-    if (!(await approveIf(needsManager, `Approve cancelling order ${file.code ?? file.id}`, value ? `${rs(value)} · ${detail}` : detail))) return;
+    let approvalToken: string | undefined;
+
+    if (file.serverOrderId && needsManager) {
+      const approval = await askManagerToken({
+        title: `Approve cancelling order ${file.code ?? file.id}`,
+        detail: value ? `${rs(value)} · ${detail}` : detail,
+        action: "cancel_order",
+        entityId: file.serverOrderId,
+        maxAmount: Math.max(0, Math.round(value)),
+        params: { reason: why },
+      });
+      if (!approval) return;
+      approvalToken = approval.approvalToken;
+    } else {
+      if (!(await approveIf(needsManager, `Approve cancelling order ${file.code ?? file.id}`, value ? `${rs(value)} · ${detail}` : detail, "cancel_order"))) return;
+    }
+
+    if (file.serverOrderId) {
+      try {
+        await apiPost(
+          `/api/orders/${encodeURIComponent(file.serverOrderId)}/cancel`,
+          { reason: why },
+          { approvalToken },
+        );
+      } catch (err) {
+        toast.error("Could not cancel order", {
+          description: err instanceof Error ? err.message : undefined,
+        });
+        return;
+      }
+    }
 
     cancelOrder(file.id);
     if (file.open) voidOpen(file.open, `Order cancelled: ${why}`);
