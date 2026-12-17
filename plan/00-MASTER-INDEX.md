@@ -55,7 +55,7 @@ SLICE-01  (Cleanup + cn Fix + Node/TS Check + SQLite WAL Disk Test + Core Tables
 
 ## 4. Slice Tracker
 
-- [ ] **SLICE-01**: `slices/SLICE-01-foundation-cleanup-db.md`
+- [x] **SLICE-01**: `slices/SLICE-01-foundation-cleanup-db.md`
 - [ ] **SLICE-02**: `slices/SLICE-02-auth-rbac-basic-staff.md`
 - [ ] **SLICE-03**: `slices/SLICE-03-settings-menu-recipes.md`
 - [ ] **SLICE-04**: `slices/SLICE-04-tables-reservations-orders.md`
