@@ -41,6 +41,7 @@ import { nextSequence } from "@/server/db/sequences";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
 import { requireOpenShift } from "./shifts";
+import { deductStockForEvent } from "./stock";
 import { findBranchTable } from "./tables";
 
 export interface TicketItemPayload {
@@ -806,6 +807,14 @@ export function createOrderTx(
       roundNo: 1,
       ticketNo: `#${billNo}`,
     });
+
+    // Contract #7: atomic recipe stock deduction when settings.deduct_on === "sent"
+    deductStockForEvent(tx, {
+      branchId: auth.branchId,
+      actorId: auth.member.id,
+      trigger: "sent",
+      items: insertedLines.map((line) => ({ line, qty: line.qty, roundNo: 1 })),
+    });
   }
 
   if (tableId) {
@@ -943,6 +952,14 @@ export function sendOrderRoundTx(
       kind: "kot",
       roundNo: nextRoundNo,
       ticketNo,
+    });
+
+    // Contract #7: atomic recipe stock deduction for added round delta when deduct_on === "sent"
+    deductStockForEvent(tx, {
+      branchId: auth.branchId,
+      actorId: auth.member.id,
+      trigger: "sent",
+      items: deltas.map((d) => ({ line: d.line, qty: d.deltaQty, roundNo: nextRoundNo })),
     });
 
     if (order.status === "parked") {
@@ -1717,6 +1734,16 @@ export function payAndCloseOrderTx(
         .run();
     }
   }
+
+  // Contract #7: atomic recipe stock deduction when settings.deduct_on === "paid"
+  deductStockForEvent(tx, {
+    branchId: auth.branchId,
+    actorId: auth.member.id,
+    trigger: "paid",
+    items: lines
+      .filter((line) => line.qty > 0)
+      .map((line) => ({ line, qty: line.qty, roundNo: 0 })),
+  });
 
   writeAuditLog(tx, {
     branchId: auth.branchId,

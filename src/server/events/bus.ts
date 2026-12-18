@@ -9,7 +9,8 @@ export type PosEventType =
   | "order.cancelled"
   | "table.updated"
   | "printer.updated"
-  | "settings.updated";
+  | "settings.updated"
+  | "stock.updated";
 
 export interface PosEvent<T extends Record<string, unknown> = Record<string, unknown>> {
   id: number;
