@@ -43,6 +43,13 @@
       "when": 1797594322025,
       "tag": "0005_complete_wind_dancer",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797595801552,
+      "tag": "0006_broken_agent_brand",
+      "breakpoints": true
     }
   ]
 }

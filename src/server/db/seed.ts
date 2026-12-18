@@ -5,17 +5,21 @@ import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
 import { CATEGORY_PHOTO, DISH_PHOTO, GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
 import { CREDIT_CUSTOMERS } from "@/lib/customers-data";
 import { newId } from "@/lib/id";
+import { INGREDIENTS, RECIPES, SUPPLIERS } from "@/lib/inventory-data";
 import { COST_RATIO, categories, menu as defaultMenu, type BuiltInCategoryId } from "@/lib/menu-data";
 import { DEFAULT_ROLE_PERMS, type KdsStation, type Perm, type RoleId } from "@/lib/permissions";
 import { areas as defaultAreas, tables as defaultTables } from "@/lib/pos-data";
 import { FOOD_TYPE_FOR } from "@/lib/size-templates";
 import type { TeamId } from "@/lib/staff-data";
+import { buildStock, skuOf } from "@/lib/stock-data";
+import { getBaseScale, toBaseUnits } from "@/lib/stock-units";
 import { hashPin } from "@/server/auth/password";
 import { closeDb, getDb, type PosDb } from "./index";
 import {
   branches,
   customers,
   diningTables,
+  dishRecipes,
   floorAreas,
   giftVouchers,
   menuItems,
@@ -25,6 +29,9 @@ import {
   sequences,
   settings,
   staffMembers,
+  stockItems,
+  stockMovements,
+  suppliers,
 } from "./schema";
 
 export const DEFAULT_BRANCH_ID = "gulberg";
@@ -489,7 +496,161 @@ export function seedPrinters(db: PosDb): { printersSeeded: number } {
   return { printersSeeded };
 }
 
-/** Runs core + staff + menu + tables + promos/vouchers/customers + printers seeding idempotently. */
+/**
+ * Idempotently seeds branch suppliers, scaled-integer stock items (with matching opening
+ * stock_movements rows so on_hand_base === SUM(qty_delta_base)), and built-in dish recipes.
+ */
+export function seedInventory(db: PosDb): {
+  suppliersSeeded: number;
+  stockSeeded: number;
+  recipesSeeded: number;
+} {
+  const now = Date.now();
+  const initialStock = buildStock(1);
+  const ingById = new Map(INGREDIENTS.map((ing) => [ing.id, ing]));
+  const skuByIngId = new Map<string, string>();
+  let suppliersSeeded = 0;
+  let stockSeeded = 0;
+  let recipesSeeded = 0;
+
+  db.transaction((tx) => {
+    for (const sup of SUPPLIERS) {
+      const res = tx
+        .insert(suppliers)
+        .values({
+          id: sup.id,
+          branchId: DEFAULT_BRANCH_ID,
+          name: sup.name,
+          phone: "",
+          deliveryEveryDays: sup.every,
+          creditTermsDays: sup.terms,
+          createdAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      suppliersSeeded += res.changes;
+    }
+
+    initialStock.forEach((item, idx) => {
+      const ing = ingById.get(item.id);
+      const sku = item.sku ?? skuOf(idx + 1);
+      skuByIngId.set(item.id, sku);
+
+      const scale = getBaseScale(item.unit);
+      const onHandBase = toBaseUnits(item.on, scale);
+      const parLevelBase = toBaseUnits(item.par, scale);
+      const minLevelBase = Math.round(parLevelBase * 0.25);
+      const maxLevelBase = Math.round(parLevelBase * 1.15);
+      const reorderQtyBase = toBaseUnits(item.orderQty || Math.max(1, item.par * 0.5), scale);
+      const stockId = `${DEFAULT_BRANCH_ID}-${item.id}`;
+      const shelfDays = item.exp !== undefined ? Math.max(0, item.exp) : 0;
+      const expiresAt = item.exp !== undefined ? now + item.exp * 86_400_000 : null;
+
+      const insItem = tx
+        .insert(stockItems)
+        .values({
+          id: stockId,
+          branchId: DEFAULT_BRANCH_ID,
+          sku,
+          name: item.name,
+          category: item.category ?? "",
+          unit: item.unit,
+          baseScale: scale,
+          location: item.loc,
+          supplierId: item.supplierId,
+          unitCost: Math.round(item.cost),
+          onHandBase: 0,
+          parLevelBase,
+          minLevelBase,
+          maxLevelBase,
+          reorderQtyBase,
+          shelfDays,
+          perishable: ing?.perishable ? 1 : 0,
+          track: 1,
+          expiresAt,
+          lastCountedAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      stockSeeded += insItem.changes;
+
+      if (onHandBase > 0) {
+        const insMove = tx
+          .insert(stockMovements)
+          .values({
+            id: `open-${stockId}`,
+            branchId: DEFAULT_BRANCH_ID,
+            stockItemId: stockId,
+            kind: "purchase",
+            qtyDeltaBase: onHandBase,
+            unitCost: Math.round(item.cost),
+            refType: "opening",
+            refId: `opening:${stockId}`,
+            reason: "Opening inventory",
+            actorId: null,
+            createdAt: now,
+          })
+          .onConflictDoNothing()
+          .run();
+
+        if (insMove.changes > 0) {
+          tx.update(stockItems)
+            .set({
+              onHandBase: sql`${stockItems.onHandBase} + ${onHandBase}`,
+              updatedAt: now,
+            })
+            .where(eq(stockItems.id, stockId))
+            .run();
+        }
+      }
+    });
+
+    tx.insert(sequences)
+      .values({ key: `sku:${DEFAULT_BRANCH_ID}`, value: initialStock.length })
+      .onConflictDoUpdate({
+        target: sequences.key,
+        set: { value: sql`MAX(${sequences.value}, ${initialStock.length})` },
+      })
+      .run();
+
+    // Seed built-in dish recipes linking menu_items -> stock_items SKUs
+    const existingMenuIds = new Set(
+      tx
+        .select({ id: menuItems.id })
+        .from(menuItems)
+        .all()
+        .map((r) => r.id),
+    );
+
+    for (const [menuItemId, ingMap] of Object.entries(RECIPES)) {
+      if (!existingMenuIds.has(menuItemId)) continue;
+      for (const [ingId, qty] of Object.entries(ingMap)) {
+        const ing = ingById.get(ingId);
+        const sku = skuByIngId.get(ingId);
+        if (!ing || !sku) continue;
+        const qtyBase = toBaseUnits(qty, ing.unit);
+        if (qtyBase <= 0) continue;
+        const res = tx
+          .insert(dishRecipes)
+          .values({
+            id: `recipe-${menuItemId}-${ingId}`,
+            menuItemId,
+            variantId: null,
+            stockSku: sku,
+            qtyBasePerUnit: qtyBase,
+          })
+          .onConflictDoNothing()
+          .run();
+        recipesSeeded += res.changes;
+      }
+    }
+  });
+
+  return { suppliersSeeded, stockSeeded, recipesSeeded };
+}
+
+/** Runs core + staff + menu + tables + promos/vouchers/customers + printers + inventory seeding idempotently. */
 export async function seedAll(
   db: PosDb,
 ): Promise<{
@@ -503,6 +664,9 @@ export async function seedAll(
   vouchersSeeded: number;
   customersSeeded: number;
   printersSeeded: number;
+  suppliersSeeded: number;
+  stockSeeded: number;
+  recipesSeeded: number;
 }> {
   const { branchId } = seedDatabase(db);
   const { seeded: staffSeeded } = await seedStaff(db);
@@ -510,6 +674,7 @@ export async function seedAll(
   const { areasSeeded, tablesSeeded } = seedTables(db);
   const { promosSeeded, vouchersSeeded, customersSeeded } = seedPromosVouchersAndCustomers(db);
   const { printersSeeded } = seedPrinters(db);
+  const { suppliersSeeded, stockSeeded, recipesSeeded } = seedInventory(db);
   return {
     branchId,
     staffSeeded,
@@ -521,6 +686,9 @@ export async function seedAll(
     vouchersSeeded,
     customersSeeded,
     printersSeeded,
+    suppliersSeeded,
+    stockSeeded,
+    recipesSeeded,
   };
 }
 
@@ -535,7 +703,7 @@ if (isMain) {
       const db = getDb();
       const res = await seedAll(db);
       console.log(
-        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded}, printers: ${res.printersSeeded})`,
+        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded}, printers: ${res.printersSeeded}, suppliers: ${res.suppliersSeeded}, stock: ${res.stockSeeded}, recipes: ${res.recipesSeeded})`,
       );
     } catch (err) {
       console.error("Seed failed:", err);
