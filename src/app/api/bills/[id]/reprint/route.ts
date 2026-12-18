@@ -3,6 +3,7 @@ import { reprintBillSchema } from "@/lib/validators/payments";
 import { getApprovalTokenHeader, requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
 import { ApiError, ok, parseJson, withHandler } from "@/server/http";
+import { printBillReceiptForBranch } from "@/server/print/escpos";
 import { reprintBill } from "@/server/services/bills";
 
 export const POST = withHandler(
@@ -17,6 +18,20 @@ export const POST = withHandler(
     const input = await parseJson(req, reprintBillSchema);
     const approvalToken = getApprovalTokenHeader(req);
     const result = reprintBill(db, { auth, billId: id, input, approvalToken });
-    return ok(result, { headers: { "Cache-Control": "no-store" } });
+
+    // Non-blocking ESC/POS receipt reprint outside the audit-log transaction
+    const printOut = await printBillReceiptForBranch(db, auth.branchId, result.bill, {
+      force: true,
+    });
+
+    return ok(
+      {
+        bill: result.bill,
+        printOk: printOut.ok,
+        printError: printOut.error,
+        printWarnings: [...result.printWarnings, ...printOut.warnings],
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   },
 );

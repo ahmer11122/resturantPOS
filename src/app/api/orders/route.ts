@@ -2,7 +2,9 @@ import type { NextRequest } from "next/server";
 import { createOrderSchema } from "@/lib/validators/orders";
 import { requireAuth, requirePerm } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { hashPayload, ok, parseJson, withHandler, withIdempotency } from "@/server/http";
+import { printTicketsForBranch } from "@/server/print/escpos";
 import { createOrderTx } from "@/server/services/orders";
 
 export const POST = withHandler(async (req: NextRequest) => {
@@ -27,7 +29,50 @@ export const POST = withHandler(async (req: NextRequest) => {
     (tx) => createOrderTx(tx, { auth, input }),
   );
 
-  return ok(result.body, {
+  let body = result.body;
+
+  if (!result.replayed) {
+    // Non-blocking ESC/POS KOT print strictly outside the synchronous SQLite transaction
+    if (body.tickets.length > 0) {
+      const printOut = await printTicketsForBranch(db, auth.branchId, body.tickets);
+      if (printOut.warnings.length > 0) {
+        body = {
+          ...body,
+          printWarnings: [...body.printWarnings, ...printOut.warnings],
+        };
+      }
+    }
+
+    publishPosEvent(auth.branchId, "order.created", {
+      orderId: body.order.id,
+      billNo: body.order.billNo,
+      tableId: body.order.tableId,
+    });
+
+    for (const ticket of body.tickets) {
+      publishPosEvent(
+        auth.branchId,
+        "kitchen.ticket.created",
+        {
+          ticketId: ticket.id,
+          orderId: ticket.orderId,
+          ticketNo: ticket.ticketNo,
+          kind: ticket.kind,
+          station: ticket.station,
+        },
+        { station: ticket.station },
+      );
+    }
+
+    if (body.order.tableId) {
+      publishPosEvent(auth.branchId, "table.updated", {
+        tableId: body.order.tableId,
+        tableNo: body.order.tableNo,
+      });
+    }
+  }
+
+  return ok(body, {
     status: result.status,
     headers: {
       "Cache-Control": "no-store",

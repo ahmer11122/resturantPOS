@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { patchSettingsSchema } from "@/lib/validators/settings";
 import { requireAuth, requirePerm } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { ok, parseJson, withHandler } from "@/server/http";
 import { getBranchSettings, patchBranchSettings } from "@/server/services/settings";
 
@@ -22,5 +23,6 @@ export const PATCH = withHandler(async (req: NextRequest) => {
     actorId: auth.member.id,
     patch,
   });
+  publishPosEvent(auth.branchId, "settings.updated", { branchId: auth.branchId });
   return ok(data, { headers: { "Cache-Control": "no-store" } });
 });

@@ -2,7 +2,9 @@ import type { NextRequest } from "next/server";
 import { sendRoundSchema } from "@/lib/validators/orders";
 import { requireAuth, requirePerm } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { ApiError, hashPayload, ok, withHandler, withIdempotency } from "@/server/http";
+import { printTicketsForBranch } from "@/server/print/escpos";
 import { sendOrderRoundTx } from "@/server/services/orders";
 
 export const POST = withHandler(
@@ -38,7 +40,39 @@ export const POST = withHandler(
       (tx) => sendOrderRoundTx(tx, { auth, orderId: id, input }),
     );
 
-    return ok(result.body, {
+    let body = result.body;
+
+    if (!result.replayed && body.tickets.length > 0) {
+      const printOut = await printTicketsForBranch(db, auth.branchId, body.tickets);
+      if (printOut.warnings.length > 0) {
+        body = {
+          ...body,
+          printWarnings: [...body.printWarnings, ...printOut.warnings],
+        };
+      }
+
+      for (const ticket of body.tickets) {
+        publishPosEvent(
+          auth.branchId,
+          "kitchen.ticket.created",
+          {
+            ticketId: ticket.id,
+            orderId: ticket.orderId,
+            ticketNo: ticket.ticketNo,
+            kind: ticket.kind,
+            station: ticket.station,
+          },
+          { station: ticket.station },
+        );
+      }
+
+      publishPosEvent(auth.branchId, "order.updated", {
+        orderId: body.order.id,
+        billNo: body.order.billNo,
+      });
+    }
+
+    return ok(body, {
       status: result.status,
       headers: {
         "Cache-Control": "no-store",
