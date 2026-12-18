@@ -13,6 +13,7 @@ const RECONNECT_QUERY_KEYS = [
   ["bills"],
   ["printers"],
   ["settings"],
+  ["stock"],
   ["qr"],
 ] as const;
 
@@ -98,6 +99,9 @@ export function useRealtime(): { status: RealtimeStatus } {
       });
       source.addEventListener("settings.updated", () => {
         invalidate(["settings"]);
+      });
+      source.addEventListener("stock.updated", () => {
+        invalidate(["stock"]);
       });
 
       source.onerror = () => {

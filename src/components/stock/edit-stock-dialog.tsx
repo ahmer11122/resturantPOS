@@ -39,7 +39,7 @@ export function EditStockDialog({
   customLocs: string[];
   onAddLocation: (name: string) => void;
   customSuppliers: CustomSupplier[];
-  onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier;
+  onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier>;
 }) {
   const [unit, setUnit] = useState(item.unit);
   const [loc, setLoc] = useState<string>(item.loc);

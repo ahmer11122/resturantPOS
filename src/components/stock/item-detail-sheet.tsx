@@ -1,6 +1,6 @@
 "use client";
 
-import { Boxes, MapPin, PackagePlus, Pencil, Trash2, Truck, X, type LucideIcon } from "lucide-react";
+import { Boxes, MapPin, PackagePlus, Pencil, Scale, Trash2, Truck, X, type LucideIcon } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { rs } from "@/lib/format";
 import { DELIVERY, STATUS_TONE, daysLabel, fmtQty, type StockItem } from "@/lib/stock-data";
@@ -15,6 +15,7 @@ export function ItemDetailSheet({
   now,
   onClose,
   onReceive,
+  onAdjust,
   onEdit,
   onDelete,
 }: {
@@ -22,19 +23,20 @@ export function ItemDetailSheet({
   now: Date | null;
   onClose: () => void;
   onReceive: (s: StockItem) => void;
+  onAdjust?: (s: StockItem) => void;
   onEdit: (s: StockItem) => void;
   onDelete: (s: StockItem) => void;
 }) {
   return (
     <Dialog open={!!item} onOpenChange={(o) => !o && onClose()}>
       <DialogContent showCloseButton={false} className="flex max-h-[min(860px,calc(100dvh-2rem))] w-full max-w-[calc(100%-1.5rem)] flex-col gap-0 overflow-hidden rounded-[26px] p-0 shadow-[0_40px_90px_-30px_rgba(28,25,23,0.45)] ring-0 sm:max-w-[560px]">
-        {item && <Body item={item} now={now} onClose={onClose} onReceive={onReceive} onEdit={onEdit} onDelete={onDelete} />}
+        {item && <Body item={item} now={now} onClose={onClose} onReceive={onReceive} onAdjust={onAdjust} onEdit={onEdit} onDelete={onDelete} />}
       </DialogContent>
     </Dialog>
   );
 }
 
-function Body({ item: s, now, onClose, onReceive, onEdit, onDelete }: { item: StockItem; now: Date | null; onClose: () => void; onReceive: (s: StockItem) => void; onEdit: (s: StockItem) => void; onDelete: (s: StockItem) => void }) {
+function Body({ item: s, now, onClose, onReceive, onAdjust, onEdit, onDelete }: { item: StockItem; now: Date | null; onClose: () => void; onReceive: (s: StockItem) => void; onAdjust?: (s: StockItem) => void; onEdit: (s: StockItem) => void; onDelete: (s: StockItem) => void }) {
   const tone = STATUS_TONE[s.status];
   const del = DELIVERY[s.supplierId];
   const pct = s.par > 0 ? Math.round((s.on / s.par) * 100) : 0;
@@ -165,10 +167,15 @@ function Body({ item: s, now, onClose, onReceive, onEdit, onDelete }: { item: St
         </section>
       </div>
 
-      <div className="flex items-center gap-2.5 border-t border-[#efebe6] px-6 py-4 dark:border-white/[0.06]">
+      <div className="flex flex-wrap items-center gap-2 border-t border-[#efebe6] px-6 py-4 dark:border-white/[0.06]">
         <button type="button" onClick={() => onReceive(s)} className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-full bg-[#ea580c] px-4 text-[13.5px] font-semibold text-white transition-colors hover:bg-[#d84f08]">
           <PackagePlus className="size-4" /> Receive stock
         </button>
+        {onAdjust && (
+          <button type="button" onClick={() => onAdjust(s)} className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#e7e2dc] px-3.5 text-[13.5px] font-semibold transition-colors hover:bg-muted dark:border-white/10">
+            <Scale className="size-4" /> Adjust
+          </button>
+        )}
         <button type="button" onClick={() => onEdit(s)} className="inline-flex h-10 items-center gap-2 rounded-full border border-[#e7e2dc] px-4 text-[13.5px] font-semibold transition-colors hover:bg-muted dark:border-white/10">
           <Pencil className="size-4" /> Edit
         </button>

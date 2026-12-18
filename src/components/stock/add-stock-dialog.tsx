@@ -44,7 +44,7 @@ export function AddStockDialog({
   stock: StockItem[];
   onClose: () => void;
   onCreate: (n: NewStockItem) => void;
-  onReceive: (id: string, qty: number) => void;
+  onReceive: (id: string, qty: number, note?: string) => void;
   /** categories the manager made, kept for the next item */
   customCats: string[];
   onAddCategory: (name: string) => void;
@@ -53,7 +53,7 @@ export function AddStockDialog({
   customLocs: string[];
   onAddLocation: (name: string) => void;
   customSuppliers: CustomSupplier[];
-  onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier;
+  onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier>;
   /** how many SKUs have ever been issued, so a deleted item's code is never reused */
   issued: number;
   /** open straight on "Receive existing stock" with this item chosen */
@@ -108,7 +108,7 @@ type Draft = {
 
 const num = (v: string) => (v.trim() === "" ? NaN : Number(v));
 
-function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, customUnits, onAddUnit, customLocs, onAddLocation, customSuppliers, onAddSupplier, issued }: { issued: number; stock: StockItem[]; onClose: () => void; onCreate: (n: NewStockItem) => void; customCats: string[]; onAddCategory: (name: string) => void; customUnits: CustomUnit[]; onAddUnit: (u: CustomUnit) => void; customLocs: string[]; onAddLocation: (name: string) => void; customSuppliers: CustomSupplier[]; onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier }) {
+function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, customUnits, onAddUnit, customLocs, onAddLocation, customSuppliers, onAddSupplier, issued }: { issued: number; stock: StockItem[]; onClose: () => void; onCreate: (n: NewStockItem) => void; customCats: string[]; onAddCategory: (name: string) => void; customUnits: CustomUnit[]; onAddUnit: (u: CustomUnit) => void; customLocs: string[]; onAddLocation: (name: string) => void; customSuppliers: CustomSupplier[]; onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
   const [d, setD] = useState<Draft>({
     name: "",
     category: "",
@@ -440,21 +440,37 @@ export function AddablePicker({ noun, value, onChange, builtin, custom, onCreate
 }
 
 /** Supplier dropdown with search, plus "Add new supplier" (name only). */
-export function SupplierPicker({ value, onChange, bad, custom, onCreate }: { value: string; onChange: (id: string) => void; bad?: boolean; custom: CustomSupplier[]; onCreate: (n: { name: string; phone: string; every: number }) => CustomSupplier }) {
+export function SupplierPicker({ value, onChange, bad, custom, onCreate }: { value: string; onChange: (id: string) => void; bad?: boolean; custom: CustomSupplier[]; onCreate: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
   const [making, setMaking] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [name, setName] = useState("");
   const [problem, setProblem] = useState("");
-  const all = [...SUPPLIERS.map((s) => ({ id: s.id, name: s.name, custom: false })), ...custom.map((s) => ({ id: s.id, name: s.name, custom: true, phone: s.phone }))];
+  const seen = new Set<string>();
+  const all = [
+    ...custom.map((s) => ({ id: s.id, name: s.name, custom: !SUPPLIERS.some((b) => b.id === s.id), phone: s.phone })),
+    ...SUPPLIERS.map((s) => ({ id: s.id, name: s.name, custom: false, phone: "" })),
+  ].filter((s) => {
+    if (seen.has(s.id)) return false;
+    seen.add(s.id);
+    return true;
+  });
 
-  const add = () => {
+  const add = async () => {
     const n = name.trim().replace(/\s+/g, " ");
     if (!n) return setProblem("Type the supplier's name.");
     if (all.some((s) => s.name.toLowerCase() === n.toLowerCase())) return setProblem("That supplier already exists.");
-    const s = onCreate({ name: n, phone: "", every: 2 });
-    onChange(s.id);
-    setMaking(false);
-    setName("");
-    setProblem("");
+    setSaving(true);
+    try {
+      const s = await onCreate({ name: n, phone: "", every: 2 });
+      onChange(s.id);
+      setMaking(false);
+      setName("");
+      setProblem("");
+    } catch {
+      setProblem("Could not save supplier.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   if (making)
@@ -466,11 +482,11 @@ export function SupplierPicker({ value, onChange, bad, custom, onCreate }: { val
             value={name}
             maxLength={40}
             onChange={(e) => (setName(e.target.value), setProblem(""))}
-            onKeyDown={(e) => (e.key === "Enter" ? (e.preventDefault(), add()) : e.key === "Escape" && (e.stopPropagation(), setMaking(false)))}
+            onKeyDown={(e) => (e.key === "Enter" ? (e.preventDefault(), void add()) : e.key === "Escape" && (e.stopPropagation(), setMaking(false)))}
             placeholder="Supplier name"
             className={cn(FIELD, "min-w-0 flex-1", problem && BAD)}
           />
-          <button type="button" onClick={add} className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-[#2e2a27] px-4 text-[13.5px] font-semibold text-white hover:bg-[#44403c]">
+          <button type="button" disabled={saving} onClick={() => void add()} className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-[#2e2a27] px-4 text-[13.5px] font-semibold text-white hover:bg-[#44403c] disabled:opacity-50">
             <Check className="size-4" /> Add
           </button>
           <button type="button" onClick={() => (setMaking(false), setProblem(""))} aria-label="Cancel new supplier" className="grid size-11 shrink-0 place-items-center rounded-xl border border-[#e7e2dc] text-muted-foreground hover:bg-muted dark:border-white/10">
@@ -637,7 +653,7 @@ function Select({ value, onChange, options, placeholder, bad }: { value: string;
 
 /* ------------------------------------------------------------------ receive */
 
-function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockItem[]; onClose: () => void; onReceive: (id: string, qty: number) => void; initialId?: string }) {
+function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockItem[]; onClose: () => void; onReceive: (id: string, qty: number, note?: string) => void; initialId?: string }) {
   // the most urgent item first, since that is usually what just arrived
   const sorted = [...stock].sort((a, b) => a.days - b.days);
   const [id, setId] = useState(initialId && stock.some((s) => s.id === initialId) ? initialId : sorted[0].id);
@@ -650,14 +666,14 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockIte
   const valid = qty !== "" && Number.isFinite(n) && n > 0;
   const after = valid ? item.on + n : item.on;
   const afterDays = item.daily ? after / item.daily : 99;
-  const del = DELIVERY[item.supplierId];
+  const del = DELIVERY[item.supplierId] ?? { inDays: 2, when: "On order", cutoff: "Order a day before" };
   const quick = item.unit === "pcs" ? [50, 100, 500] : item.par >= 20 ? [5, 10, 25] : [1, 2, 5];
   const afterStatus = after <= 0 ? "out" : after < item.par * 0.5 ? "low" : after > item.par * 1.15 ? "over" : "ok";
 
   const save = () => {
     setTried(true);
     if (!valid) return;
-    onReceive(id, n);
+    onReceive(id, n, note.trim() || undefined);
     onClose();
   };
 
