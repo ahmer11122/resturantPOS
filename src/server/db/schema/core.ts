@@ -69,7 +69,29 @@ export const idempotencyKeys = sqliteTable(
   ],
 );
 
+export const printers = sqliteTable(
+  "printers",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    linkType: text("link_type", { enum: ["LAN", "USB"] }).notNull().default("LAN"),
+    address: text("address").notNull().default(""),
+    paperWidth: integer("paper_width").notNull().default(80),
+    prints: text("prints", { enum: ["receipt", "Kitchen", "BBQ", "Tandoor", "Bar"] })
+      .notNull()
+      .default("Kitchen"),
+    kickDrawer: integer("kick_drawer").notNull().default(0),
+    enabled: integer("enabled").notNull().default(1),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [index("idx_printers_branch").on(t.branchId)],
+);
+
 export type BranchRow = typeof branches.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;
 export type SequenceRow = typeof sequences.$inferSelect;
 export type IdempotencyKeyRow = typeof idempotencyKeys.$inferSelect;
+export type PrinterRow = typeof printers.$inferSelect;

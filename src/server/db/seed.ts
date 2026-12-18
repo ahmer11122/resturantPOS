@@ -20,6 +20,7 @@ import {
   giftVouchers,
   menuItems,
   menuSections,
+  printers,
   promoCodes,
   sequences,
   settings,
@@ -446,7 +447,49 @@ export function seedPromosVouchersAndCustomers(db: PosDb): {
   return { promosSeeded, vouchersSeeded, customersSeeded };
 }
 
-/** Runs core + staff + menu + tables + promos/vouchers/customers seeding idempotently. */
+/** Idempotently seeds the 5 branch printers (disabled with empty address until configured on LAN/USB). */
+export function seedPrinters(db: PosDb): { printersSeeded: number } {
+  const now = Date.now();
+  const defaults: Array<{
+    id: string;
+    name: string;
+    prints: "receipt" | "Kitchen" | "BBQ" | "Tandoor" | "Bar";
+    kickDrawer: number;
+  }> = [
+    { id: `${DEFAULT_BRANCH_ID}-counter`, name: "Counter printer", prints: "receipt", kickDrawer: 1 },
+    { id: `${DEFAULT_BRANCH_ID}-kitchen`, name: "Kitchen printer", prints: "Kitchen", kickDrawer: 0 },
+    { id: `${DEFAULT_BRANCH_ID}-tandoor`, name: "Tandoor printer", prints: "Tandoor", kickDrawer: 0 },
+    { id: `${DEFAULT_BRANCH_ID}-bbq`, name: "BBQ printer", prints: "BBQ", kickDrawer: 0 },
+    { id: `${DEFAULT_BRANCH_ID}-bar`, name: "Bar printer", prints: "Bar", kickDrawer: 0 },
+  ];
+
+  let printersSeeded = 0;
+  db.transaction((tx) => {
+    for (const p of defaults) {
+      const res = tx
+        .insert(printers)
+        .values({
+          id: p.id,
+          branchId: DEFAULT_BRANCH_ID,
+          name: p.name,
+          linkType: "LAN",
+          address: "",
+          paperWidth: 80,
+          prints: p.prints,
+          kickDrawer: p.kickDrawer,
+          enabled: 0,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .run();
+      printersSeeded += res.changes;
+    }
+  });
+
+  return { printersSeeded };
+}
+
+/** Runs core + staff + menu + tables + promos/vouchers/customers + printers seeding idempotently. */
 export async function seedAll(
   db: PosDb,
 ): Promise<{
@@ -459,12 +502,14 @@ export async function seedAll(
   promosSeeded: number;
   vouchersSeeded: number;
   customersSeeded: number;
+  printersSeeded: number;
 }> {
   const { branchId } = seedDatabase(db);
   const { seeded: staffSeeded } = await seedStaff(db);
   const { sectionsSeeded, itemsSeeded } = seedMenu(db);
   const { areasSeeded, tablesSeeded } = seedTables(db);
   const { promosSeeded, vouchersSeeded, customersSeeded } = seedPromosVouchersAndCustomers(db);
+  const { printersSeeded } = seedPrinters(db);
   return {
     branchId,
     staffSeeded,
@@ -475,6 +520,7 @@ export async function seedAll(
     promosSeeded,
     vouchersSeeded,
     customersSeeded,
+    printersSeeded,
   };
 }
 
@@ -489,7 +535,7 @@ if (isMain) {
       const db = getDb();
       const res = await seedAll(db);
       console.log(
-        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded})`,
+        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded}, printers: ${res.printersSeeded})`,
       );
     } catch (err) {
       console.error("Seed failed:", err);

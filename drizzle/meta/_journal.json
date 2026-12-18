@@ -36,6 +36,13 @@
       "when": 1797509864101,
       "tag": "0004_spicy_supernaut",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797594322025,
+      "tag": "0005_complete_wind_dancer",
+      "breakpoints": true
     }
   ]
 }
