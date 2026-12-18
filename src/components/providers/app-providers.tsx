@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { RealtimeBridge } from "@/hooks/use-realtime";
 import { apiGet } from "@/lib/api-client";
 import { useSession } from "@/lib/session";
 import { hydrateSettingsFromServer, type ServerSettingsSnapshot } from "@/lib/settings";
@@ -43,6 +44,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <SettingsHydrator />
+      <RealtimeBridge />
       {children}
     </QueryClientProvider>
   );

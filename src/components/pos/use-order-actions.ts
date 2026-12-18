@@ -145,9 +145,54 @@ export function useOrderActions() {
     if (!opts.skipServerSync) {
     const idemKey = newId();
     const localNumber = order.number;
+    const handlePrintWarnings = (
+      tickets: Array<{ id: string; ticketNo: string }>,
+      printWarnings?: string[],
+    ) => {
+      if (!printWarnings?.length) return;
+      const retryAll = async () => {
+        const failures: string[] = [];
+        for (const tk of tickets) {
+          try {
+            const r = await apiPost<{ ok: boolean; error?: string }>(
+              `/api/kitchen/tickets/${encodeURIComponent(tk.id)}/print`,
+              {},
+            );
+            if (!r.ok) failures.push(r.error ?? `KOT ${tk.ticketNo} failed`);
+          } catch {
+            failures.push(`KOT ${tk.ticketNo} failed`);
+          }
+        }
+        if (failures.length) {
+          toast.error("Kitchen reprint failed", {
+            description: failures.join(" · "),
+            action: { label: "Retry", onClick: () => void retryAll() },
+          });
+        } else {
+          toast.success("Kitchen tickets reprinted");
+        }
+      };
+
+      toast.error("Kitchen print failed (order saved)", {
+        description: printWarnings.join(" · "),
+        action: tickets.length
+          ? {
+              label: "Retry",
+              onClick: () => {
+                void retryAll();
+              },
+            }
+          : undefined,
+      });
+    };
+
     if (!order.serverId) {
       const payloadLines = unsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
-      void apiPost<{ order: { id: string; billNo: number; lines: Array<{ id: string }> } }>(
+      void apiPost<{
+        order: { id: string; billNo: number; lines: Array<{ id: string }> };
+        tickets: Array<{ id: string; ticketNo: string }>;
+        printWarnings?: string[];
+      }>(
         "/api/orders",
         {
           id: newId(),
@@ -173,8 +218,10 @@ export function useOrderActions() {
               .map((l, idx) => ({ key: l.key, serverLineId: res.order.lines[idx]?.id ?? "" }))
               .filter((x) => x.serverLineId),
           });
+          handlePrintWarnings(res.tickets ?? [], res.printWarnings);
           void queryClient.invalidateQueries({ queryKey: ["tables"] });
           void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
         })
         .catch(() => {});
     } else {
@@ -184,14 +231,19 @@ export function useOrderActions() {
       const newLines = unsentLines
         .filter((l) => !l.serverLineId)
         .map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
-      void apiPost(
+      void apiPost<{
+        tickets: Array<{ id: string; ticketNo: string }>;
+        printWarnings?: string[];
+      }>(
         `/api/orders/${encodeURIComponent(order.serverId)}/send-round`,
         { lines: newLines, lineIncrements },
         { idempotencyKey: idemKey },
       )
-        .then(() => {
+        .then((res) => {
+          handlePrintWarnings(res.tickets ?? [], res.printWarnings);
           void queryClient.invalidateQueries({ queryKey: ["tables"] });
           void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
         })
         .catch(() => {});
     }

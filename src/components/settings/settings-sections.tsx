@@ -1,11 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import { LogOut, Plus, Printer as PrinterIcon, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { LogOut, Plus, Printer as PrinterIcon, Trash2, X } from "lucide-react";
+import { apiDelete, apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
+import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import type { PayMethod, Settings } from "@/lib/settings";
 import { cn } from "@/lib/utils";
-import { Chips, Group, LINK_ACTION, MUTED, NumField, PILL, Row, Segmented, StatusBadge, TextField, Toggle } from "./settings-bits";
+import { Chips, Group, LINK_ACTION, MUTED, NumField, PILL, Row, Segmented, SelectField, StatusBadge, TextField, Toggle } from "./settings-bits";
 import { BackupGroups, BranchesPage, ConnectRow, NotifyPage, ProfilePage, ReceiptPage, RolesPage, ThemeRow, type PageProps } from "./settings-pages";
 
 /* The fifteen pages of Settings. Each is a stack of grouped cards of label-left / control-right rows. */
@@ -286,63 +289,327 @@ export function KitchenPage({ s, set }: PageProps) {
 
 /* ------------------------------------------------------------ 10 · printers & devices */
 
-/** Printers that did not answer the last check. */
-const OFFLINE = new Set(["tandoor"]);
+type PrinterPrintsRole = "receipt" | "Kitchen" | "BBQ" | "Tandoor" | "Bar";
+
+interface ServerPrinterDto {
+  id: string;
+  branchId: string;
+  name: string;
+  linkType: "LAN" | "USB";
+  address: string;
+  paperWidth: 58 | 80;
+  prints: PrinterPrintsRole;
+  kickDrawer: boolean;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+const PRINTER_ROLES: { id: PrinterPrintsRole; name: string }[] = [
+  { id: "receipt", name: "Receipts & bills" },
+  { id: "Kitchen", name: "KOT · Kitchen" },
+  { id: "BBQ", name: "KOT · BBQ" },
+  { id: "Tandoor", name: "KOT · Tandoor" },
+  { id: "Bar", name: "KOT · Bar" },
+];
+
+const PRINT_ROLE_LABEL: Record<PrinterPrintsRole, string> = {
+  receipt: "Receipts & bills",
+  Kitchen: "KOT · Kitchen",
+  BBQ: "KOT · BBQ",
+  Tandoor: "KOT · Tandoor",
+  Bar: "KOT · Bar",
+};
 
 export function DevicesPage({ s, set }: PageProps) {
+  const session = useSession();
+  const queryClient = useQueryClient();
+  const canManage = Boolean(session?.perms?.includes("staff"));
+  const canTest = Boolean(session?.perms?.includes("staff") || session?.perms?.includes("dayClose"));
+
+  const printersQuery = useQuery({
+    queryKey: ["printers", session?.branchId ?? "default"],
+    queryFn: () => apiGet<{ printers: ServerPrinterDto[] }>("/api/printers"),
+    enabled: Boolean(session && !session.locked),
+    staleTime: 15_000,
+  });
+
+  const serverPrinters = printersQuery.data?.printers ?? [];
   const [adding, setAdding] = useState(false);
-  const [name, setName] = useState("");
-  const add = () => {
-    if (!name.trim()) return;
-    set("printers", [...s.printers, { id: `p${Date.now()}`, name: name.trim(), branch: "Gulberg", link: "LAN", prints: "KOT · Kitchen", on: true }]);
-    setName("");
-    setAdding(false);
+  const [newName, setNewName] = useState("");
+  const [newPrints, setNewPrints] = useState<PrinterPrintsRole>("Kitchen");
+  const [newLink, setNewLink] = useState<"LAN" | "USB">("LAN");
+  const [newPaper, setNewPaper] = useState<"58" | "80">("80");
+  const [newAddress, setNewAddress] = useState("");
+  const [newKick, setNewKick] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [addressDrafts, setAddressDrafts] = useState<Record<string, string>>({});
+  const [testState, setTestState] = useState<Record<string, { ok: boolean; error?: string }>>({});
+
+  const refreshPrinters = () => void queryClient.invalidateQueries({ queryKey: ["printers"] });
+
+  const addPrinter = async () => {
+    if (!newName.trim()) return;
+    setBusyId("new");
+    try {
+      await apiPost("/api/printers", {
+        name: newName.trim(),
+        prints: newPrints,
+        linkType: newLink,
+        paperWidth: Number(newPaper) === 58 ? 58 : 80,
+        address: newAddress.trim(),
+        kickDrawer: newPrints === "receipt" ? newKick : false,
+        enabled: true,
+      });
+      setNewName("");
+      setNewAddress("");
+      setAdding(false);
+      refreshPrinters();
+      toast.success("Printer added", { description: "Saved to the branch printer list." });
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not add printer");
+    } finally {
+      setBusyId(null);
+    }
   };
+
+  const patchPrinter = async (
+    pr: ServerPrinterDto,
+    patch: Partial<{
+      name: string;
+      linkType: "LAN" | "USB";
+      address: string;
+      paperWidth: 58 | 80;
+      prints: PrinterPrintsRole;
+      kickDrawer: boolean;
+      enabled: boolean;
+    }>,
+  ) => {
+    setBusyId(pr.id);
+    try {
+      await apiPatch(`/api/printers/${encodeURIComponent(pr.id)}`, patch);
+      refreshPrinters();
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : `Could not update ${pr.name}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const removePrinter = async (pr: ServerPrinterDto) => {
+    setBusyId(pr.id);
+    try {
+      await apiDelete(`/api/printers/${encodeURIComponent(pr.id)}`);
+      refreshPrinters();
+      toast.success(`Removed ${pr.name}`);
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : `Could not delete ${pr.name}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const runTestPrint = async (pr: ServerPrinterDto) => {
+    setBusyId(pr.id);
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        error?: string;
+        paperWidth: number;
+        bytesSent: number;
+      }>(`/api/printers/${encodeURIComponent(pr.id)}/test`, {});
+      setTestState((prev) => ({ ...prev, [pr.id]: { ok: res.ok, error: res.error } }));
+      if (!res.ok) {
+        toast.error(`${pr.name} print failed`, {
+          description: res.error ?? "Check its cable, IP address (:9100), and power.",
+          action: {
+            label: "Retry",
+            onClick: () => {
+              void runTestPrint(pr);
+            },
+          },
+        });
+      } else {
+        toast.success(`Test page sent to ${pr.name}`, {
+          description: `${res.paperWidth}mm ESC/POS · ${res.bytesSent} bytes`,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : "Could not reach printer";
+      setTestState((prev) => ({ ...prev, [pr.id]: { ok: false, error: msg } }));
+      toast.error(`${pr.name} print failed`, {
+        description: msg,
+        action: {
+          label: "Retry",
+          onClick: () => {
+            void runTestPrint(pr);
+          },
+        },
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <>
       <Group
-        title="Printers"
+        title="Printers (58mm & 80mm ESC/POS)"
         action={
-          <button type="button" onClick={() => setAdding((a) => !a)} className={LINK_ACTION}>
-            {adding ? <X className="size-3.5" /> : <Plus className="size-3.5" />} {adding ? "Cancel" : "Add printer"}
-          </button>
+          canManage ? (
+            <button type="button" onClick={() => setAdding((a) => !a)} className={LINK_ACTION}>
+              {adding ? <X className="size-3.5" /> : <Plus className="size-3.5" />} {adding ? "Cancel" : "Add printer"}
+            </button>
+          ) : null
         }
       >
         {adding && (
-          <Row label="New printer" help="It joins Gulberg on the network; change where it prints after adding.">
-            <TextField label="Printer name" placeholder="e.g. Rooftop printer" value={name} onChange={setName} w="w-full sm:w-[220px]" />
-            <button type="button" onClick={add} className={cn(PILL, "bg-[#ea580c] text-white ring-0 hover:bg-[#c2410c]")}>
-              Add
-            </button>
+          <Row label="New printer" help="Saves immediately to this branch. LAN printers use TCP :9100 by default.">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <TextField label="Printer name" placeholder="e.g. Rooftop printer" value={newName} onChange={setNewName} w="w-full sm:w-[170px]" />
+              <SelectField
+                label="Prints"
+                value={newPrints}
+                onChange={(v) => {
+                  const role = v as PrinterPrintsRole;
+                  setNewPrints(role);
+                  setNewKick(role === "receipt");
+                }}
+                options={PRINTER_ROLES}
+              />
+              <Segmented
+                label="Connection"
+                value={newLink}
+                onChange={(v) => setNewLink(v as "LAN" | "USB")}
+                options={[{ v: "LAN", label: "LAN" }, { v: "USB", label: "USB" }]}
+              />
+              <Segmented
+                label="Paper width"
+                value={newPaper}
+                onChange={(v) => setNewPaper(v as "58" | "80")}
+                options={[{ v: "58", label: "58 mm" }, { v: "80", label: "80 mm" }]}
+              />
+              <TextField
+                label="Printer address"
+                placeholder={newLink === "LAN" ? "192.168.1.201:9100" : "/dev/usb/lp0"}
+                value={newAddress}
+                onChange={setNewAddress}
+                w="w-full sm:w-[180px]"
+              />
+              <button
+                type="button"
+                disabled={busyId === "new" || !newName.trim()}
+                onClick={() => void addPrinter()}
+                className={cn(PILL, "bg-[#ea580c] text-white ring-0 hover:bg-[#c2410c] disabled:opacity-50")}
+              >
+                Add
+              </button>
+            </div>
           </Row>
         )}
-        {s.printers.map((pr) => {
-          const offline = OFFLINE.has(pr.id) && pr.on;
-          return (
-            <Row
-              key={pr.id}
-              label={
-                <span className="flex items-center gap-2.5">
-                  <span className="grid size-7 shrink-0 place-items-center rounded-[9px] bg-[#eef1f6] text-[#55698a] dark:bg-[#3f5f8f]/20 dark:text-[#a5b8d6]">
-                    <PrinterIcon className="size-[15px]" strokeWidth={1.9} />
+
+        {serverPrinters.length === 0 ? (
+          <Row label="No printers configured" help="Add a LAN (:9100) or USB thermal printer for receipts or kitchen stations.">
+            <span className={cn("text-[12.5px]", MUTED)}>{printersQuery.isLoading ? "Loading…" : "0 printers"}</span>
+          </Row>
+        ) : (
+          serverPrinters.map((pr) => {
+            const draftAddr = addressDrafts[pr.id] ?? pr.address;
+            const addrDirty = draftAddr.trim() !== pr.address;
+            const lastTest = testState[pr.id];
+            const isBusy = busyId === pr.id;
+            return (
+              <Row
+                key={pr.id}
+                label={
+                  <span className="flex items-center gap-2.5">
+                    <span className="grid size-7 shrink-0 place-items-center rounded-[9px] bg-[#eef1f6] text-[#55698a] dark:bg-[#3f5f8f]/20 dark:text-[#a5b8d6]">
+                      <PrinterIcon className="size-[15px]" strokeWidth={1.9} />
+                    </span>
+                    {pr.name}
                   </span>
-                  {pr.name}
-                </span>
-              }
-              help={
-                <p className={cn("mt-0.5 pl-[38px] text-[12px]", MUTED)}>
-                  {pr.prints} · {pr.link}
-                </p>
-              }
-            >
-              {pr.on ? <StatusBadge on={!offline} onText="Online" offText="Offline" /> : <StatusBadge on={false} offText="Turned off" />}
-              <button type="button" className={PILL} disabled={!pr.on} onClick={() => (offline ? toast.error(`${pr.name} did not answer`, { description: "Check its cable and that it is switched on." }) : toast.success(`Test page sent to ${pr.name}`))}>
-                Test print
-              </button>
-              <Toggle on={pr.on} onChange={(v) => set("printers", s.printers.map((x) => (x.id === pr.id ? { ...x, on: v } : x)))} label={`${pr.name} on`} />
-            </Row>
-          );
-        })}
+                }
+                help={
+                  <p className={cn("mt-0.5 pl-[38px] text-[12px]", MUTED)}>
+                    {PRINT_ROLE_LABEL[pr.prints]} · {pr.linkType} · {pr.paperWidth} mm
+                    {pr.kickDrawer ? " · Cash drawer" : ""}
+                    {lastTest && !lastTest.ok && lastTest.error ? (
+                      <span className="ml-1.5 text-destructive">· {lastTest.error}</span>
+                    ) : null}
+                  </p>
+                }
+              >
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {pr.enabled ? (
+                    lastTest ? (
+                      <StatusBadge on={lastTest.ok} onText="Online" offText="Print failed" />
+                    ) : (
+                      <StatusBadge on={Boolean(pr.address.trim())} onText="Ready" offText="No address" />
+                    )
+                  ) : (
+                    <StatusBadge on={false} offText="Turned off" />
+                  )}
+
+                  {canManage && (
+                    <>
+                      <TextField
+                        label={`${pr.name} address`}
+                        placeholder={pr.linkType === "LAN" ? "192.168.1.201:9100" : "/dev/usb/lp0"}
+                        value={draftAddr}
+                        onChange={(v) => setAddressDrafts((prev) => ({ ...prev, [pr.id]: v }))}
+                        w="w-[165px]"
+                      />
+                      {addrDirty && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void patchPrinter(pr, { address: draftAddr.trim() })}
+                          className={cn(PILL, "bg-[#ea580c] text-white ring-0 hover:bg-[#c2410c]")}
+                        >
+                          Save
+                        </button>
+                      )}
+                      <Segmented
+                        label={`${pr.name} paper width`}
+                        value={String(pr.paperWidth)}
+                        onChange={(v) => void patchPrinter(pr, { paperWidth: v === "58" ? 58 : 80 })}
+                        options={[{ v: "58", label: "58" }, { v: "80", label: "80" }]}
+                      />
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className={PILL}
+                    disabled={!canTest || isBusy}
+                    onClick={() => void runTestPrint(pr)}
+                  >
+                    Test print
+                  </button>
+
+                  {canManage && (
+                    <>
+                      <Toggle
+                        on={pr.enabled}
+                        disabled={isBusy}
+                        onChange={(v) => void patchPrinter(pr, { enabled: v })}
+                        label={`${pr.name} on`}
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        aria-label={`Delete ${pr.name}`}
+                        onClick={() => void removePrinter(pr)}
+                        className="grid size-8 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </Row>
+            );
+          })
+        )}
       </Group>
 
       <Group title="Other devices">

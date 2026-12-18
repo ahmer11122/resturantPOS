@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { LayoutGrid, ChevronLeft, ChevronRight } from "lucide-react";
+import { LayoutGrid, ChevronLeft, ChevronRight, Lock, Undo2 } from "lucide-react";
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
 import { TicketCard } from "./ticket-card";
 import { TicketMeta } from "./new-ticket-toast";
@@ -49,29 +49,54 @@ function forStation(t: LiveTicket, station: Station | "All") {
 }
 
 export function KdsScreen() {
-  const { tickets: allTickets, lastArrival, now, advance, handOver } = useKitchen();
+  const {
+    tickets: allTickets,
+    allDayCounts,
+    lockedStation,
+    lastBumped,
+    lastArrival,
+    now,
+    advance,
+    handOver,
+    undoBump,
+    reprintTicket,
+  } = useKitchen();
   // a cooked dine-in ticket the kitchen has sent to the waiter is no longer on this board
   const tickets = allTickets.filter((t) => t.handed !== true);
-  const [station, setStation] = useState<Station | "All">("All");
+  const [selectedStation, setStation] = useState<Station | "All">("All");
+  const station: Station | "All" = lockedStation ?? selectedStation;
+  const visibleStations: (Station | "All")[] = lockedStation ? [lockedStation] : STATIONS;
   const rootRef = useRef<HTMLDivElement>(null);
 
-  // chime + toast when a new ticket lands
+  // chime + toast when a new ticket (or red Void KOT) lands
   // start from whatever already arrived, so opening the screen doesn't announce an old ticket
   const seen = useRef<string | null>(lastArrival?.id ?? null);
   useEffect(() => {
     if (!lastArrival || seen.current === lastArrival.id) return;
     seen.current = lastArrival.id;
     const t = tickets.find((x) => x.id === lastArrival.id);
-    // Settings › Kitchen › new-ticket sound
-    if (t) playTicketSound(getSettings().ticketSound);
-    if (t)
-      toast.success(`New ticket ${t.id}`, {
+    if (!t) return;
+    const isVoid = t.kind === "void_kot" || /-x\d+$/.test(t.id);
+    const label = t.ticketNo ?? t.id;
+    // Settings › Kitchen › new-ticket sound (use bell for urgent void KOT alerts unless muted)
+    const sound = getSettings().ticketSound;
+    playTicketSound(isVoid && sound !== "off" ? "bell" : sound);
+    if (isVoid) {
+      toast.error(`VOID KOT ${label}`, {
+        description: <TicketMeta type={t.type} source={t.source} items={t.items.reduce((a, i) => a + i.qty, 0)} />,
+      });
+    } else {
+      toast.success(`New ticket ${label}`, {
         className: "eyebrow-new-order",
         description: <TicketMeta type={t.type} source={t.source} items={t.items.reduce((a, i) => a + i.qty, 0)} />,
       });
+    }
     // only react to new arrivals, not to every timer tick
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastArrival?.id]);
+
+  const visibleAllDay =
+    station === "All" ? allDayCounts : allDayCounts.filter((c) => c.station === station);
 
   const visible = tickets.filter((t) => forStation(t, station));
   const [view, setView] = useState<View>("all");
@@ -119,7 +144,9 @@ export function KdsScreen() {
   const shown = byView;
 
   const stationCount = (s: Station | "All") =>
-    tickets.filter((t) => t.status !== "ready").reduce((a, t) => a + t.items.filter((i) => !i.done && (s === "All" || i.station === s)).reduce((n, i) => n + i.qty, 0), 0);
+    tickets
+      .filter((t) => t.kind !== "void_kot" && t.status !== "ready")
+      .reduce((a, t) => a + t.items.filter((i) => !i.done && (s === "All" || i.station === s)).reduce((n, i) => n + i.qty, 0), 0);
 
 
   return (
@@ -224,45 +251,76 @@ export function KdsScreen() {
 
       {/* stations in one slim row, so the receipts below get the height: photo, name, tickets and dishes still to cook */}
       <div className="px-4 pt-3 sm:px-6 md:px-px">
-        <div className="flex items-center gap-2 overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="Station">
-          {STATIONS.map((st) => {
-            const on = station === st;
-            // same tickets the rail shows when this station is picked
-            const tickets_ = tickets.filter((t) => forStation(t, st)).length;
-            return (
-              <button
-                key={st}
-                type="button"
-                role="tab"
-                aria-selected={on}
-                title={STATION_NOTE[st]}
-                onClick={() => setStation(st)}
-                className={cn(
-                  "flex h-12 shrink-0 items-center gap-2.5 rounded-full border bg-white py-1 pr-2 pl-1 text-left transition-colors dark:bg-card",
-                  on ? "border-[#ea580c] shadow-[0_0_0_1px_#ea580c]" : "border-[#ece8e4] hover:border-[#fdba74] dark:border-white/[0.08]",
-                )}
-              >
-                {st === "All" ? (
-                  <span className="grid size-10 place-items-center rounded-full bg-[#1c1917] text-white">
-                    <LayoutGrid className="size-[18px]" />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="Station">
+            {visibleStations.map((st) => {
+              const on = station === st;
+              // same tickets the rail shows when this station is picked
+              const tickets_ = tickets.filter((t) => forStation(t, st)).length;
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  role="tab"
+                  aria-selected={on}
+                  title={STATION_NOTE[st]}
+                  disabled={Boolean(lockedStation)}
+                  onClick={() => !lockedStation && setStation(st)}
+                  className={cn(
+                    "flex h-12 shrink-0 items-center gap-2.5 rounded-full border bg-white py-1 pr-2 pl-1 text-left transition-colors dark:bg-card",
+                    on ? "border-[#ea580c] shadow-[0_0_0_1px_#ea580c]" : "border-[#ece8e4] hover:border-[#fdba74] dark:border-white/[0.08]",
+                  )}
+                >
+                  {st === "All" ? (
+                    <span className="grid size-10 place-items-center rounded-full bg-[#1c1917] text-white">
+                      <LayoutGrid className="size-[18px]" />
+                    </span>
+                  ) : (
+                    // eslint-disable-next-line @next/next/no-img-element -- fixed local station photo
+                    <img src={STATION_PHOTO[st]} alt="" className="size-10 rounded-full object-cover" />
+                  )}
+                  <span className="min-w-[56px] leading-tight">
+                    <span className={cn("flex items-center gap-1 text-[13px] font-semibold", on && "text-[#c2410c] dark:text-[#fdba74]")}>
+                      {st}
+                      {lockedStation && <Lock className="size-3 shrink-0 opacity-75" aria-label="Station locked" />}
+                    </span>
+                    <span className="block text-[11px] text-muted-foreground tabular-nums">
+                      {tickets_} ticket{tickets_ === 1 ? "" : "s"}
+                    </span>
                   </span>
-                ) : (
-                  // eslint-disable-next-line @next/next/no-img-element -- fixed local station photo
-                  <img src={STATION_PHOTO[st]} alt="" className="size-10 rounded-full object-cover" />
-                )}
-                <span className="min-w-[56px] leading-tight">
-                  <span className={cn("block text-[13px] font-semibold", on && "text-[#c2410c] dark:text-[#fdba74]")}>{st}</span>
-                  <span className="block text-[11px] text-muted-foreground tabular-nums">
-                    {tickets_} ticket{tickets_ === 1 ? "" : "s"}
-                  </span>
-                </span>
-                <b title="Dishes still to cook" className="grid h-7 min-w-7 place-items-center rounded-full bg-[#ea580c] px-2 text-[12px] font-bold text-white tabular-nums">
-                  {stationCount(st)}
-                </b>
-              </button>
-            );
-          })}
+                  <b title="Dishes still to cook" className="grid h-7 min-w-7 place-items-center rounded-full bg-[#ea580c] px-2 text-[12px] font-bold text-white tabular-nums">
+                    {stationCount(st)}
+                  </b>
+                </button>
+              );
+            })}
+          </div>
+          {lastBumped && (
+            <button
+              type="button"
+              onClick={() => void undoBump(lastBumped.serverId ?? lastBumped.id)}
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#ea580c]/30 bg-white px-3.5 text-[12.5px] font-semibold text-[#c2410c] shadow-xs transition-colors hover:bg-[#fff7ed] dark:bg-card dark:text-[#fdba74] dark:hover:bg-white/[0.06]"
+            >
+              <Undo2 className="size-3.5" /> Undo {lastBumped.ticketNo}
+            </button>
+          )}
         </div>
+
+        {/* All-Day strip: live totals of dishes still to cook (void KOTs excluded server-side) */}
+        {visibleAllDay.length > 0 && (
+          <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none]" aria-label="All-day dish counts">
+            <span className="shrink-0 text-[10.5px] font-bold tracking-[0.08em] text-muted-foreground uppercase">All day</span>
+            {visibleAllDay.map((entry) => (
+              <span
+                key={`${entry.station}-${entry.name}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#ece8e4] bg-white px-2.5 py-0.5 text-[12px] font-medium dark:border-white/[0.08] dark:bg-card"
+              >
+                <b className="font-bold text-[#ea580c] tabular-nums">{entry.qty}×</b>
+                <span>{entry.name}</span>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* the pass rail: the chosen category's tickets hang here, oldest first */}
@@ -279,12 +337,13 @@ export function KdsScreen() {
               {shown.map((t) => (
                 <TicketCard
                   key={t.id}
-                    ticket={t}
-                    station={station}
-                    isNew={t.status === "new"}
-                    now={now}
-                    onAdvance={() => (t.status === "ready" ? handOver(t.id) : advance(t.id))}
-                  />
+                  ticket={t}
+                  station={station}
+                  isNew={t.status === "new"}
+                  now={now}
+                  onAdvance={() => (t.status === "ready" ? handOver(t.id) : advance(t.id))}
+                  onReprint={t.serverId ? () => void reprintTicket(t.serverId!) : undefined}
+                />
               ))}
             </AnimatePresence>
             </div>

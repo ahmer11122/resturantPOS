@@ -1,20 +1,75 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { incomingTickets, tickets as seed, type KitchenItem, type ServiceType, type TicketStatus } from "@/lib/pos-data";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
+import type { KitchenItem, ServiceType, Station, TicketStatus } from "@/lib/pos-data";
+import { useSession } from "@/lib/session";
 import { useSettings } from "@/lib/use-settings";
 import { toast } from "@/lib/toast";
 
-const DEMO_ARRIVAL_EVERY_MS = 70_000;
-const SERVED_HISTORY = 8;
+const SERVED_HISTORY = 12;
+const UNDO_WINDOW_MS = 30_000;
+
+export interface AllDayCount {
+  name: string;
+  station: Station;
+  qty: number;
+}
+
+interface ServerTicketDto {
+  id: string;
+  branchId: string;
+  orderId: string;
+  ticketNo: string;
+  kind: "kot" | "void_kot";
+  station: Station;
+  sourceLabel: string;
+  serviceType: "dine-in" | "takeaway" | "delivery" | "foodpanda";
+  roundNo: number;
+  status: "new" | "preparing" | "ready" | "handed" | "served";
+  items: Array<{
+    qty: number;
+    name: string;
+    station: Station;
+    detail?: string;
+    note?: string;
+  }>;
+  startedAt: number;
+  readyAt: number | null;
+  servedAt: number | null;
+}
+
+interface ServerKitchenBoardDto {
+  tickets: ServerTicketDto[];
+  served: ServerTicketDto[];
+  allDayCounts: AllDayCount[];
+  lockedStation: Station | null;
+  role: string;
+  serverNow: number;
+}
 
 interface StoredTicket {
   id: string;
+  serverId?: string;
+  ticketNo?: string;
+  kind?: "kot" | "void_kot";
+  station?: Station;
+  orderId?: string;
   source: string;
   type: ServiceType;
   items: KitchenItem[];
   status: TicketStatus;
-  /** tick (seconds since this provider mounted) when the ticket arrived; negative for older tickets */
+  /** tick (seconds relative to mount) when the ticket arrived; negative for older tickets */
   startedAt: number;
   /** tick when the cook pressed Start cooking; unset while the ticket is new */
   cookStartedAt?: number;
@@ -48,12 +103,24 @@ export interface NewTicket {
   source: string;
   type: ServiceType;
   items: KitchenItem[];
+  kind?: "kot" | "void_kot";
+  station?: Station;
+}
+
+export interface LastBumpedTicket {
+  id: string;
+  serverId?: string;
+  ticketNo: string;
+  bumpedAtMs: number;
 }
 
 interface KitchenState {
   tickets: LiveTicket[];
   lateTickets: LiveTicket[];
   served: ServedTicket[];
+  allDayCounts: AllDayCount[];
+  lockedStation: Station | null;
+  lastBumped: LastBumpedTicket | null;
   avgPrepSec: number;
   /** id + tick of the most recent arrival, for chimes and highlights */
   lastArrival: { id: string; at: number } | null;
@@ -63,6 +130,8 @@ interface KitchenState {
   warnSec: number;
   advance: (id: string) => void;
   recall: (id: string) => void;
+  undoBump: (id?: string) => Promise<boolean>;
+  reprintTicket: (id: string) => Promise<void>;
   addTicket: (t: NewTicket) => void;
   /** move a ticket to a later stage because another screen did (never backwards) */
   syncStatus: (id: string, status: TicketStatus | "handed" | "served") => void;
@@ -80,39 +149,206 @@ const Ctx = createContext<KitchenState | null>(null);
 // typical prep times so the average is meaningful before anything is served in this session
 const BASELINE_PREP = [11 * 60, 13 * 60, 9 * 60 + 30, 12 * 60];
 
+function mapServiceType(t: ServerTicketDto["serviceType"]): ServiceType {
+  return t === "foodpanda" ? "delivery" : t;
+}
+
+function buildDisplayId(ticket: ServerTicketDto, countsByNo: Map<string, number>): string {
+  const duplicates = (countsByNo.get(ticket.ticketNo) ?? 0) > 1;
+  if (!duplicates) return ticket.ticketNo;
+
+  const suffix = ticket.station.slice(0, 3).toLowerCase();
+  if (ticket.kind === "void_kot" && /-x\d+$/.test(ticket.ticketNo)) {
+    return ticket.ticketNo.replace(/(-x\d+)$/, `-${suffix}$1`);
+  }
+  return `${ticket.ticketNo}-${ticket.station}`;
+}
+
 export function KitchenProvider({ children }: { children: ReactNode }) {
+  const session = useSession();
+  const queryClient = useQueryClient();
   const settings = useSettings();
   const lateSec = settings.kdsTarget * 60;
   const warnSec = Math.min(settings.kdsWarn, settings.kdsTarget) * 60;
   const fromArrival = settings.timerStartsOn === "arrive";
-  const [list, setList] = useState<StoredTicket[]>(() =>
-    seed.map(({ startedSecAgo, ...t }) => ({ ...t, startedAt: -startedSecAgo, cookStartedAt: t.status === "new" ? undefined : -startedSecAgo, readyAt: t.status === "ready" ? -Math.round(startedSecAgo / 8) : undefined })),
+
+  const canReadKitchen = Boolean(
+    session && !session.locked && session.member?.role !== "rider",
   );
-  const [served, setServed] = useState<ServedTicket[]>([]);
+
+  // Local fallback/optimistic queue for offline or unauthenticated states
+  const [localList, setLocalList] = useState<StoredTicket[]>([]);
+  const [localServed, setLocalServed] = useState<ServedTicket[]>([]);
   const [lastArrival, setLastArrival] = useState<KitchenState["lastArrival"]>(null);
-  // a counter (not wall-clock time) so server and client render the same timers
-  const [secs, setSecs] = useState(0);
+  const [lastBumped, setLastBumped] = useState<LastBumpedTicket | null>(null);
+
+  // Relative tick counter (keeps SSR and client initial render deterministic)
+  const [clockState, setClockState] = useState<{ mountMs: number; secs: number }>({ mountMs: 0, secs: 0 });
+  const secs = clockState.secs;
   const secsRef = useRef(0);
+  const [cookStartByServerId, setCookStartByServerId] = useState<Record<string, number>>({});
+  const seenServerIdsRef = useRef<Set<string> | null>(null);
 
   useEffect(() => {
     const start = Date.now();
     const id = setInterval(() => {
-      secsRef.current = Math.floor((Date.now() - start) / 1000);
-      setSecs(secsRef.current);
+      const nextSecs = Math.floor((Date.now() - start) / 1000);
+      secsRef.current = nextSecs;
+      setClockState({ mountMs: start, secs: nextSecs });
     }, 1000);
     return () => clearInterval(id);
   }, []);
 
+  // Auto-clear the 30-second Undo Bump banner once expired
+  useEffect(() => {
+    if (!lastBumped) return;
+    const remaining = Math.max(0, UNDO_WINDOW_MS - (Date.now() - lastBumped.bumpedAtMs));
+    const timer = setTimeout(() => setLastBumped(null), remaining);
+    return () => clearTimeout(timer);
+  }, [lastBumped]);
+
+  const boardQuery = useQuery({
+    queryKey: ["kitchen", "tickets", session?.branchId ?? "default"],
+    queryFn: () => apiGet<ServerKitchenBoardDto>("/api/kitchen/tickets"),
+    enabled: canReadKitchen,
+    staleTime: 5_000,
+    refetchInterval: 30_000,
+  });
+
+  const serverMapped = useMemo(() => {
+    const data = boardQuery.data;
+    if (!data) return null;
+
+    const baseMs = clockState.mountMs || data.serverNow;
+    const toTick = (epochMs: number) => Math.round((epochMs - baseMs) / 1000);
+
+    const activeNoCounts = new Map<string, number>();
+    for (const t of data.tickets) {
+      activeNoCounts.set(t.ticketNo, (activeNoCounts.get(t.ticketNo) ?? 0) + 1);
+    }
+
+    const active: StoredTicket[] = data.tickets.map((row) => {
+      const displayId = buildDisplayId(row, activeNoCounts);
+      const isHanded = row.status === "handed";
+      const uiStatus: TicketStatus =
+        row.status === "handed" || row.status === "ready"
+          ? "ready"
+          : row.status === "preparing"
+            ? "preparing"
+            : "new";
+
+      const startedTick = toTick(row.startedAt);
+      let cookTick = cookStartByServerId[row.id];
+      if (uiStatus !== "new" && cookTick === undefined) {
+        cookTick = startedTick;
+      }
+      const readyTick = row.readyAt != null ? toTick(row.readyAt) : undefined;
+
+      return {
+        id: displayId,
+        serverId: row.id,
+        ticketNo: row.ticketNo,
+        kind: row.kind,
+        station: row.station,
+        orderId: row.orderId,
+        source: row.sourceLabel,
+        type: mapServiceType(row.serviceType),
+        items: row.items.map((i) => ({
+          qty: i.qty,
+          name: i.name,
+          station: i.station,
+          detail: i.detail,
+          note: i.note,
+          done: uiStatus === "ready",
+        })),
+        status: uiStatus,
+        handed: row.serviceType === "dine-in" ? isHanded : undefined,
+        startedAt: startedTick,
+        cookStartedAt: uiStatus === "new" ? undefined : cookTick,
+        readyAt: readyTick,
+      };
+    });
+
+    const servedNoCounts = new Map<string, number>();
+    for (const t of data.served) {
+      servedNoCounts.set(t.ticketNo, (servedNoCounts.get(t.ticketNo) ?? 0) + 1);
+    }
+
+    const servedItems: ServedTicket[] = data.served.slice(0, SERVED_HISTORY).map((row) => {
+      const startedTick = toTick(row.startedAt);
+      const readyTick = row.readyAt != null ? toTick(row.readyAt) : toTick(row.servedAt ?? row.startedAt);
+      const servedTick = toTick(row.servedAt ?? row.readyAt ?? row.startedAt);
+      return {
+        id: buildDisplayId(row, servedNoCounts),
+        serverId: row.id,
+        ticketNo: row.ticketNo,
+        kind: row.kind,
+        station: row.station,
+        orderId: row.orderId,
+        source: row.sourceLabel,
+        type: mapServiceType(row.serviceType),
+        items: row.items.map((i) => ({ ...i, done: true })),
+        status: "ready",
+        startedAt: startedTick,
+        cookStartedAt: startedTick,
+        readyAt: readyTick,
+        prepSec: Math.max(0, readyTick - startedTick),
+        servedAt: servedTick,
+      };
+    });
+
+    return {
+      active,
+      served: servedItems,
+      allDayCounts: data.allDayCounts,
+      lockedStation: data.lockedStation,
+    };
+  }, [boardQuery.data, clockState.mountMs, cookStartByServerId]);
+
+  // Detect genuinely newly arrived server tickets so KDS chime & toast fire live on SSE
+  useEffect(() => {
+    if (!serverMapped) return;
+    const active = serverMapped.active;
+    if (seenServerIdsRef.current === null) {
+      seenServerIdsRef.current = new Set(active.map((t) => t.serverId ?? t.id));
+      return;
+    }
+    const newlyArrived = active.filter((t) => !seenServerIdsRef.current!.has(t.serverId ?? t.id));
+    for (const t of active) {
+      seenServerIdsRef.current.add(t.serverId ?? t.id);
+    }
+    if (newlyArrived.length > 0) {
+      const latest = newlyArrived[newlyArrived.length - 1]!;
+      setLastArrival({ id: latest.id, at: secsRef.current });
+    }
+  }, [serverMapped]);
+
+  const activeList = useMemo(() => {
+    if (!serverMapped) return localList;
+    const serverNos = new Set(serverMapped.active.map((t) => t.ticketNo ?? t.id));
+    // Drop optimistic local entries once the server board reflects the same ticket number
+    const pendingLocal = localList.filter((t) => !serverNos.has(t.ticketNo ?? t.id));
+    return [...serverMapped.active, ...pendingLocal];
+  }, [serverMapped, localList]);
+
+  const served = serverMapped ? serverMapped.served : localServed;
+
+  const invalidateKitchen = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+  }, [queryClient]);
+
   const addTicket = useCallback((t: NewTicket) => {
     const at = secsRef.current;
     const status = t.status ?? "new";
-    setList((l) =>
+    setLocalList((l) =>
       l.some((x) => x.id === t.id)
         ? l
         : [
             ...l,
             {
               ...t,
+              ticketNo: t.id,
+              kind: t.kind ?? (/-x\d+$/.test(t.id) ? "void_kot" : "kot"),
               items: t.items.map((i) => ({ ...i, done: status === "ready" })),
               status,
               handed: t.type === "dine-in" ? (t.handed ?? false) : undefined,
@@ -125,93 +361,305 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     setLastArrival({ id: t.id, at });
   }, []);
 
-  const syncStatus = useCallback((id: string, status: TicketStatus | "handed" | "served") => {
-    const now = secsRef.current;
-    const rank = { new: 0, preparing: 1, ready: 2, handed: 3, served: 4 } as const;
-    setList((l) => {
-      const t = l.find((x) => x.id === id);
-      if (!t || rank[status] <= rank[t.status === "ready" && t.handed === true ? "handed" : t.status]) return l;
-      if (status === "served") {
-        setServed((s) => (s.some((x) => x.id === id) ? s : [{ ...t, prepSec: (t.readyAt ?? now) - (t.cookStartedAt ?? t.startedAt), servedAt: now }, ...s].slice(0, SERVED_HISTORY)));
-        return l.filter((x) => x.id !== id);
+  const syncStatus = useCallback(
+    (id: string, status: TicketStatus | "handed" | "served") => {
+      const target = activeList.find((x) => x.id === id || x.serverId === id);
+      if (target?.serverId) {
+        void apiPatch(`/api/kitchen/tickets/${encodeURIComponent(target.serverId)}`, { status })
+          .then(() => invalidateKitchen())
+          .catch(() => {});
+        return;
       }
-      const cooked = status === "ready" || status === "handed";
-      return l.map((x) =>
-        x.id === id
-          ? {
-              ...x,
-              status: cooked ? "ready" : status,
-              handed: status === "handed" ? true : x.handed,
-              cookStartedAt: x.cookStartedAt ?? now,
-              readyAt: cooked ? (x.readyAt ?? now) : x.readyAt,
-              items: cooked ? x.items.map((i) => ({ ...i, done: true })) : x.items,
-            }
-          : x,
-      );
-    });
-  }, []);
 
-  // orders from other terminals, so the screen stays alive in the demo
-  useEffect(() => {
-    let n = 0;
-    const id = setInterval(() => {
-      const src = incomingTickets[n % incomingTickets.length];
-      const round = Math.floor(n / incomingTickets.length);
-      addTicket({ ...src, id: round ? `${src.id}-${round + 1}` : src.id });
-      n++;
-    }, DEMO_ARRIVAL_EVERY_MS);
-    return () => clearInterval(id);
-  }, [addTicket]);
+      const now = secsRef.current;
+      const rank = { new: 0, preparing: 1, ready: 2, handed: 3, served: 4 } as const;
+      setLocalList((l) => {
+        const t = l.find((x) => x.id === id);
+        if (!t || rank[status] <= rank[t.status === "ready" && t.handed === true ? "handed" : t.status]) return l;
+        if (status === "served") {
+          setLocalServed((s) =>
+            s.some((x) => x.id === id)
+              ? s
+              : [{ ...t, prepSec: (t.readyAt ?? now) - (t.cookStartedAt ?? t.startedAt), servedAt: now }, ...s].slice(
+                  0,
+                  SERVED_HISTORY,
+                ),
+          );
+          return l.filter((x) => x.id !== id);
+        }
+        const cooked = status === "ready" || status === "handed";
+        return l.map((x) =>
+          x.id === id
+            ? {
+                ...x,
+                status: cooked ? "ready" : status,
+                handed: status === "handed" ? true : x.handed,
+                cookStartedAt: x.cookStartedAt ?? now,
+                readyAt: cooked ? (x.readyAt ?? now) : x.readyAt,
+                items: cooked ? x.items.map((i) => ({ ...i, done: true })) : x.items,
+              }
+            : x,
+        );
+      });
+    },
+    [activeList, invalidateKitchen],
+  );
 
-  const cancelOrder = useCallback((orderId: string) => {
-    setList((l) => l.filter((x) => orderIdOf(x.id) !== orderId));
-  }, []);
+  const cancelOrder = useCallback(
+    (orderId: string) => {
+      setLocalList((l) => l.filter((x) => orderIdOf(x.id) !== orderId));
+      invalidateKitchen();
+    },
+    [invalidateKitchen],
+  );
+
+  const undoBump = useCallback(
+    async (id?: string): Promise<boolean> => {
+      const targetId = id ?? lastBumped?.serverId ?? lastBumped?.id;
+      if (!targetId) return false;
+
+      const match =
+        activeList.find((x) => x.id === targetId || x.serverId === targetId) ??
+        served.find((x) => x.id === targetId || x.serverId === targetId);
+      const serverId = match?.serverId ?? (lastBumped && (lastBumped.id === targetId || lastBumped.serverId === targetId) ? lastBumped.serverId : undefined);
+
+      if (!serverId) {
+        setLastBumped(null);
+        return false;
+      }
+
+      try {
+        const res = await apiPatch<{ ticket: ServerTicketDto }>(
+          `/api/kitchen/tickets/${encodeURIComponent(serverId)}`,
+          { undo: true },
+        );
+        setLastBumped(null);
+        invalidateKitchen();
+        toast.success(`Undid bump on ${res.ticket.ticketNo}`, {
+          description: `Returned to ${res.ticket.status}.`,
+        });
+        return true;
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Could not undo ticket bump";
+        toast.error(msg);
+        if (err instanceof ApiClientError && err.code === "UNDO_WINDOW_EXPIRED") {
+          setLastBumped(null);
+        }
+        return false;
+      }
+    },
+    [activeList, served, lastBumped, invalidateKitchen],
+  );
+
+  const reprintTicket = useCallback(
+    async (id: string): Promise<void> => {
+      const t =
+        activeList.find((x) => x.id === id || x.serverId === id) ??
+        served.find((x) => x.id === id || x.serverId === id);
+      if (!t?.serverId) {
+        toast.error("Ticket is not saved on the server yet");
+        return;
+      }
+
+      const sendReprint = async (serverId: string, label: string): Promise<void> => {
+        try {
+          const res = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
+            `/api/kitchen/tickets/${encodeURIComponent(serverId)}/print`,
+            {},
+          );
+          if (!res.ok) {
+            toast.error(`KOT ${label} print failed`, {
+              description: res.error ?? res.warnings?.[0] ?? "Check the station printer.",
+              action: {
+                label: "Retry",
+                onClick: () => {
+                  void sendReprint(serverId, label);
+                },
+              },
+            });
+            return;
+          }
+          toast.success(`Reprinted KOT ${label}`);
+        } catch (err) {
+          const msg = err instanceof ApiClientError ? err.message : "Could not print kitchen ticket";
+          toast.error(`KOT ${label} print failed`, {
+            description: msg,
+            action: {
+              label: "Retry",
+              onClick: () => {
+                void sendReprint(serverId, label);
+              },
+            },
+          });
+        }
+      };
+
+      await sendReprint(t.serverId, t.ticketNo ?? t.id);
+    },
+    [activeList, served],
+  );
+
+  const mutateServerStatus = useCallback(
+    (t: StoredTicket, nextStatus: "preparing" | "ready" | "handed" | "served", toastMsg?: { title: string; description: string }) => {
+      if (!t.serverId) return;
+      if (nextStatus === "preparing") {
+        const sid = t.serverId;
+        const tick = secsRef.current;
+        setCookStartByServerId((prev) => ({ ...prev, [sid]: tick }));
+      }
+      const label = t.ticketNo ?? t.id;
+      void apiPatch<{ ticket: ServerTicketDto }>(
+        `/api/kitchen/tickets/${encodeURIComponent(t.serverId)}`,
+        { status: nextStatus },
+      )
+        .then(() => {
+          setLastBumped({
+            id: t.id,
+            serverId: t.serverId,
+            ticketNo: label,
+            bumpedAtMs: Date.now(),
+          });
+          invalidateKitchen();
+          if (toastMsg) {
+            toast.success(toastMsg.title, {
+              description: toastMsg.description,
+              action: {
+                label: "Undo",
+                onClick: () => {
+                  void undoBump(t.serverId);
+                },
+              },
+            });
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof ApiClientError ? err.message : "Could not update ticket status";
+          toast.error(msg);
+        });
+    },
+    [invalidateKitchen, undoBump],
+  );
 
   const advance = useCallback(
     (id: string) => {
       const now = secsRef.current;
-      const t = list.find((x) => x.id === id);
+      const t = activeList.find((x) => x.id === id || x.serverId === id);
       if (!t) return;
+
+      if (t.serverId) {
+        if (t.kind === "void_kot") {
+          mutateServerStatus(t, "served", {
+            title: `Void KOT ${t.ticketNo ?? t.id} acknowledged`,
+            description: `${t.source} cleared from the rail.`,
+          });
+          return;
+        }
+        if (t.status === "new") {
+          mutateServerStatus(t, "preparing");
+        } else if (t.status === "preparing") {
+          const label = t.ticketNo ?? t.id;
+          mutateServerStatus(
+            t,
+            "ready",
+            settings.bumpTellsWaiter
+              ? {
+                  title: `${label} is ready`,
+                  description: `${t.type === "dine-in" ? "Waiter told to pick up for" : "Counter told:"} ${t.source}`,
+                }
+              : undefined,
+          );
+        } else {
+          mutateServerStatus(t, "served");
+        }
+        return;
+      }
+
       if (t.status === "new") {
-        setList((l) => l.map((x) => (x.id === id ? { ...x, status: "preparing", cookStartedAt: now } : x)));
+        setLocalList((l) => l.map((x) => (x.id === t.id ? { ...x, status: "preparing", cookStartedAt: now } : x)));
       } else if (t.status === "preparing") {
-        setList((l) => l.map((x) => (x.id === id ? { ...x, status: "ready", readyAt: now, items: x.items.map((i) => ({ ...i, done: true })) } : x)));
-        // Settings › Kitchen: bumping a ticket tells the waiter or the counter it is ready to go
-        if (settings.bumpTellsWaiter) toast.success(`${t.id} is ready`, { description: `${t.type === "dine-in" ? "Waiter told to pick up for" : "Counter told:"} ${t.source}` });
+        setLocalList((l) =>
+          l.map((x) =>
+            x.id === t.id
+              ? { ...x, status: "ready", readyAt: now, items: x.items.map((i) => ({ ...i, done: true })) }
+              : x,
+          ),
+        );
+        if (settings.bumpTellsWaiter) {
+          toast.success(`${t.id} is ready`, {
+            description: `${t.type === "dine-in" ? "Waiter told to pick up for" : "Counter told:"} ${t.source}`,
+          });
+        }
       } else {
-        // served → leaves the screen but stays recallable
-        setList((l) => l.filter((x) => x.id !== id));
-        setServed((s) => [{ ...t, prepSec: (t.readyAt ?? now) - (t.cookStartedAt ?? t.startedAt), servedAt: now }, ...s].slice(0, SERVED_HISTORY));
+        setLocalList((l) => l.filter((x) => x.id !== t.id));
+        setLocalServed((s) =>
+          [{ ...t, prepSec: (t.readyAt ?? now) - (t.cookStartedAt ?? t.startedAt), servedAt: now }, ...s].slice(
+            0,
+            SERVED_HISTORY,
+          ),
+        );
       }
     },
-    [list, settings.bumpTellsWaiter],
+    [activeList, mutateServerStatus, settings.bumpTellsWaiter],
   );
 
   const handOver = useCallback(
     (id: string) => {
-      const t = list.find((x) => x.id === id);
+      const t = activeList.find((x) => x.id === id || x.serverId === id);
       if (!t) return;
-      if (t.type !== "dine-in" || t.status !== "ready") return advance(id);
-      setList((l) => l.map((x) => (x.id === id ? { ...x, handed: true } : x)));
+      if (t.kind === "void_kot" || t.type !== "dine-in" || t.status !== "ready") {
+        advance(id);
+        return;
+      }
+      if (t.serverId) {
+        const label = t.ticketNo ?? t.id;
+        mutateServerStatus(t, "handed", {
+          title: `${label} sent to the waiter`,
+          description: `${t.source} is waiting at the pass.`,
+        });
+        return;
+      }
+      setLocalList((l) => l.map((x) => (x.id === t.id ? { ...x, handed: true } : x)));
       toast.success(`${t.id} sent to the waiter`, { description: `${t.source} is waiting at the pass.` });
     },
-    [list, advance],
+    [activeList, advance, mutateServerStatus],
   );
 
   const recall = useCallback(
     (id: string) => {
-      const t = served.find((x) => x.id === id);
+      const t = served.find((x) => x.id === id || x.serverId === id);
       if (!t) return;
-      const ticket: StoredTicket = { id: t.id, source: t.source, type: t.type, items: t.items, status: "ready", startedAt: t.startedAt, cookStartedAt: t.cookStartedAt, readyAt: t.readyAt };
-      setServed((s) => s.filter((x) => x.id !== id));
-      setList((l) => (l.some((x) => x.id === id) ? l : [...l, ticket]));
+      if (t.serverId) {
+        void apiPatch(`/api/kitchen/tickets/${encodeURIComponent(t.serverId)}`, {
+          status: "ready",
+          recall: true,
+        })
+          .then(() => {
+            invalidateKitchen();
+            toast.success(`Recalled ${t.ticketNo ?? t.id} to the rail`);
+          })
+          .catch((err) => {
+            toast.error(err instanceof ApiClientError ? err.message : "Could not recall ticket");
+          });
+        return;
+      }
+      const ticket: StoredTicket = {
+        id: t.id,
+        source: t.source,
+        type: t.type,
+        items: t.items,
+        status: "ready",
+        startedAt: t.startedAt,
+        cookStartedAt: t.cookStartedAt,
+        readyAt: t.readyAt,
+      };
+      setLocalServed((s) => s.filter((x) => x.id !== t.id));
+      setLocalList((l) => (l.some((x) => x.id === t.id) ? l : [...l, ticket]));
     },
-    [served],
+    [served, invalidateKitchen],
   );
 
   const tickets = useMemo(() => {
-    // the newest order comes first, so whatever just arrived is the first ticket the cook sees
-    return list
+    return activeList
       .map((t, index) => {
         const end = t.status === "ready" && t.readyAt !== undefined ? t.readyAt : secs;
         const elapsed = Math.max(0, end - t.startedAt);
@@ -223,12 +671,27 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
           cookSec,
           timerSec,
           waitingSec: t.status === "ready" && t.readyAt !== undefined ? Math.max(0, secs - t.readyAt) : 0,
-          late: t.status !== "ready" && timerSec > lateSec,
+          late: t.kind !== "void_kot" && t.status !== "ready" && timerSec > lateSec,
           index,
         };
       })
       .sort((a, b) => b.startedAt - a.startedAt || b.index - a.index);
-  }, [list, secs, fromArrival, lateSec]);
+  }, [activeList, secs, fromArrival, lateSec]);
+
+  const allDayCounts = useMemo<AllDayCount[]>(() => {
+    if (serverMapped) return serverMapped.allDayCounts;
+    const totals = new Map<string, AllDayCount>();
+    for (const t of activeList) {
+      if (t.kind === "void_kot" || t.status === "ready") continue;
+      for (const item of t.items) {
+        const key = `${item.station}::${item.name.toLowerCase()}`;
+        const prev = totals.get(key);
+        if (prev) prev.qty += item.qty;
+        else totals.set(key, { name: item.name, station: item.station, qty: item.qty });
+      }
+    }
+    return [...totals.values()].sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name));
+  }, [serverMapped, activeList]);
 
   const prepTimes = [...served.map((s) => s.prepSec), ...BASELINE_PREP];
   const avgPrepSec = Math.round(prepTimes.reduce((a, b) => a + b, 0) / prepTimes.length);
@@ -237,6 +700,9 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     tickets,
     lateTickets: tickets.filter((t) => t.late),
     served,
+    allDayCounts,
+    lockedStation: serverMapped?.lockedStation ?? null,
+    lastBumped,
     avgPrepSec,
     lastArrival,
     now: secs,
@@ -244,6 +710,8 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     warnSec,
     advance,
     recall,
+    undoBump,
+    reprintTicket,
     addTicket,
     syncStatus,
     handOver,

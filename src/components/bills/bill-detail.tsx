@@ -10,9 +10,11 @@ import { PRIMARY } from "@/components/tables/layout-editor";
 import { paidAmount, refundedAmount, type BillMethod } from "@/lib/bills-data";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { timeAgo, useBillActions, type BillView } from "./bills-store";
+import { apiPost, ApiClientError } from "@/lib/api-client";
+import { useSession } from "@/lib/session";
+import { timeAgo, useBillActions, useBills, type BillView } from "./bills-store";
 import { billTitle, METHOD_ICON, quickCash, settleMethods } from "./bill-dialogs";
-import { approveIf } from "@/components/manager-approval";
+import { approveIf, askManagerToken } from "@/components/manager-approval";
 import { drawerOpens, receiptPrintText, useSettings } from "@/lib/use-settings";
 import { BillTile, shortDuration, StateChip, timeTone, titleOf } from "./bill-bits";
 
@@ -429,10 +431,84 @@ export function BillDetail({
   const [step, setStep] = useState<"receipt" | "pay">("receipt");
   const paying = open && step === "pay";
   const s = useSettings();
-  // Settings › Billing: reprinting a paid bill can need a manager's PIN
+  const session = useSession();
+  const { serverIdByBillNo } = useBills();
+  const serverId = bill.serverId ?? (bill.no ? serverIdByBillNo[bill.no] : undefined);
+
+  // Settings › Billing: reprinting a paid bill can need a manager's PIN, and surfaces explicit print errors with Retry
   const print = async () => {
-    if (!(await approveIf(s.reprintNeedsPin && !open, `Approve reprinting ${billTitle(bill)}`, "Reprints are logged against the manager."))) return;
-    toast.success("Receipt sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+    if (!serverId) {
+      if (!(await approveIf(s.reprintNeedsPin && !open, `Approve reprinting ${billTitle(bill)}`, "Reprints are logged against the manager."))) return;
+      toast.success("Receipt sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+      return;
+    }
+
+    try {
+      if (!open) {
+        let approvalToken: string | undefined;
+        if (s.reprintNeedsPin && session?.member?.role !== "manager") {
+          const approved = await askManagerToken({
+            title: `Approve reprinting ${billTitle(bill)}`,
+            detail: "Reprints are logged against the manager.",
+            action: "reprint",
+            entityId: serverId,
+          });
+          if (!approved) return;
+          approvalToken = approved.approvalToken;
+        }
+        const res = await apiPost<{
+          printOk?: boolean;
+          printError?: string;
+          printWarnings?: string[];
+        }>(
+          `/api/bills/${encodeURIComponent(serverId)}/reprint`,
+          { reason: "Manual reprint from Bills" },
+          { approvalToken },
+        );
+        if (res.printOk === false || (res.printWarnings?.length ?? 0) > 0) {
+          toast.error("Receipt reprint failed", {
+            description: res.printError ?? res.printWarnings?.[0] ?? "Check the counter printer.",
+            action: {
+              label: "Retry",
+              onClick: () => {
+                void print();
+              },
+            },
+          });
+          return;
+        }
+        toast.success("Receipt sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+        return;
+      }
+
+      const res = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
+        `/api/bills/${encodeURIComponent(serverId)}/print`,
+        {},
+      );
+      if (!res.ok) {
+        toast.error("Bill print failed", {
+          description: res.error ?? res.warnings?.[0] ?? "Check the counter printer.",
+          action: {
+            label: "Retry",
+            onClick: () => {
+              void print();
+            },
+          },
+        });
+        return;
+      }
+      toast.success("Bill sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+    } catch (err) {
+      toast.error("Print failed", {
+        description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
+        action: {
+          label: "Retry",
+          onClick: () => {
+            void print();
+          },
+        },
+      });
+    }
   };
 
   return (

@@ -1,7 +1,7 @@
 "use client";
 
 import { motion } from "motion/react";
-import { ChefHat, Flame, HandPlatter } from "lucide-react";
+import { AlertTriangle, ChefHat, Flame, HandPlatter, Printer } from "lucide-react";
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
 import type { Station } from "@/lib/pos-data";
 import { mmss } from "@/lib/format";
@@ -38,17 +38,26 @@ interface Props {
   /** kitchen clock (seconds since the screen opened), to print the time the ticket came in */
   now: number;
   onAdvance: () => void;
+  onReprint?: () => void;
 }
 
 /** A kitchen ticket printed like a KOT: the whole order moves on with the key below. */
-export function TicketCard({ ticket: t, station, isNew, now, onAdvance }: Props) {
+export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprint }: Props) {
   const opened = useOpenedAt();
   const { lateSec, warnSec } = useKitchen();
-  const u = urgency(t, lateSec, warnSec);
+  const isVoid = t.kind === "void_kot" || /-x\d+$/.test(t.id);
+  const displayNo = t.ticketNo ?? t.id;
+  const u = isVoid ? "late" : urgency(t, lateSec, warnSec);
   const visible = t.items.map((it, i) => ({ it, i })).filter(({ it }) => station === "All" || it.station === station);
   const placed = opened ? clock(opened + (now - t.elapsed - t.waitingSec) * 1000) : "--:--";
   const notes = visible.flatMap(({ it }) => (it.note ? [it.note] : []));
-  const stamp = u === "late" ? { text: "LATE", cls: "border-[#dc2626] text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" } : u === "ready" ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" } : null;
+  const stamp = isVoid
+    ? { text: "VOID KOT", cls: "border-[#dc2626] bg-[#dc2626]/10 text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" }
+    : u === "late"
+      ? { text: "LATE", cls: "border-[#dc2626] text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" }
+      : u === "ready"
+        ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" }
+        : null;
 
   return (
     <motion.article
@@ -61,13 +70,33 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance }: Props)
       className="flex shrink-0 snap-start flex-col"
     >
       <div
-        className="relative flex flex-1 flex-col px-4 pt-[22px] pb-[24px] font-ticket text-kot-ink drop-shadow-[0_10px_10px_rgba(28,25,23,0.18)] dark:drop-shadow-[0_10px_12px_rgba(0,0,0,0.45)]"
+        className={cn(
+          "relative flex flex-1 flex-col px-4 pt-[22px] pb-[24px] font-ticket text-kot-ink drop-shadow-[0_10px_10px_rgba(28,25,23,0.18)] dark:drop-shadow-[0_10px_12px_rgba(0,0,0,0.45)]",
+          isVoid && "ring-2 ring-[#dc2626] ring-inset",
+        )}
         style={PAPER}
-        aria-label={`Ticket ${t.id}${u === "late" ? ", running late" : ""}`}
+        aria-label={`${isVoid ? "Void KOT" : "Ticket"} ${displayNo}${!isVoid && u === "late" ? ", running late" : ""}`}
       >
-        {isNew && <span className="absolute top-3 right-3 rounded bg-[#ea580c] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">NEW</span>}
-        <span className="text-center text-[10.5px] tracking-[0.12em] text-kot-faint">SPICE ROUTE · KOT</span>
-        <span className="mt-0.5 text-center text-[22px] leading-tight font-bold">{t.id}</span>
+        {onReprint && (
+          <button
+            type="button"
+            onClick={onReprint}
+            aria-label={`Reprint KOT ${displayNo}`}
+            title="Reprint KOT"
+            className="absolute top-3 left-3 grid size-6 place-items-center rounded text-kot-faint transition-colors hover:bg-black/5 hover:text-kot-ink dark:hover:bg-white/10"
+          >
+            <Printer className="size-3.5" />
+          </button>
+        )}
+        {isVoid ? (
+          <span className="absolute top-3 right-3 rounded bg-[#dc2626] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">VOID</span>
+        ) : (
+          isNew && <span className="absolute top-3 right-3 rounded bg-[#ea580c] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">NEW</span>
+        )}
+        <span className={cn("text-center text-[10.5px] tracking-[0.12em]", isVoid ? "font-bold text-[#dc2626] dark:text-[#f87171]" : "text-kot-faint")}>
+          {isVoid ? "VOID / CANCEL KOT" : "SPICE ROUTE · KOT"}
+        </span>
+        <span className={cn("mt-0.5 text-center text-[22px] leading-tight font-bold", isVoid && "text-[#dc2626] dark:text-[#f87171]")}>{displayNo}</span>
         <span className="mt-0.5 truncate text-center text-[12px] font-bold">{placeOf(t)}</span>
         <span className="mt-0.5 text-center text-[10.5px] text-kot-faint tabular-nums">
           {placed} · {t.items.reduce((a, i) => a + i.qty, 0)} ITEMS
@@ -116,20 +145,28 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance }: Props)
       </div>
 
       <div className="mt-2.5">
-        {t.status === "new" && (
-          <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#ea580c] hover:bg-[#c2410c]")}>
-            <Flame className="size-[15px]" strokeWidth={2.2} /> Start cooking
+        {isVoid ? (
+          <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#dc2626] hover:bg-[#b91c1c]")}>
+            <AlertTriangle className="size-[15px]" strokeWidth={2.2} /> Acknowledge void
           </button>
-        )}
-        {t.status === "preparing" && (
-          <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#1c1917] hover:bg-[#292524] dark:bg-[#292524] dark:hover:bg-[#3f3a36]")}>
-            <ChefHat className="size-[15px]" strokeWidth={2.2} /> Mark ready
-          </button>
-        )}
-        {t.status === "ready" && (
-          <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#16a34a] hover:bg-[#15803d]")}>
-            <HandPlatter className="size-[15px]" strokeWidth={2.2} /> Serve · send to waiter
-          </button>
+        ) : (
+          <>
+            {t.status === "new" && (
+              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#ea580c] hover:bg-[#c2410c]")}>
+                <Flame className="size-[15px]" strokeWidth={2.2} /> Start cooking
+              </button>
+            )}
+            {t.status === "preparing" && (
+              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#1c1917] hover:bg-[#292524] dark:bg-[#292524] dark:hover:bg-[#3f3a36]")}>
+                <ChefHat className="size-[15px]" strokeWidth={2.2} /> Mark ready
+              </button>
+            )}
+            {t.status === "ready" && (
+              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#16a34a] hover:bg-[#15803d]")}>
+                <HandPlatter className="size-[15px]" strokeWidth={2.2} /> Serve · send to waiter
+              </button>
+            )}
+          </>
         )}
       </div>
     </motion.article>

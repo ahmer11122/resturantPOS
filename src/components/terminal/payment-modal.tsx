@@ -566,6 +566,8 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     let syncedToServer = false;
     let finalOrder = order;
     let finalTotals = totals;
+    let payPrintWarnings: string[] = [];
+    let paidServerOrderId: string | undefined = order.serverId;
 
     if (isAuthed) {
       setSubmitting(true);
@@ -590,6 +592,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             { idempotencyKey: newId() },
           );
           serverOrderId = created.order.id;
+          paidServerOrderId = serverOrderId;
           finalOrder = { ...order, serverId: serverOrderId, number: created.order.billNo };
         }
 
@@ -607,6 +610,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             roundOff: number;
             total: number;
           };
+          printWarnings?: string[];
         }>(
           `/api/orders/${encodeURIComponent(serverOrderId)}/pay`,
           {
@@ -621,6 +625,9 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           },
           { idempotencyKey: newId() },
         );
+
+        payPrintWarnings = payRes.printWarnings ?? [];
+        paidServerOrderId = payRes.order.id;
 
         finalTotals = {
           ...totals,
@@ -668,13 +675,85 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
       time: timeText(new Date(), s),
       cashierName: session?.member?.name ?? "Ali",
     });
-    // Settings › Payments / Printers & devices: the drawer, and the receipt printing by itself
-    if (via && drawerOpens(via === "cash" ? "cash" : via === "card" ? "card" : via === "wallet" ? "wallet" : "other", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
-    if (s.autoPrint) toast.success("Receipt printed", { description: receiptPrintText(s) });
+    // Settings › Payments / Printers & devices: the drawer, and explicit print-failure warning with 1-tap Retry
+    if (via && drawerOpens(via === "cash" ? "cash" : via === "card" ? "card" : via === "wallet" ? "wallet" : "other", s)) {
+      toast("Cash drawer opened", { description: "Close it after giving change." });
+    }
+    if (payPrintWarnings.length > 0 && paidServerOrderId) {
+      const billIdForRetry = paidServerOrderId;
+      const retryReceipt = async () => {
+        try {
+          const r = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
+            `/api/bills/${encodeURIComponent(billIdForRetry)}/print`,
+            {},
+          );
+          if (!r.ok) {
+            toast.error("Receipt print failed", {
+              description: r.error ?? r.warnings?.[0] ?? "Check the counter printer.",
+              action: { label: "Retry", onClick: () => void retryReceipt() },
+            });
+          } else {
+            toast.success("Receipt printed");
+          }
+        } catch (err) {
+          toast.error("Receipt print failed", {
+            description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
+            action: { label: "Retry", onClick: () => void retryReceipt() },
+          });
+        }
+      };
+      toast.error("Receipt print failed (payment saved)", {
+        description: payPrintWarnings.join(" · "),
+        action: {
+          label: "Retry",
+          onClick: () => {
+            void retryReceipt();
+          },
+        },
+      });
+    } else if (s.autoPrint) {
+      toast.success("Receipt printed", { description: receiptPrintText(s) });
+    }
   };
 
   if (paid) {
     const change = paid.rest && paid.rest.tendered > paid.rest.amount + paid.tip ? paid.rest.tendered - paid.rest.amount - paid.tip : 0;
+    const handleManualPrint = async () => {
+      const serverId = paid.order.serverId;
+      if (!serverId) {
+        window.print();
+        return;
+      }
+      try {
+        const res = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
+          `/api/bills/${encodeURIComponent(serverId)}/print`,
+          {},
+        );
+        if (!res.ok) {
+          toast.error("Receipt print failed", {
+            description: res.error ?? res.warnings?.[0] ?? "Check the counter printer.",
+            action: {
+              label: "Retry",
+              onClick: () => {
+                void handleManualPrint();
+              },
+            },
+          });
+          return;
+        }
+        toast.success("Receipt sent to printer");
+      } catch (err) {
+        toast.error("Receipt print failed", {
+          description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
+          action: {
+            label: "Retry",
+            onClick: () => {
+              void handleManualPrint();
+            },
+          },
+        });
+      }
+    };
     return (
       <div className="bg-[#f1eeea] px-7 pt-12 pb-6 dark:bg-[#161312]">
         <DialogTitle className="sr-only">Payment received</DialogTitle>
@@ -685,7 +764,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           <Receipt paid={paid} />
         </FitSlip>
         <div className={cn("mx-auto mt-5 grid grid-cols-2 gap-2", s.paper === "58" ? "w-[236px]" : "w-[300px]")}>
-          <button type="button" onClick={() => window.print()} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#ddd5cc] bg-white text-[13.5px] font-medium transition-colors hover:border-[#c9bfb5] dark:border-white/10 dark:bg-white/5">
+          <button type="button" onClick={() => void handleManualPrint()} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#ddd5cc] bg-white text-[13.5px] font-medium transition-colors hover:border-[#c9bfb5] dark:border-white/10 dark:bg-white/5">
             <Printer className="size-4" /> {s.autoPrint ? "Print again" : "Print"}
             {s.copies > 1 ? ` × ${s.copies}` : ""}
           </button>

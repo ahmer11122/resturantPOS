@@ -96,7 +96,7 @@ function TableHead({ t, info, right }: { t: LiveTicket; info?: TableInfo; right:
             </>
           )}
           <span aria-hidden>·</span>
-          <span className="tabular-nums">{t.id}</span>
+          <span className="tabular-nums">{t.ticketNo ?? t.id}</span>
         </p>
       </div>
       {right}
@@ -182,7 +182,7 @@ function Section({ title, count, hint, children }: { title: string; count: numbe
 }
 
 export function WaiterScreen() {
-  const { tickets, served, advance, now, avgPrepSec } = useKitchen();
+  const { tickets, served, advance, undoBump, now, avgPrepSec } = useKitchen();
   const { tables, areas } = useTables();
   const { members } = useStaff();
   const session = useSession();
@@ -208,14 +208,15 @@ export function WaiterScreen() {
   const newOrders = guestOrders.filter((o) => mineOnly(o.waiter, o.table));
   const tableCalls = openRequests.filter((r) => mineOnly(r.waiter, r.table));
 
-  const dineIn = tickets.filter((t) => t.type === "dine-in" && (view === "all" || myTables.has(tableOf(t.source))));
+  const foodTickets = tickets.filter((t) => t.kind !== "void_kot" && !/-x\d+$/.test(t.id));
+  const dineIn = foodTickets.filter((t) => t.type === "dine-in" && (view === "all" || myTables.has(tableOf(t.source))));
   const atPass = dineIn.filter((t) => t.status === "ready" && t.handed !== false && !pickedMap.has(t.id)).sort((a, b) => b.waitingSec - a.waitingSec);
   const carrying = dineIn.filter((t) => t.status === "ready" && t.handed !== false && pickedMap.has(t.id));
   const cooking = dineIn.filter((t) => t.status !== "ready" || t.handed === false).sort((a, b) => b.elapsed - a.elapsed);
-  const recent = served.filter((t) => t.type === "dine-in" && (view === "all" || myTables.has(tableOf(t.source)))).slice(0, 5);
-  const counterReady = tickets.filter((t) => t.type !== "dine-in" && t.status === "ready").length;
+  const recent = served.filter((t) => t.kind !== "void_kot" && t.type === "dine-in" && (view === "all" || myTables.has(tableOf(t.source)))).slice(0, 5);
+  const counterReady = foodTickets.filter((t) => t.type !== "dine-in" && t.status === "ready").length;
 
-  // a chime when the kitchen sends something new to the pass, and a short highlight on its card
+  // a chime + ready alert when the kitchen sends something new to the pass, and a short highlight on its card
   const seen = useRef<Set<string> | null>(null);
   const [fresh, setFresh] = useState<Set<string>>(new Set());
   const readyIds = atPass.map((t) => t.id).join(",");
@@ -229,8 +230,16 @@ export function WaiterScreen() {
     ids.forEach((id) => seen.current!.add(id));
     if (!added.length) return;
     playTicketSound(getSettings().ticketSound);
+    const readyNow = atPass.filter((t) => added.includes(t.id));
+    if (readyNow.length > 0) {
+      const tablesLabel = readyNow.map((t) => tableOf(t.source)).join(", ");
+      toast.success(`Ready at the pass: ${tablesLabel}`, {
+        description: `${readyNow.length === 1 ? "Order is" : `${readyNow.length} orders are`} waiting for pickup.`,
+      });
+    }
     setFresh((f) => new Set([...f, ...added]));
     setTimeout(() => setFresh((f) => new Set([...f].filter((id) => !added.includes(id)))), 8000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [readyIds]);
 
   const pickUp = (t: LiveTicket) => {
@@ -246,7 +255,17 @@ export function WaiterScreen() {
     advance(t.id);
     pickedMap.delete(t.id);
     bump();
-    toast.success(`${tableOf(t.source)} served`, { description: `${t.id} is closed. The guest's phone now shows it as served.` });
+    toast.success(`${tableOf(t.source)} served`, {
+      description: `${t.ticketNo ?? t.id} is closed. The guest's phone now shows it as served.`,
+      action: t.serverId
+        ? {
+            label: "Undo",
+            onClick: () => {
+              void undoBump(t.serverId);
+            },
+          }
+        : undefined,
+    });
   };
 
   const oldest = atPass[0];
