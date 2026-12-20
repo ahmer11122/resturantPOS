@@ -1,10 +1,28 @@
 "use client";
 
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
-import { useDashboard } from "@/components/dashboard/dashboard-context";
-import { CURRENT_USER, owedOf, seedExpenses, seedRequests, upcomingBills, type Expense, type ExpenseRequest, type PayId, type UpcomingBill } from "@/lib/expenses-data";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiDelete, apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
+import {
+  CURRENT_USER,
+  owedOf,
+  type CatId,
+  type Expense,
+  type ExpenseBranch,
+  type ExpenseRequest,
+  type PayId,
+  type UpcomingBill,
+} from "@/lib/expenses-data";
+import { newId } from "@/lib/id";
+import { useSession } from "@/lib/session";
+import { toast } from "@/lib/toast";
 
-export type NewExpense = Omit<Expense, "id" | "by" | "receipt"> & { receiptUrl?: string; receipt?: boolean; /** defaults to the signed-in manager */ by?: string };
+export type NewExpense = Omit<Expense, "id" | "by" | "receipt"> & {
+  receiptUrl?: string;
+  receipt?: boolean;
+  /** defaults to the signed-in manager */
+  by?: string;
+};
 
 interface ExpensesState {
   /** newest first */
@@ -33,105 +51,431 @@ interface ExpensesState {
   vendors: string[];
 }
 
-const Ctx = createContext<ExpensesState | null>(null);
+interface ServerExpensePaymentDto {
+  id: string;
+  expenseId: string;
+  amount: number;
+  payMethod: PayId;
+  cashDrawerMoveId: string | null;
+  actorId: string;
+  note: string;
+  createdAt: number;
+}
 
-/* Seeded once per page load, in the browser only (the server has no "now" to place it around). */
-let seeded: { expenses: Expense[]; bills: UpcomingBill[]; requests: ExpenseRequest[] } | null = null;
-const seed = () => (seeded ??= { expenses: seedExpenses(Date.now()), bills: upcomingBills(Date.now()), requests: seedRequests(Date.now()) });
+interface ServerExpenseDto {
+  id: string;
+  branchId: string;
+  title: string;
+  vendor: string;
+  category: CatId;
+  payMethod: PayId;
+  amount: number;
+  paidAmount: number;
+  owedAmount: number;
+  dueBy: number | null;
+  isRecurring: boolean;
+  recurringKey: string | null;
+  hasReceipt: boolean;
+  receiptUrl: string;
+  note: string;
+  status: "approved" | "pending" | "rejected";
+  submittedById: string | null;
+  submittedByName: string;
+  decidedById: string | null;
+  decidedByName: string | null;
+  decidedAt: number | null;
+  businessDate: string;
+  spentAt: number;
+  createdAt: number;
+  updatedAt: number;
+  payments: ServerExpensePaymentDto[];
+}
+
+interface ServerExpensesResponse {
+  expenses: ServerExpenseDto[];
+  requests: ServerExpenseDto[];
+  rejected: ServerExpenseDto[];
+}
+
+const Ctx = createContext<ExpensesState | null>(null);
 const NONE: Expense[] = [];
 const NO_BILLS: UpcomingBill[] = [];
 const NO_REQUESTS: ExpenseRequest[] = [];
 
-export function ExpensesProvider({ children }: { children: ReactNode }) {
-  const { now } = useDashboard();
-  // null until the first change; until then everything is the seed (empty on the server)
-  const [edited, setEdited] = useState<Expense[] | null>(null);
-  const [paid, setPaid] = useState<string[]>([]);
-  /** requests already decided, approved or rejected */
-  const [decided, setDecided] = useState<string[]>([]);
-  const expenses = edited ?? (now ? seed().expenses : NONE);
-  const bills = useMemo(() => (now ? seed().bills.filter((b) => !paid.includes(b.id)) : NO_BILLS), [now, paid]);
-  const change = useCallback((fn: (l: Expense[]) => Expense[]) => setEdited((l) => fn(l ?? seed().expenses)), []);
-
-  const add = useCallback(
-    (n: NewExpense) => {
-      const part = n.paid !== undefined && n.paid < n.amount;
-      const e: Expense = { ...n, id: `E-${Date.now().toString(36)}`, by: n.by ?? CURRENT_USER, receipt: n.receipt ?? !!n.receiptUrl, ...(part ? { payments: n.paid ? [{ at: n.at, amount: n.paid, pay: n.pay }] : [] } : { paid: undefined, dueBy: undefined }) };
-      change((l) => [e, ...l].sort((a, b) => b.at - a.at));
-      return e;
-    },
-    [change],
-  );
-
-  const attachReceipt = useCallback((id: string, url: string) => change((l) => l.map((e) => (e.id === id ? { ...e, receipt: true, receiptUrl: url } : e))), [change]);
-  const settle = useCallback(
-    (id: string, amount: number, pay: PayId) =>
-      change((l) =>
-        l.map((e) => {
-          const give = Math.min(amount, owedOf(e));
-          if (e.id !== id || give <= 0) return e;
-          const paid = (e.paid ?? e.amount) + give;
-          return { ...e, paid, payments: [...(e.payments ?? []), { at: Date.now(), amount: give, pay }] };
-        }),
-      ),
-    [change],
-  );
-  const settleMany = useCallback(
-    (ids: string[], amount: number, pay: PayId) =>
-      change((l) => {
-        let left = amount;
-        const give = new Map<string, number>();
-        for (const id of ids) {
-          const e = l.find((x) => x.id === id);
-          if (!e || left <= 0) continue;
-          const part = Math.min(left, owedOf(e));
-          if (part > 0) give.set(id, part);
-          left -= part;
+function toUiExpense(dto: ServerExpenseDto): Expense {
+  const showLedger = dto.paidAmount < dto.amount || dto.payments.length > 1;
+  return {
+    id: dto.id,
+    at: dto.spentAt,
+    what: dto.title,
+    vendor: dto.vendor,
+    cat: dto.category,
+    branch: (dto.branchId === "gulberg" || dto.branchId === "dha" || dto.branchId === "johar" || dto.branchId === "all"
+      ? dto.branchId
+      : "gulberg") as ExpenseBranch,
+    pay: dto.payMethod,
+    by: dto.submittedByName || CURRENT_USER,
+    amount: dto.amount,
+    receipt: dto.hasReceipt,
+    receiptUrl: dto.receiptUrl || undefined,
+    note: dto.note || undefined,
+    repeat: dto.isRecurring || undefined,
+    ...(showLedger
+      ? {
+          paid: dto.paidAmount,
+          dueBy: dto.dueBy ?? undefined,
+          payments: dto.payments.map((p) => ({
+            at: p.createdAt,
+            amount: p.amount,
+            pay: p.payMethod,
+          })),
         }
-        const at = Date.now();
-        return l.map((e) => {
-          const part = give.get(e.id);
-          return part ? { ...e, paid: (e.paid ?? e.amount) + part, payments: [...(e.payments ?? []), { at, amount: part, pay }] } : e;
-        });
-      }),
-    [change],
+      : {}),
+  };
+}
+
+function toUiRequest(dto: ServerExpenseDto): ExpenseRequest {
+  return {
+    id: dto.id,
+    at: dto.spentAt,
+    what: dto.title,
+    vendor: dto.vendor,
+    cat: dto.category,
+    branch: (dto.branchId === "gulberg" || dto.branchId === "dha" || dto.branchId === "johar" || dto.branchId === "all"
+      ? dto.branchId
+      : "gulberg") as ExpenseBranch,
+    pay: dto.payMethod,
+    amount: dto.amount,
+    by: dto.submittedByName || CURRENT_USER,
+    note: dto.note,
+  };
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof ApiClientError ? err.message : fallback;
+}
+
+export function ExpensesProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const branchKey = session?.branchId ?? "default";
+  const canReadExpenses = Boolean(
+    session &&
+      !session.locked &&
+      (session.member?.role === "manager" ||
+        session.perms?.includes("reports") ||
+        session.perms?.includes("drawer") ||
+        session.perms?.includes("staff")),
   );
+
+  const [optimisticExpenses, setOptimisticExpenses] = useState<Expense[]>([]);
+
+  const expensesQuery = useQuery({
+    queryKey: ["expenses", branchKey],
+    queryFn: () => apiGet<ServerExpensesResponse>("/api/expenses"),
+    enabled: canReadExpenses,
+    staleTime: 15_000,
+  });
+
+  const upcomingQuery = useQuery({
+    queryKey: ["expenses", "upcoming", branchKey],
+    queryFn: () => apiGet<{ bills: UpcomingBill[] }>("/api/expenses/upcoming"),
+    enabled: canReadExpenses,
+    staleTime: 60_000,
+  });
+
+  const serverExpenses = useMemo(
+    () => (expensesQuery.data ? expensesQuery.data.expenses.map(toUiExpense) : NONE),
+    [expensesQuery.data],
+  );
+  const expenses = useMemo(() => {
+    if (optimisticExpenses.length === 0) return serverExpenses;
+    const serverIds = new Set(serverExpenses.map((e) => e.id));
+    const pending = optimisticExpenses.filter((e) => !serverIds.has(e.id));
+    return pending.length ? [...pending, ...serverExpenses].sort((a, b) => b.at - a.at) : serverExpenses;
+  }, [serverExpenses, optimisticExpenses]);
+
+  const bills = useMemo(
+    () => upcomingQuery.data?.bills ?? NO_BILLS,
+    [upcomingQuery.data],
+  );
+
+  const requests = useMemo(
+    () => (expensesQuery.data ? expensesQuery.data.requests.map(toUiRequest) : NO_REQUESTS),
+    [expensesQuery.data],
+  );
+
+  const expensesRef = useRef(expenses);
+  const billsRef = useRef(bills);
+  const requestsRef = useRef(requests);
+  useEffect(() => {
+    expensesRef.current = expenses;
+    billsRef.current = bills;
+    requestsRef.current = requests;
+  }, [expenses, bills, requests]);
+
+  const invalidateAll = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["expenses"] });
+    void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+  }, [queryClient]);
+
+  const createExpenseRemote = useCallback(
+    (n: NewExpense, recurringKey?: string): Expense => {
+      const id = newId();
+      const paidAmount = n.paid !== undefined ? n.paid : n.amount;
+      const part = paidAmount < n.amount;
+      const actorName = n.by ?? session?.member?.name ?? CURRENT_USER;
+
+      const optimistic: Expense = {
+        ...n,
+        id,
+        by: actorName,
+        receipt: n.receipt ?? Boolean(n.receiptUrl),
+        ...(part
+          ? {
+              paid: paidAmount,
+              payments: paidAmount > 0 ? [{ at: n.at, amount: paidAmount, pay: n.pay }] : [],
+            }
+          : { paid: undefined, dueBy: undefined }),
+      };
+
+      setOptimisticExpenses((prev) => [optimistic, ...prev]);
+
+      void apiPost<{ expense: ServerExpenseDto }>(
+        "/api/expenses",
+        {
+          id,
+          title: n.what,
+          vendor: n.vendor || "Not given",
+          category: n.cat,
+          payMethod: n.pay,
+          amount: Math.round(n.amount),
+          paidAmount: Math.round(paidAmount),
+          dueBy: part ? (n.dueBy ?? null) : null,
+          isRecurring: Boolean(n.repeat || recurringKey),
+          recurringKey: recurringKey ?? null,
+          hasReceipt: Boolean(n.receipt ?? n.receiptUrl),
+          receiptUrl: n.receiptUrl ?? "",
+          note: n.note ?? "",
+          spentAt: n.at,
+        },
+        { idempotencyKey: newId() },
+      )
+        .then(() => {
+          setOptimisticExpenses((prev) => prev.filter((e) => e.id !== id));
+          invalidateAll();
+        })
+        .catch((err) => {
+          setOptimisticExpenses((prev) => prev.filter((e) => e.id !== id));
+          toast.error("Could not save expense", {
+            description: errorMessage(err, "Check your connection and open shift status."),
+          });
+          invalidateAll();
+        });
+
+      return optimistic;
+    },
+    [invalidateAll, session?.member?.name],
+  );
+
+  const add = useCallback((n: NewExpense): Expense => createExpenseRemote(n), [createExpenseRemote]);
+
+  const attachReceipt = useCallback(
+    (id: string, url: string) => {
+      void apiPatch<{ expense: ServerExpenseDto }>("/api/expenses", {
+        id,
+        hasReceipt: true,
+        receiptUrl: url,
+      })
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not attach receipt", {
+            description: errorMessage(err, "Please try again."),
+          });
+        });
+    },
+    [invalidateAll],
+  );
+
+  const settle = useCallback(
+    (id: string, amount: number, pay: PayId) => {
+      void apiPost<{ expense: ServerExpenseDto }>(
+        `/api/expenses/${encodeURIComponent(id)}/pay`,
+        { amount: Math.round(amount), payMethod: pay },
+        { idempotencyKey: newId() },
+      )
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not record expense payment", {
+            description: errorMessage(err, "Check the remaining balance and shift status."),
+          });
+          invalidateAll();
+        });
+    },
+    [invalidateAll],
+  );
+
+  const settleMany = useCallback(
+    (ids: string[], amount: number, pay: PayId) => {
+      void (async () => {
+        let left = Math.round(amount);
+        for (const id of ids) {
+          if (left <= 0) break;
+          const exp = expensesRef.current.find((x) => x.id === id);
+          if (!exp) continue;
+          const part = Math.min(left, owedOf(exp));
+          if (part <= 0) continue;
+          try {
+            await apiPost<{ expense: ServerExpenseDto }>(
+              `/api/expenses/${encodeURIComponent(id)}/pay`,
+              { amount: part, payMethod: pay, note: "Vendor dues settlement" },
+              { idempotencyKey: newId() },
+            );
+            left -= part;
+          } catch (err) {
+            toast.error("Vendor payment interrupted", {
+              description: errorMessage(err, "Could not record remaining vendor dues."),
+            });
+            break;
+          }
+        }
+        invalidateAll();
+      })();
+    },
+    [invalidateAll],
+  );
+
   const update = useCallback(
     (id: string, n: NewExpense) => {
-      const part = n.paid !== undefined && n.paid < n.amount;
-      change((l) =>
-        l
-          .map((o) => (o.id !== id ? o : { ...o, ...n, by: o.by, receipt: n.receipt ?? (o.receipt || !!n.receiptUrl), receiptUrl: n.receiptUrl ?? o.receiptUrl, ...(part ? { payments: n.paid ? [{ at: n.at, amount: n.paid, pay: n.pay }] : [] } : { paid: undefined, dueBy: undefined, payments: undefined }) }))
-          .sort((a, b) => b.at - a.at),
-      );
+      void apiPatch<{ expense: ServerExpenseDto }>("/api/expenses", {
+        id,
+        title: n.what,
+        vendor: n.vendor || "Not given",
+        category: n.cat,
+        payMethod: n.pay,
+        dueBy: n.dueBy ?? null,
+        hasReceipt: n.receipt ?? Boolean(n.receiptUrl),
+        ...(n.receiptUrl !== undefined ? { receiptUrl: n.receiptUrl } : {}),
+        note: n.note ?? "",
+        spentAt: n.at,
+      })
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not update expense", {
+            description: errorMessage(err, "Please try again."),
+          });
+          invalidateAll();
+        });
     },
-    [change],
+    [invalidateAll],
   );
-  const remove = useCallback((id: string) => change((l) => l.filter((e) => e.id !== id)), [change]);
+
+  const remove = useCallback(
+    (id: string) => {
+      void apiDelete(`/api/expenses?id=${encodeURIComponent(id)}`)
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not delete expense", {
+            description: errorMessage(err, "Expenses paid from the cash drawer cannot be deleted."),
+          });
+          invalidateAll();
+        });
+    },
+    [invalidateAll],
+  );
 
   const payBill = useCallback(
     (id: string) => {
-      const b = seed().bills.find((x) => x.id === id);
+      const b = billsRef.current.find((x) => x.id === id);
       if (!b) return undefined;
-      setPaid((p) => [...p, id]);
-      return add({ at: Date.now(), what: b.what, vendor: b.who, cat: b.cat, branch: b.branch, pay: "bank", amount: b.amount, repeat: true, receipt: true, note: "Bill paid from the Upcoming expenses list" });
+      return createExpenseRemote(
+        {
+          at: Date.now(),
+          what: b.what,
+          vendor: b.who,
+          cat: b.cat,
+          branch: b.branch,
+          pay: "bank",
+          amount: b.amount,
+          repeat: true,
+          receipt: true,
+          note: "Bill paid from the Upcoming expenses list",
+        },
+        b.id,
+      );
     },
-    [add],
+    [createExpenseRemote],
   );
-
-  const requests = useMemo(() => (now ? seed().requests.filter((r) => !decided.includes(r.id)) : NO_REQUESTS), [now, decided]);
 
   const approve = useCallback(
     (id: string) => {
-      const r = seed().requests.find((x) => x.id === id);
+      const r = requestsRef.current.find((x) => x.id === id);
       if (!r) return undefined;
-      setDecided((d) => [...d, id]);
-      return add({ at: Date.now(), what: r.what, vendor: r.vendor, cat: r.cat, branch: r.branch, pay: r.pay, amount: r.amount, by: r.by, receipt: false, note: `Approved by ${CURRENT_USER}. ${r.note}` });
+      const preview: Expense = {
+        id: r.id,
+        at: r.at,
+        what: r.what,
+        vendor: r.vendor,
+        cat: r.cat,
+        branch: r.branch,
+        pay: r.pay,
+        amount: r.amount,
+        by: r.by,
+        receipt: false,
+        note: r.note,
+      };
+      void apiPost<{ expense: ServerExpenseDto }>(
+        `/api/expenses/${encodeURIComponent(id)}/decide`,
+        { decision: "approved", payNow: r.amount, payMethod: r.pay },
+        { idempotencyKey: newId() },
+      )
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not approve expense request", {
+            description: errorMessage(err, "Check if a shift is open for cash drawer payouts."),
+          });
+          invalidateAll();
+        });
+      return preview;
     },
-    [add],
+    [invalidateAll],
   );
-  const reject = useCallback((id: string) => setDecided((d) => (d.includes(id) ? d : [...d, id])), []);
-  const restore = useCallback((id: string) => setDecided((d) => d.filter((x) => x !== id)), []);
+
+  const reject = useCallback(
+    (id: string) => {
+      void apiPost<{ expense: ServerExpenseDto }>(
+        `/api/expenses/${encodeURIComponent(id)}/decide`,
+        { decision: "rejected" },
+        { idempotencyKey: newId() },
+      )
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not reject expense request", {
+            description: errorMessage(err, "Please try again."),
+          });
+          invalidateAll();
+        });
+    },
+    [invalidateAll],
+  );
+
+  const restore = useCallback(
+    (id: string) => {
+      void apiPost<{ expense: ServerExpenseDto }>(
+        `/api/expenses/${encodeURIComponent(id)}/decide`,
+        { decision: "pending" },
+        { idempotencyKey: newId() },
+      )
+        .then(() => invalidateAll())
+        .catch((err) => {
+          toast.error("Could not restore expense request", {
+            description: errorMessage(err, "Please try again."),
+          });
+          invalidateAll();
+        });
+    },
+    [invalidateAll],
+  );
 
   const vendors = useMemo(() => {
     const count = new Map<string, number>();
@@ -139,7 +483,41 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
     return [...count.entries()].sort((a, b) => b[1] - a[1]).map(([v]) => v);
   }, [expenses]);
 
-  const value = useMemo(() => ({ expenses, bills, add, attachReceipt, settle, settleMany, remove, update, payBill, requests, approve, reject, restore, vendors }), [expenses, bills, add, attachReceipt, settle, settleMany, remove, update, payBill, requests, approve, reject, restore, vendors]);
+  const value = useMemo(
+    () => ({
+      expenses,
+      bills,
+      add,
+      attachReceipt,
+      settle,
+      settleMany,
+      remove,
+      update,
+      payBill,
+      requests,
+      approve,
+      reject,
+      restore,
+      vendors,
+    }),
+    [
+      expenses,
+      bills,
+      add,
+      attachReceipt,
+      settle,
+      settleMany,
+      remove,
+      update,
+      payBill,
+      requests,
+      approve,
+      reject,
+      restore,
+      vendors,
+    ],
+  );
+
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
