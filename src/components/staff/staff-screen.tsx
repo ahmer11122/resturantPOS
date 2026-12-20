@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "@/lib/toast";
-import { Download, Pencil, Search, Trash2, UserPlus, UsersRound, X } from "lucide-react";
+import { ChevronDown, Download, FileSpreadsheet, FileText, Pencil, Search, Trash2, UserPlus, UsersRound, X } from "lucide-react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMediaQuery } from "@/hooks/use-mobile";
@@ -74,7 +75,7 @@ const TD = "px-4 text-center text-[14px] leading-5 whitespace-nowrap";
  */
 export function StaffScreen() {
   const { now: clockNow, branch } = useDashboard();
-  const { members, roles } = useStaff();
+  const { members, roles, canManageStaff } = useStaff();
   const { tables } = useTables();
   const bills = useAllBills();
   const sideBySide = useMediaQuery(SIDE_BY_SIDE);
@@ -207,6 +208,41 @@ export function StaffScreen() {
     toast.success("Team list downloaded", { description: `${rows.length} people, PINs left out.` });
   };
 
+  const exportPayrollXlsx = async () => {
+    try {
+      const res = await fetch("/api/staff/payroll?format=xlsx", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        let message = `Export failed (${res.status})`;
+        try {
+          const json = (await res.json()) as { error?: { message?: string } };
+          if (json?.error?.message) message = json.error.message;
+        } catch {
+          // keep fallback message
+        }
+        throw new Error(message);
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get("content-disposition") ?? "";
+      const fileMatch = /filename="([^"]+)"/.exec(disp);
+      const filename = fileMatch?.[1] ?? `payroll-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success("Payroll exported", { description: filename });
+    } catch (err) {
+      toast.error("Could not export payroll", {
+        description: err instanceof Error ? err.message : "Please try again.",
+      });
+    }
+  };
+
 
   const panel = (onClose?: () => void) =>
     panelRow && now !== null ? (
@@ -223,14 +259,36 @@ export function StaffScreen() {
             <button type="button" onClick={() => setAdding(true)} className="inline-flex h-11 items-center gap-2 rounded-full bg-[#ea580c] px-5 text-[14px] font-semibold text-white transition-colors hover:bg-[#c2410c]">
               <UserPlus className="size-4" /> Add member
             </button>
-            <button
-              type="button"
-              onClick={exportCsv}
-              disabled={!rows.length}
-              className="inline-flex h-11 items-center gap-2 rounded-full border border-[#e7e2dd] bg-white px-4 text-[14px] font-semibold transition-colors hover:bg-[#faf8f5] disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
-            >
-              <Download className="size-4" /> Export
-            </button>
+            {canManageStaff ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    disabled={!rows.length}
+                    className="inline-flex h-11 items-center gap-2 rounded-full border border-[#e7e2dd] bg-white px-4 text-[14px] font-semibold transition-colors hover:bg-[#faf8f5] disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+                  >
+                    <Download className="size-4" /> Export <ChevronDown className="size-3.5 opacity-60" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" sideOffset={8} className="w-52 rounded-2xl p-1.5">
+                  <DropdownMenuItem onSelect={() => void exportPayrollXlsx()} className="gap-2.5 rounded-xl px-3 py-2.5 text-[13.5px]">
+                    <FileSpreadsheet className="size-4 text-[#15803d]" /> Payroll (.xlsx)
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={exportCsv} className="gap-2.5 rounded-xl px-3 py-2.5 text-[13.5px]">
+                    <FileText className="size-4 text-muted-foreground" /> Team list (.csv)
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <button
+                type="button"
+                onClick={exportCsv}
+                disabled={!rows.length}
+                className="inline-flex h-11 items-center gap-2 rounded-full border border-[#e7e2dd] bg-white px-4 text-[14px] font-semibold transition-colors hover:bg-[#faf8f5] disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+              >
+                <Download className="size-4" /> Export
+              </button>
+            )}
           </div>
         </div>
 

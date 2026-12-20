@@ -47,11 +47,18 @@ export function PhotoPicker({ member: m }: { member: Member }) {
           const file = e.target.files?.[0];
           e.target.value = "";
           if (!file) return;
+          let dataUrl: string;
           try {
-            setPhoto(m.id, await squarePhoto(file));
-            toast.success(`${firstName(m.name)}'s photo updated`);
+            dataUrl = await squarePhoto(file);
           } catch {
             toast.error("That file could not be read as a picture");
+            return;
+          }
+          try {
+            await setPhoto(m.id, dataUrl);
+            toast.success(`${firstName(m.name)}'s photo updated`);
+          } catch {
+            // staff-store already surfaced the API error toast
           }
         }}
       />

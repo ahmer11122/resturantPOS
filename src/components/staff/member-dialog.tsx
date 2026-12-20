@@ -29,6 +29,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
+import { ApiClientError } from "@/lib/api-client";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -153,6 +154,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
   const [end, setEnd] = useState(member?.shift ? timeOf(member.shift.end) : PRESETS.day[1]);
   const [shiftTouched, setShiftTouched] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [saving, setSaving] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   // what the form started from, to count unsaved changes
   const [initial] = useState(() => ({ photo, name, phone, role, title, station, rate, working, start, end }));
@@ -186,9 +188,10 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
     setRole(r);
   };
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ok || !role || !d) return;
+    if (!ok || !role || !d || saving) return;
+    setSaving(true);
     const details = {
       name: name.trim().replace(/\s+/g, " "),
       phone: digits.length === 11 ? `${digits.slice(0, 4)} ${digits.slice(4)}` : phone.trim(),
@@ -200,17 +203,25 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
     };
     const today = member?.shift?.start ?? Date.now();
     const rostered = working ? shiftFrom(start, end, today) : undefined;
-    if (member) {
-      // an untouched shift keeps its exact times
-      update(member.id, shiftTouched ? { ...details, shift: rostered } : details);
-      toast.success(`Saved ${firstName(details.name)}'s details`);
-      onSaved?.(member);
-    } else {
-      const m = add({ ...details, shift: rostered });
-      toast.success(`${m.name} added to the team`, { description: `Employee ID ${m.empId} · POS PIN ${m.pin}. Tell ${firstName(m.name)} in person; it won't be shown again.` });
-      onSaved?.(m);
+    try {
+      if (member) {
+        // an untouched shift keeps its exact times
+        await update(member.id, shiftTouched ? { ...details, shift: rostered } : details);
+        toast.success(`Saved ${firstName(details.name)}'s details`);
+        onSaved?.(member);
+      } else {
+        const m = await add({ ...details, shift: rostered });
+        toast.success(`${m.name} added to the team`, { description: `Employee ID ${m.empId} · POS PIN ${m.pin}. Tell ${firstName(m.name)} in person; it won't be shown again.` });
+        onSaved?.(m);
+      }
+      onClose();
+    } catch (err) {
+      toast.error(member ? "Could not save employee" : "Could not add team member", {
+        description: err instanceof ApiClientError ? err.message : "Please try again.",
+      });
+    } finally {
+      setSaving(false);
     }
-    onClose();
   };
 
   const loadPhoto = async (f: File | undefined) => {
@@ -447,10 +458,10 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
               </button>
               <button
                 type="submit"
-                disabled={!ok || (!!member && !changes)}
+                disabled={!ok || saving || (!!member && !changes)}
                 className="inline-flex h-[42px] min-w-[116px] items-center justify-center gap-2 rounded-full bg-[#ea580c] whitespace-nowrap px-5 text-[14px] font-semibold text-white transition-colors hover:bg-[#c2410c] disabled:opacity-50"
               >
-                <Check className="size-4" /> {member ? "Save" : "Add member"}
+                <Check className="size-4" /> {saving ? "Saving…" : member ? "Save" : "Add member"}
               </button>
             </div>
           </div>

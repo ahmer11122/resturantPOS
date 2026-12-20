@@ -1,9 +1,22 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { useDashboard } from "@/components/dashboard/dashboard-context";
-import { onStorageKey, readJson, writeJson } from "@/lib/persist";
-import { DEMO_PIN, newPin, nextEmpId, seedMembers, SEED_ROLES, TEAM_OF_ROLE, type Member, type Perm, type Role, type RoleId } from "@/lib/staff-data";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { apiDelete, apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
+import { uploadResizedImage } from "@/lib/image-resize";
+import { refreshSession, useSession } from "@/lib/session";
+import { toast } from "@/lib/toast";
+import {
+  nextEmpId as computeNextEmpId,
+  SEED_ROLES,
+  TEAM_OF_ROLE,
+  type Member,
+  type PastDay,
+  type Perm,
+  type Role,
+  type RoleId,
+  type TeamId,
+} from "@/lib/staff-data";
 
 export interface NewMember {
   name: string;
@@ -17,217 +30,409 @@ export interface NewMember {
   shift?: Member["shift"];
 }
 
+interface ServerAttendancePunchDto {
+  id: string;
+  businessDate: string;
+  scheduledStart: number | null;
+  scheduledEnd: number | null;
+  clockIn: number | null;
+  clockOut: number | null;
+  breakStartedAt: number | null;
+  breakMins: number;
+  workedMins: number;
+  status: "scheduled" | "clocked_in" | "on_break" | "clocked_out" | "off";
+}
+
+interface ServerStaffMemberDto {
+  id: string;
+  branchId: string;
+  empId: string;
+  name: string;
+  title: string;
+  photoUrl: string;
+  role: RoleId;
+  workplaceStation: string;
+  kdsStation: "Kitchen" | "BBQ" | "Tandoor" | "Bar" | null;
+  team: TeamId;
+  hasPin: boolean;
+  pinLength: number;
+  active: boolean;
+  joinedAt: number;
+  todayPunch: ServerAttendancePunchDto | null;
+  pastPunches: ServerAttendancePunchDto[];
+  phone?: string;
+  hourlyRate?: number;
+  extraPerms?: Perm[];
+  revokedPerms?: Perm[];
+}
+
+interface ServerStaffListResponse {
+  branchId: string;
+  businessDate: string;
+  dayClosesAt: string;
+  paidBreaks: boolean;
+  canManageStaff: boolean;
+  roles: Role[];
+  staff: ServerStaffMemberDto[];
+  nextEmpId?: string;
+}
+
 interface StaffState {
   members: Member[];
   roles: Role[];
+  canManageStaff: boolean;
   roleOf: (id: RoleId) => Role | undefined;
-  clockIn: (id: string) => void;
-  startBreak: (id: string) => void;
-  endBreak: (id: string) => void;
-  clockOut: (id: string) => void;
-  /** gives the member a fresh PIN and returns it, so it can be told to them once */
-  resetPin: (id: string) => string;
-  /** the member chose their own PIN (Forgot PIN on the sign-in screen, after a manager approved it) */
-  setPin: (id: string, pin: string) => void;
-  setActive: (id: string, active: boolean) => void;
-  saveAccess: (id: string, access: { role: RoleId; extra: Perm[]; revoked: Perm[] }) => void;
-  setRolePerm: (role: RoleId, perm: Perm, on: boolean) => void;
-  /** the employee ID the system will give the next person added */
+  clockIn: (id: string) => Promise<void>;
+  startBreak: (id: string) => Promise<void>;
+  endBreak: (id: string) => Promise<void>;
+  clockOut: (id: string) => Promise<void>;
+  /** gives the member a fresh server-generated PIN and returns it once */
+  resetPin: (id: string) => Promise<string>;
+  /** sets a chosen PIN (pass currentPin for self-service change) */
+  setPin: (id: string, pin: string, currentPin?: string) => Promise<void>;
+  setActive: (id: string, active: boolean) => Promise<void>;
+  saveAccess: (id: string, access: { role: RoleId; extra: Perm[]; revoked: Perm[] }) => Promise<void>;
+  setRolePerm: (role: RoleId, perm: Perm, on: boolean) => Promise<void>;
+  /** the employee ID the server will give the next person added */
   nextId: string;
-  add: (m: NewMember) => Member;
-  update: (id: string, changes: Partial<NewMember>) => void;
-  setPhoto: (id: string, photo: string | undefined) => void;
-  /** takes the member off the team for good */
-  remove: (id: string) => void;
+  add: (m: NewMember) => Promise<Member>;
+  update: (id: string, changes: Partial<NewMember>) => Promise<void>;
+  setPhoto: (id: string, photo: string | undefined) => Promise<void>;
+  /** soft-deletes the member on the server */
+  remove: (id: string) => Promise<void>;
 }
 
 const Ctx = createContext<StaffState | null>(null);
-const MIN = 60_000;
-
-/* ---- kept in the browser (localStorage) until a backend stores it ----
-   Only what a manager decides is saved: who is on the team, their details, role, personal
-   permissions, PIN and active state, plus each role's permissions. Today's punches and the week's
-   timecards are not: they come from the live demo shift, so they never go stale overnight. */
-const KEY = "pos-staff";
-const DURABLE = ["id", "empId", "photo", "name", "phone", "title", "role", "station", "team", "rate", "joined", "pin", "active", "extra", "revoked"] as const;
-type Durable = Pick<Member, (typeof DURABLE)[number]>;
-interface Saved {
-  members: Durable[];
-  /** seeded people who were deleted */
-  removed: string[];
-  retired: Pick<Member, "empId">[];
-  roles: Role[];
-}
-/* Once per browser: PINs saved before every demo PIN became 1234 are switched to it, so the team can sign in.
-   PINs chosen after that (Forgot PIN, Staff › reset PIN) are kept. */
-const PIN_RESET_KEY = "pos-staff-pins-1234";
-function resetSavedPins() {
-  if (typeof window === "undefined" || readJson<boolean>(PIN_RESET_KEY)) return;
-  const s = readJson<Saved>(KEY);
-  if (s?.members) writeJson(KEY, { ...s, members: s.members.map((m) => ({ ...m, pin: DEMO_PIN })) });
-  writeJson(PIN_RESET_KEY, true);
-}
-
-const durable = (m: Member) => Object.fromEntries(DURABLE.map((k) => [k, m[k]])) as Durable;
-const saved = () => readJson<Saved>(KEY);
-
-/** The demo team with the saved changes laid over it; people added here join with an empty timecard. */
-function restore(team: Member[]): Member[] {
-  resetSavedPins();
-  const s = saved();
-  if (!s?.members) return team;
-  const byId = new Map(s.members.map((d) => [d.id, d]));
-  const kept = team.filter((m) => !s.removed?.includes(m.id)).map((m) => (byId.has(m.id) ? { ...m, ...byId.get(m.id)! } : m));
-  const added = s.members.filter((d) => !team.some((m) => m.id === d.id)).map((d): Member => ({ ...d, breakMins: 0, past: [] }));
-  return [...kept, ...added];
-}
-
-/* The demo team is placed around the moment the app first runs in the browser (never on the server,
-   where there is no "now" to place it around), once per page load. */
-let seeded: Member[] | null = null;
-let raw: Member[] | null = null;
-const seed = () => (seeded ??= restore((raw ??= seedMembers(Date.now()))));
 const NOBODY: Member[] = [];
+const DAY_MS = 86_400_000;
+
+function dateToUtcMs(dateStr: string): number {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+function diffDays(later: string, earlier: string): number {
+  return Math.round((dateToUtcMs(later) - dateToUtcMs(earlier)) / DAY_MS);
+}
+
+function minuteOfDay(epochMs: number): number {
+  const d = new Date(epochMs);
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+function toUiPast(punch: ServerAttendancePunchDto, businessDate: string): PastDay | null {
+  const ago = diffDays(businessDate, punch.businessDate);
+  if (ago <= 0) return null;
+  if (punch.clockIn === null) {
+    return { ago, breakMins: punch.breakMins, workedMins: 0 };
+  }
+  return {
+    ago,
+    in: minuteOfDay(punch.clockIn),
+    out: punch.clockOut !== null ? minuteOfDay(punch.clockOut) : undefined,
+    breakMins: punch.breakMins,
+    workedMins: punch.workedMins,
+  };
+}
+
+function toUiMember(dto: ServerStaffMemberDto, businessDate: string): Member {
+  const p = dto.todayPunch;
+  const past: PastDay[] = (dto.pastPunches ?? [])
+    .map((punch) => toUiPast(punch, businessDate))
+    .filter((d): d is PastDay => d !== null)
+    .sort((a, b) => a.ago - b.ago);
+
+  return {
+    id: dto.id,
+    empId: dto.empId,
+    photo: dto.photoUrl || undefined,
+    name: dto.name,
+    phone: dto.phone ?? "",
+    title: dto.title,
+    role: dto.role,
+    station: dto.workplaceStation,
+    team: dto.team,
+    rate: dto.hourlyRate ?? 0,
+    joined: new Date(dto.joinedAt).toLocaleDateString("en-GB", {
+      month: "short",
+      year: "numeric",
+    }),
+    // Never store or expose plaintext PINs in client state
+    pin: dto.hasPin ? "•".repeat(dto.pinLength || 4) : null,
+    active: dto.active,
+    extra: dto.extraPerms ?? [],
+    revoked: dto.revokedPerms ?? [],
+    shift:
+      p?.scheduledStart != null && p?.scheduledEnd != null
+        ? { start: p.scheduledStart, end: p.scheduledEnd }
+        : undefined,
+    in: p?.clockIn ?? undefined,
+    out: p?.clockOut ?? undefined,
+    breakAt: p?.breakStartedAt ?? undefined,
+    breakMins: p?.breakMins ?? 0,
+    past,
+  };
+}
+
+async function resolvePhotoUrl(photo: string | undefined): Promise<string> {
+  if (!photo) return "";
+  if (!photo.startsWith("data:image/")) return photo;
+  try {
+    return await uploadResizedImage(photo, { maxLongSide: 256, quality: 0.85 });
+  } catch {
+    return photo;
+  }
+}
 
 export function StaffProvider({ children }: { children: ReactNode }) {
-  const { now } = useDashboard();
-  // null until the first change; until then the team is the seed (empty on the server)
-  const [edited, setEdited] = useState<Member[] | null>(null);
-  const members = edited ?? (now ? seed() : NOBODY);
-  const setMembers = useCallback((fn: (l: Member[]) => Member[]) => setEdited((l) => fn(l ?? seed())), []);
-  // IDs of deleted people, so a number is never handed to someone else
-  const [retiredEdit, setRetiredEdit] = useState<Pick<Member, "empId">[] | null>(null);
-  const retired = retiredEdit ?? (now ? (saved()?.retired ?? []) : []);
-  const setRetired = useCallback((fn: (l: Pick<Member, "empId">[]) => Pick<Member, "empId">[]) => setRetiredEdit((l) => fn(l ?? saved()?.retired ?? [])), []);
-  const [rolesEdit, setRolesEdit] = useState<Role[] | null>(null);
-  // saved roles once in the browser; the defaults on the server, so both first renders match
-  const roles = rolesEdit ?? (now ? (saved()?.roles ?? SEED_ROLES) : SEED_ROLES);
-  const setRoles = useCallback((fn: (l: Role[]) => Role[]) => setRolesEdit((l) => fn(l ?? saved()?.roles ?? SEED_ROLES)), []);
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const enabled = Boolean(session && !session.locked);
+  const hasStaffPerm = Boolean(session?.perms?.includes("staff"));
+  const branchKey = session?.branchId ?? "default";
+  const memberKey = session?.memberId ?? "anon";
+  const scopeKey = hasStaffPerm ? "full" : "roster";
 
-  // save every change a manager makes (nothing is written until something is edited)
+  const staffQuery = useQuery({
+    queryKey: ["staff", branchKey, memberKey, scopeKey],
+    queryFn: () => apiGet<ServerStaffListResponse>("/api/staff"),
+    enabled,
+    staleTime: 30_000,
+  });
+
+  const serverData = staffQuery.data;
+  const members = useMemo(() => {
+    if (!serverData) return NOBODY;
+    return serverData.staff.map((dto) => toUiMember(dto, serverData.businessDate));
+  }, [serverData]);
+
+  const roles = useMemo(() => serverData?.roles ?? SEED_ROLES, [serverData]);
+  const canManageStaff = Boolean(serverData?.canManageStaff ?? hasStaffPerm);
+
+  const membersRef = useRef(members);
+  const rolesRef = useRef(roles);
+  const businessDateRef = useRef(serverData?.businessDate ?? "");
   useEffect(() => {
-    if (!edited && !rolesEdit && !retiredEdit) return;
-    const team = edited ?? seed();
-    writeJson(KEY, {
-      members: team.map(durable),
-      removed: (raw ?? []).filter((m) => !team.some((x) => x.id === m.id)).map((m) => m.id),
-      retired: retiredEdit ?? saved()?.retired ?? [],
-      roles: rolesEdit ?? saved()?.roles ?? SEED_ROLES,
-    } satisfies Saved);
-  }, [edited, rolesEdit, retiredEdit]);
+    membersRef.current = members;
+    rolesRef.current = roles;
+    businessDateRef.current = serverData?.businessDate ?? "";
+  }, [members, roles, serverData?.businessDate]);
 
-  // another tab changed the team: start again from what it saved
-  useEffect(
-    () =>
-      onStorageKey(KEY, () => {
-        seeded = raw ? restore(raw) : null;
-        setEdited(null);
-        setRolesEdit(null);
-        setRetiredEdit(null);
-      }),
-    [],
+  const invalidateStaff = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: ["staff"] });
+  }, [queryClient]);
+
+  const punch = useCallback(
+    async (id: string, action: "clock_in" | "break_start" | "break_end" | "clock_out") => {
+      await apiPost(`/api/staff/${encodeURIComponent(id)}/punch`, { action });
+      await invalidateStaff();
+    },
+    [invalidateStaff],
   );
 
-  const patch = useCallback((id: string, fn: (m: Member) => Partial<Member>) => setMembers((l) => l.map((m) => (m.id === id ? { ...m, ...fn(m) } : m))), [setMembers]);
-
-  const clockIn = useCallback((id: string) => patch(id, () => ({ in: Date.now(), out: undefined, breakAt: undefined, breakMins: 0 })), [patch]);
-  const startBreak = useCallback((id: string) => patch(id, () => ({ breakAt: Date.now() })), [patch]);
-  const endBreak = useCallback(
-    (id: string) => patch(id, (m) => ({ breakAt: undefined, breakMins: m.breakMins + (m.breakAt ? Math.round((Date.now() - m.breakAt) / MIN) : 0) })),
-    [patch],
-  );
-  const clockOut = useCallback(
-    (id: string) =>
-      patch(id, (m) => {
-        const now = Date.now();
-        return { out: now, breakAt: undefined, breakMins: m.breakMins + (m.breakAt ? Math.round((now - m.breakAt) / MIN) : 0) };
-      }),
-    [patch],
-  );
+  const clockIn = useCallback((id: string) => punch(id, "clock_in"), [punch]);
+  const startBreak = useCallback((id: string) => punch(id, "break_start"), [punch]);
+  const endBreak = useCallback((id: string) => punch(id, "break_end"), [punch]);
+  const clockOut = useCallback((id: string) => punch(id, "clock_out"), [punch]);
 
   const resetPin = useCallback(
-    (id: string) => {
-      const pin = newPin();
-      patch(id, () => ({ pin }));
-      return pin;
+    async (id: string): Promise<string> => {
+      const res = await apiPost<{ memberId: string; pin: string }>(
+        `/api/staff/${encodeURIComponent(id)}/reset-pin`,
+        {},
+      );
+      await invalidateStaff();
+      return res.pin;
     },
-    [patch],
+    [invalidateStaff],
   );
 
-  const setPin = useCallback((id: string, pin: string) => patch(id, () => ({ pin })), [patch]);
+  const setPin = useCallback(
+    async (id: string, pin: string, currentPin?: string): Promise<void> => {
+      await apiPost(`/api/staff/${encodeURIComponent(id)}/reset-pin`, {
+        pin,
+        ...(currentPin !== undefined ? { currentPin } : {}),
+      });
+      await invalidateStaff();
+    },
+    [invalidateStaff],
+  );
 
   const setActive = useCallback(
-    (id: string, active: boolean) =>
-      patch(id, (m) => {
-        // deactivating someone mid-shift clocks them out first
-        if (!active && m.in && !m.out) {
-          const now = Date.now();
-          return { active, out: now, breakAt: undefined, breakMins: m.breakMins + (m.breakAt ? Math.round((now - m.breakAt) / MIN) : 0) };
-        }
-        return { active };
-      }),
-    [patch],
+    async (id: string, active: boolean): Promise<void> => {
+      await apiPatch(`/api/staff/${encodeURIComponent(id)}`, { active });
+      await invalidateStaff();
+    },
+    [invalidateStaff],
   );
 
-  // a new role also moves the person into that role's team (kitchen, counter…)
-  const saveAccess = useCallback<StaffState["saveAccess"]>((id, access) => patch(id, (m) => (access.role !== m.role ? { ...access, team: TEAM_OF_ROLE[access.role] } : access)), [patch]);
+  const saveAccess = useCallback<StaffState["saveAccess"]>(
+    async (id, access) => {
+      await apiPatch(`/api/staff/${encodeURIComponent(id)}`, {
+        role: access.role,
+        extraPerms: access.extra,
+        revokedPerms: access.revoked,
+      });
+      await invalidateStaff();
+      if (id === session?.memberId) {
+        await refreshSession();
+      }
+    },
+    [invalidateStaff, session?.memberId],
+  );
 
   const setRolePerm = useCallback(
-    (role: RoleId, perm: Perm, on: boolean) =>
-      setRoles((l) => l.map((r) => (r.id === role ? { ...r, perms: on ? [...new Set([...r.perms, perm])] : r.perms.filter((p) => p !== perm) } : r))),
-    [setRoles],
+    async (role: RoleId, perm: Perm, on: boolean): Promise<void> => {
+      if (role === "manager") return;
+      const current = rolesRef.current.find((r) => r.id === role);
+      const existingPerms = current?.perms ?? [];
+      const nextPerms = on
+        ? [...new Set([...existingPerms, perm])]
+        : existingPerms.filter((p) => p !== perm);
+
+      await apiPatch("/api/settings", {
+        securityConfig: {
+          rolePerms: {
+            [role]: nextPerms,
+          },
+        },
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["settings"] }),
+        queryClient.invalidateQueries({ queryKey: ["staff"] }),
+        refreshSession(),
+      ]);
+    },
+    [queryClient],
   );
 
-  // numbers only ever go up: past the highest in the team and any that were deleted
-  const nextId = nextEmpId([...members, ...retired]);
+  const nextId = serverData?.nextEmpId ?? computeNextEmpId(members);
 
   const add = useCallback(
-    (n: NewMember) => {
-      const member: Member = {
-        ...n,
-        id: `S-${Date.now().toString(36)}`,
-        empId: nextId,
+    async (n: NewMember): Promise<Member> => {
+      const photoUrl = await resolvePhotoUrl(n.photo);
+      const created = await apiPost<{
+        member: ServerStaffMemberDto;
+        generatedPin: string;
+      }>("/api/staff", {
+        name: n.name,
+        phone: n.phone,
+        title: n.title,
+        role: n.role,
+        workplaceStation: n.station,
         team: TEAM_OF_ROLE[n.role],
-        joined: new Date().toLocaleDateString("en-GB", { month: "short", year: "numeric" }),
-        pin: newPin(),
-        active: true,
-        extra: [],
-        revoked: [],
-        breakMins: 0,
-        past: [],
+        hourlyRate: Math.round(n.rate),
+        photoUrl,
+        shift: n.shift ?? null,
+      });
+      await invalidateStaff();
+      const bDate = businessDateRef.current || new Date().toISOString().slice(0, 10);
+      return {
+        ...toUiMember(created.member, bDate),
+        // Expose generated PIN ONCE on this return value so MemberDialog toast shows it
+        pin: created.generatedPin,
       };
-      setMembers((l) => [...l, member]);
-      return member;
     },
-    [nextId, setMembers],
-  );
-
-  const remove = useCallback(
-    (id: string) => {
-      const gone = members.find((m) => m.id === id);
-      if (!gone) return;
-      setRetired((l) => [...l, { empId: gone.empId }]);
-      setMembers((l) => l.filter((m) => m.id !== id));
-    },
-    [members, setMembers, setRetired],
+    [invalidateStaff],
   );
 
   const update = useCallback(
-    (id: string, changes: Partial<NewMember>) =>
-      patch(id, (m) =>
-        // a new role brings its own team and access
-        changes.role && changes.role !== m.role ? { ...changes, team: TEAM_OF_ROLE[changes.role], extra: [], revoked: [] } : changes,
-      ),
-    [patch],
+    async (id: string, changes: Partial<NewMember>): Promise<void> => {
+      const existing = membersRef.current.find((m) => m.id === id);
+      const payload: Record<string, unknown> = {};
+
+      if (changes.name !== undefined) payload.name = changes.name;
+      if (changes.phone !== undefined) payload.phone = changes.phone;
+      if (changes.title !== undefined) payload.title = changes.title;
+      if (changes.role !== undefined) {
+        payload.role = changes.role;
+        if (existing && changes.role !== existing.role) {
+          payload.extraPerms = [];
+          payload.revokedPerms = [];
+        }
+      }
+      if (changes.station !== undefined) payload.workplaceStation = changes.station;
+      if (changes.rate !== undefined) payload.hourlyRate = Math.round(changes.rate);
+      if ("photo" in changes) {
+        payload.photoUrl = await resolvePhotoUrl(changes.photo);
+      }
+      if ("shift" in changes) {
+        payload.shift = changes.shift ?? null;
+      }
+
+      await apiPatch(`/api/staff/${encodeURIComponent(id)}`, payload);
+      await invalidateStaff();
+    },
+    [invalidateStaff],
   );
 
-  const setPhoto = useCallback((id: string, photo: string | undefined) => patch(id, () => ({ photo })), [patch]);
+  const setPhoto = useCallback(
+    async (id: string, photo: string | undefined): Promise<void> => {
+      try {
+        const photoUrl = await resolvePhotoUrl(photo);
+        await apiPatch(`/api/staff/${encodeURIComponent(id)}`, { photoUrl });
+        await invalidateStaff();
+      } catch (err) {
+        toast.error("Could not update photo", {
+          description: err instanceof ApiClientError ? err.message : "Please try again.",
+        });
+        throw err;
+      }
+    },
+    [invalidateStaff],
+  );
+
+  const remove = useCallback(
+    async (id: string): Promise<void> => {
+      await apiDelete(`/api/staff/${encodeURIComponent(id)}`);
+      await invalidateStaff();
+    },
+    [invalidateStaff],
+  );
 
   const roleOf = useCallback((id: RoleId) => roles.find((r) => r.id === id), [roles]);
 
   const value = useMemo(
-    () => ({ members, roles, roleOf, clockIn, startBreak, endBreak, clockOut, resetPin, setPin, setActive, saveAccess, setRolePerm, add, nextId, update, setPhoto, remove }),
-    [members, roles, roleOf, clockIn, startBreak, endBreak, clockOut, resetPin, setPin, setActive, saveAccess, setRolePerm, add, nextId, update, setPhoto, remove],
+    () => ({
+      members,
+      roles,
+      canManageStaff,
+      roleOf,
+      clockIn,
+      startBreak,
+      endBreak,
+      clockOut,
+      resetPin,
+      setPin,
+      setActive,
+      saveAccess,
+      setRolePerm,
+      add,
+      nextId,
+      update,
+      setPhoto,
+      remove,
+    }),
+    [
+      members,
+      roles,
+      canManageStaff,
+      roleOf,
+      clockIn,
+      startBreak,
+      endBreak,
+      clockOut,
+      resetPin,
+      setPin,
+      setActive,
+      saveAccess,
+      setRolePerm,
+      add,
+      nextId,
+      update,
+      setPhoto,
+      remove,
+    ],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

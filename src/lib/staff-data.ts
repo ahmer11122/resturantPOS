@@ -64,6 +64,10 @@ export interface PastDay {
   /** minutes after midnight; absent on a day off */
   in?: number;
   out?: number;
+  /** actual break minutes from server attendance records */
+  breakMins?: number;
+  /** server-computed worked minutes (respects paidBreaks setting) */
+  workedMins?: number;
 }
 
 export interface Member {
@@ -130,7 +134,12 @@ export function workedToday(m: Member, now: number) {
   return Math.max(0, Math.round((end - m.in) / MIN - m.breakMins - onBreak));
 }
 
-export const pastMins = (d: PastDay) => (d.in !== undefined && d.out !== undefined ? d.out - d.in - 30 : 0);
+export const pastMins = (d: PastDay) => {
+  if (d.workedMins !== undefined) return Math.max(0, d.workedMins);
+  if (d.in === undefined || d.out === undefined) return 0;
+  const span = d.out >= d.in ? d.out - d.in : d.out + 1440 - d.in;
+  return Math.max(0, span - (d.breakMins ?? 30));
+};
 
 /** Hours this week so far, today included. */
 export const weekMins = (m: Member, now: number) => m.past.reduce((a, d) => a + pastMins(d), 0) + workedToday(m, now);

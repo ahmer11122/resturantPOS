@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ArrowUpRight, Bike, ChefHat, ChevronRight, CookingPot, DoorOpen, HandPlatter, Lock, Phone, ShieldCheck, UserPlus, Wallet, type LucideIcon } from "lucide-react";
 import { toast } from "@/lib/toast";
+import { ApiClientError } from "@/lib/api-client";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useStaff } from "@/components/staff/staff-store";
 import { Access, PERM_ICON } from "@/components/staff/member-panel";
@@ -125,30 +126,50 @@ export function RolesGroups() {
 /* ------------------------------------------------------------ one role */
 
 function RoleEditor({ roleId }: { roleId: RoleId }) {
-  const { roles, members, roleOf, setRolePerm, saveAccess } = useStaff();
+  const { roles, members, roleOf, setRolePerm, saveAccess, canManageStaff } = useStaff();
   const { now } = useDashboard();
   const role = roleOf(roleId)!;
   const [tab, setTab] = useState<"perms" | "people">("people");
   const [person, setPerson] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const list = members.filter((m) => m.role === roleId);
   const others = members.filter((m) => m.role !== roleId && m.active);
-  const locked = roleId === "manager";
+  const locked = roleId === "manager" || !canManageStaff || busy;
   const team = TEAM_OF_ROLE[roleId];
 
   const picked = person ? members.find((m) => m.id === person) : undefined;
   if (picked) return <PersonView m={picked} now={now?.getTime() ?? 0} onBack={() => setPerson(null)} />;
 
-  const flip = (p: (typeof PERMS)[number], on: boolean) => {
-    setRolePerm(roleId, p.id, on);
-    toast.success(`${role.name}s ${on ? "can now" : "can no longer"} ${p.label.toLowerCase()}`, { description: list.length ? `Applies to ${people(list.length)} right away.` : undefined });
+  const flip = async (p: (typeof PERMS)[number], on: boolean) => {
+    if (!canManageStaff || busy) return;
+    setBusy(true);
+    try {
+      await setRolePerm(roleId, p.id, on);
+      toast.success(`${role.name}s ${on ? "can now" : "can no longer"} ${p.label.toLowerCase()}`, { description: list.length ? `Applies to ${people(list.length)} right away.` : undefined });
+    } catch (err) {
+      toast.error("Could not update role permission", {
+        description: err instanceof ApiClientError ? err.message : "Please try again.",
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const moveIn = (id: string) => {
+  const moveIn = async (id: string) => {
     const m = members.find((x) => x.id === id);
-    if (!m) return;
+    if (!m || !canManageStaff || busy) return;
     const from = roleOf(m.role)?.name;
-    saveAccess(m.id, { role: roleId, extra: [], revoked: [] });
-    toast.success(`${m.name} is now a ${role.name}`, { description: `Moved from ${from} · ${teamLabel(team)}` });
+    setBusy(true);
+    try {
+      await saveAccess(m.id, { role: roleId, extra: [], revoked: [] });
+      toast.success(`${m.name} is now a ${role.name}`, { description: `Moved from ${from} · ${teamLabel(team)}` });
+    } catch (err) {
+      toast.error("Could not change member role", {
+        description: err instanceof ApiClientError ? err.message : "Please try again.",
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -202,7 +223,11 @@ function RoleEditor({ roleId }: { roleId: RoleId }) {
           </ul>
           <p className={cn("mx-6 my-4 flex gap-2 rounded-xl bg-[#faf8f5] px-3.5 py-3 text-[12.5px] leading-[18px] dark:bg-white/[0.03]", MUTED)}>
             <Lock className="mt-0.5 size-3.5 shrink-0 text-[#ea580c]" />
-            {locked ? "Managers always keep every permission, so nobody gets locked out of the till." : `Changes apply to everyone in the ${role.name} role at once. To change one person only, open them under People.`}
+            {!canManageStaff
+              ? "Only team members with permission to manage staff can change role permissions."
+              : roleId === "manager"
+                ? "Managers always keep every permission, so nobody gets locked out of the till."
+                : `Changes apply to everyone in the ${role.name} role at once. To change one person only, open them under People.`}
           </p>
         </div>
       ) : (
@@ -238,7 +263,7 @@ function RoleEditor({ roleId }: { roleId: RoleId }) {
               <p className="mb-2 flex items-center gap-1.5 text-[12.5px] font-semibold">
                 <UserPlus className="size-3.5" /> Give someone the {role.name} role
               </p>
-              <Select value="" onValueChange={moveIn}>
+              <Select value="" onValueChange={(v) => void moveIn(v)} disabled={!canManageStaff || busy}>
                 <SelectTrigger className="h-10! w-full rounded-full px-4" aria-label={`Move someone into ${role.name}`}>
                   <SelectValue placeholder="Pick a person from another role" />
                 </SelectTrigger>
@@ -305,9 +330,13 @@ function PersonView({ m, now, onBack }: { m: Member; now: number; onBack: () => 
           <Detail
             k="Mobile"
             v={
-              <a href={`tel:${m.phone.replace(/\s/g, "")}`} className="inline-flex items-center gap-1 hover:underline">
-                <Phone className="size-3" /> {phoneText(m.phone)}
-              </a>
+              m.phone ? (
+                <a href={`tel:${m.phone.replace(/\s/g, "")}`} className="inline-flex items-center gap-1 hover:underline">
+                  <Phone className="size-3" /> {phoneText(m.phone)}
+                </a>
+              ) : (
+                <span className={MUTED}>Hidden</span>
+              )
             }
           />
           <Detail k="Status" v={m.active ? "Active" : "Deactivated"} />

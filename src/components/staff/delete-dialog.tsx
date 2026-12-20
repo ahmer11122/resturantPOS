@@ -9,6 +9,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { toast } from "@/lib/toast";
+import { ApiClientError } from "@/lib/api-client";
 import { firstName, type Member } from "@/lib/staff-data";
 import { useStaff } from "./staff-store";
 import { MemberAvatar } from "./staff-bits";
@@ -55,10 +56,16 @@ export function DeleteDialog({ member, onClose, onDeleted }: { member: Member; o
             <span className="flex-1">Leaving for a while? Keep everything.</span>
             <button
               type="button"
-              onClick={() => {
-                setActive(member.id, false);
-                toast.success(`${name} deactivated`, { description: `Their records are kept${clockedIn ? " and they are clocked out" : ""}. Reactivate them any time from their profile.` });
-                onClose();
+              onClick={async () => {
+                try {
+                  await setActive(member.id, false);
+                  toast.success(`${name} deactivated`, { description: `Their records are kept${clockedIn ? " and they are clocked out" : ""}. Reactivate them any time from their profile.` });
+                  onClose();
+                } catch (err) {
+                  toast.error("Could not deactivate member", {
+                    description: err instanceof ApiClientError ? err.message : "Please try again.",
+                  });
+                }
               }}
               className="inline-flex items-center gap-1 font-bold whitespace-nowrap text-[#c2410c] hover:underline hover:underline-offset-4 dark:text-[#fdba74]"
             >
@@ -71,10 +78,18 @@ export function DeleteDialog({ member, onClose, onDeleted }: { member: Member; o
           <Primitive.Cancel className={`${BTN} border border-[#e7e2dd] bg-white hover:bg-[#faf8f5] dark:border-white/10 dark:bg-transparent dark:hover:bg-white/[0.06]`}>Cancel</Primitive.Cancel>
           <Primitive.Action
             className={`${BTN} bg-[#dc2626] text-white hover:bg-[#b91c1c]`}
-            onClick={() => {
-              remove(member.id);
-              toast.success(`${member.name} deleted`);
-              onDeleted?.();
+            onClick={async (e) => {
+              e.preventDefault();
+              try {
+                await remove(member.id);
+                toast.success(`${member.name} deleted`);
+                onDeleted?.();
+                onClose();
+              } catch (err) {
+                toast.error("Could not delete member", {
+                  description: err instanceof ApiClientError ? err.message : "Please try again.",
+                });
+              }
             }}
           >
             <Trash2 className="size-4" /> Delete

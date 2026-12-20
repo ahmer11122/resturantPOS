@@ -14,6 +14,7 @@ import { effectivePerms, firstName, initials, type Member } from "@/lib/staff-da
 import { openStaffProfile } from "@/lib/staff-focus";
 import { useSettings } from "@/lib/use-settings";
 import { toast } from "@/lib/toast";
+import { ApiClientError } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 import pkg from "../../../package.json";
 
@@ -50,7 +51,7 @@ export function AccountMenu() {
     if (!me) return;
     // managers open it themselves; others need the drawer permission, and a manager's PIN when Settings asks for one
     const isManager = me.role === "manager";
-    const allowed = effectivePerms(me, roleOf(me.role)).has("drawer");
+    const allowed = session?.perms?.includes("drawer") ?? effectivePerms(me, roleOf(me.role)).has("drawer");
     const ok = await approveIf(!isManager && (settings.drawerNeedsPin || !allowed), "Approve opening the cash drawer", `No sale · asked by ${me.name}`);
     if (ok) toast("Cash drawer opened", { description: "No sale. Close it when you're done." });
   };
@@ -192,8 +193,10 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
   const { setPin: savePin } = useStaff();
   const [step, setStep] = useState<Step>(me.pin ? "current" : "new");
   const [pin, setPin] = useState("");
+  const [currentPin, setCurrentPin] = useState("");
   const [first, setFirst] = useState("");
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const length = step === "current" && me.pin ? me.pin.length : NEW_LENGTH;
 
@@ -203,18 +206,21 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
     /* eslint-disable react-hooks/set-state-in-effect */
     setStep(me.pin ? "current" : "new");
     setPin("");
+    setCurrentPin("");
     setFirst("");
     setError("");
+    setSaving(false);
     /* eslint-enable react-hooks/set-state-in-effect */
   }, [open, me.pin]);
 
-  const done = (value: string) => {
+  const done = async (value: string) => {
+    if (saving) return;
     if (step === "current") {
-      if (value !== me.pin) return fail("That isn't your current PIN. Try again.");
+      setCurrentPin(value);
       return next("new");
     }
     if (step === "new") {
-      if (value === me.pin) return fail("That's your PIN now. Choose a different one.");
+      if (currentPin && value === currentPin) return fail("That's your PIN now. Choose a different one.");
       setFirst(value);
       return next("again");
     }
@@ -223,9 +229,25 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
       setStep("new");
       return fail("The two PINs didn't match. Choose your new PIN again.");
     }
-    savePin(me.id, value);
-    toast.success(`New PIN saved for ${firstName(me.name)}`, { description: "Use it from now on to unlock the till." });
-    onClose();
+    setSaving(true);
+    try {
+      await savePin(me.id, value, currentPin || undefined);
+      toast.success(`New PIN saved for ${firstName(me.name)}`, { description: "Use it from now on to unlock the till." });
+      onClose();
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : "Could not save PIN. Try again.";
+      const code = err instanceof ApiClientError ? err.code : "";
+      if (code === "INVALID_CURRENT_PIN") {
+        setCurrentPin("");
+        setStep("current");
+      } else if (code === "PIN_UNCHANGED") {
+        setFirst("");
+        setStep("new");
+      }
+      fail(msg);
+    } finally {
+      setSaving(false);
+    }
   };
   const next = (s: Step) => {
     setStep(s);
@@ -238,10 +260,11 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
   };
 
   const enter = (value: string) => {
+    if (saving) return;
     const v = value.replace(/\D/g, "").slice(0, length);
     setPin(v);
     if (v) setError("");
-    if (v.length === length) done(v);
+    if (v.length === length) void done(v);
   };
   const type = (k: string) => k && enter(k === "⌫" ? pin.slice(0, -1) : pin + k);
 
@@ -284,7 +307,7 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
             <button
               key={i}
               type="button"
-              disabled={!k}
+              disabled={!k || saving}
               onClick={() => type(k)}
               aria-label={k === "⌫" ? "Delete last digit" : undefined}
               className="h-12 rounded-2xl text-[18px] font-semibold tabular-nums transition-colors enabled:bg-[#f6f6f7] enabled:hover:bg-[#ededf0] disabled:opacity-0 dark:enabled:bg-white/[0.06] dark:enabled:hover:bg-white/10"

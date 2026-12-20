@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { motion } from "motion/react";
 import { toast } from "@/lib/toast";
+import { ApiClientError } from "@/lib/api-client";
 import {
   Ban,
   BadgePercent,
@@ -95,6 +96,7 @@ const BOX = "rounded-2xl border border-[#ece8e4] dark:border-white/[0.08]";
 
 function Overview({ m, status, now, perf, tables }: { m: Member; status: MemberStatus; now: number; perf: Perf; tables: { no: string; billing: boolean }[] }) {
   const { clockIn, startBreak, endBreak, clockOut } = useStaff();
+  const [punching, setPunching] = useState(false);
   const worked = workedToday(m, now);
   const week = m.past.reduce((a, d) => a + pastMins(d), 0) + worked;
   const name = firstName(m.name);
@@ -119,9 +121,19 @@ function Overview({ m, status, now, perf, tables }: { m: Member; status: MemberS
             ]
           : null;
 
-  const act = (fn: (id: string) => void, msg: string) => () => {
-    fn(m.id);
-    toast.success(msg);
+  const act = (fn: (id: string) => Promise<void>, msg: string) => async () => {
+    if (punching) return;
+    setPunching(true);
+    try {
+      await fn(m.id);
+      toast.success(msg);
+    } catch (err) {
+      toast.error("Could not record punch", {
+        description: err instanceof ApiClientError ? err.message : "Please try again.",
+      });
+    } finally {
+      setPunching(false);
+    }
   };
 
   return (
@@ -199,27 +211,27 @@ function Overview({ m, status, now, perf, tables }: { m: Member; status: MemberS
                   <Phone className="size-4" /> Call {name}
                 </a>
               )}
-              <button type="button" className={DARK_BTN} onClick={act(clockIn, `${name} clocked in`)}>
+              <button type="button" disabled={punching} className={DARK_BTN} onClick={act(clockIn, `${name} clocked in`)}>
                 <LogIn className="size-4" /> Clock in
               </button>
             </>
           )}
           {status === "on" && (
             <>
-              <button type="button" className={OUTLINE_BTN} onClick={act(startBreak, `${name} is on a break`)}>
+              <button type="button" disabled={punching} className={OUTLINE_BTN} onClick={act(startBreak, `${name} is on a break`)}>
                 <Coffee className="size-4" /> Start break
               </button>
-              <button type="button" className={DARK_BTN} onClick={act(clockOut, `${name} clocked out`)}>
+              <button type="button" disabled={punching} className={DARK_BTN} onClick={act(clockOut, `${name} clocked out`)}>
                 <LogOut className="size-4" /> Clock out
               </button>
             </>
           )}
           {status === "break" && (
             <>
-              <button type="button" className={OUTLINE_BTN} onClick={act(endBreak, `${name} is back from break`)}>
+              <button type="button" disabled={punching} className={OUTLINE_BTN} onClick={act(endBreak, `${name} is back from break`)}>
                 <Play className="size-4" /> End break
               </button>
-              <button type="button" className={DARK_BTN} onClick={act(clockOut, `${name} clocked out`)}>
+              <button type="button" disabled={punching} className={DARK_BTN} onClick={act(clockOut, `${name} clocked out`)}>
                 <LogOut className="size-4" /> Clock out
               </button>
             </>
@@ -238,6 +250,7 @@ export function Access({ m }: { m: Member }) {
   const [extra, setExtra] = useState<Perm[]>(m.extra);
   const [revoked, setRevoked] = useState<Perm[]>(m.revoked);
   const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
   const roleDef = roleOf(role);
   const fromRole = new Set(roleDef?.perms ?? []);
   const perms = effectivePerms({ ...m, extra, revoked }, roleDef);
@@ -285,10 +298,19 @@ export function Access({ m }: { m: Member }) {
             <span className={cn("text-[14px] font-semibold", m.pin ? "tracking-[0.25em]" : "text-[#b45309] dark:text-[#fbbf24]")}>{m.pin ? "••••" : "Not set"}</span>
             <button
               type="button"
-              disabled={!m.active}
-              onClick={() => {
-                const pin = resetPin(m.id);
-                toast.success(`New PIN for ${name}: ${pin}`, { description: "Tell them in person. It won't be shown again." });
+              disabled={!m.active || busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const pin = await resetPin(m.id);
+                  toast.success(`New PIN for ${name}: ${pin}`, { description: "Tell them in person. It won't be shown again." });
+                } catch (err) {
+                  toast.error("Could not reset PIN", {
+                    description: err instanceof ApiClientError ? err.message : "Please try again.",
+                  });
+                } finally {
+                  setBusy(false);
+                }
               }}
               className="text-[13px] font-semibold text-[#ea580c] hover:text-[#c2410c] disabled:opacity-40 dark:text-[#fb923c]"
             >
@@ -341,10 +363,20 @@ export function Access({ m }: { m: Member }) {
         ) : (
           <button
             type="button"
+            disabled={busy}
             className={OUTLINE_BTN}
-            onClick={() => {
-              setActive(m.id, true);
-              toast.success(`${name} is active again`);
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await setActive(m.id, true);
+                toast.success(`${name} is active again`);
+              } catch (err) {
+                toast.error("Could not reactivate member", {
+                  description: err instanceof ApiClientError ? err.message : "Please try again.",
+                });
+              } finally {
+                setBusy(false);
+              }
             }}
           >
             <UserCheck className="size-4" /> Reactivate
@@ -353,10 +385,19 @@ export function Access({ m }: { m: Member }) {
         <button
           type="button"
           className={DARK_BTN}
-          disabled={!dirty}
-          onClick={() => {
-            saveAccess(m.id, { role, extra, revoked });
-            toast.success(`Saved ${name}'s access`);
+          disabled={!dirty || busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await saveAccess(m.id, { role, extra, revoked });
+              toast.success(`Saved ${name}'s access`);
+            } catch (err) {
+              toast.error("Could not save access", {
+                description: err instanceof ApiClientError ? err.message : "Please try again.",
+              });
+            } finally {
+              setBusy(false);
+            }
           }}
         >
           Save changes
@@ -384,9 +425,15 @@ export function DeactivateDialog({ member, open, onOpenChange }: { member: Membe
           <AlertDialogCancel className="rounded-full">Keep active</AlertDialogCancel>
           <AlertDialogAction
             className="rounded-full bg-[#dc2626] text-white hover:bg-[#b91c1c]"
-            onClick={() => {
-              setActive(member.id, false);
-              toast.success(`${name} deactivated`);
+            onClick={async () => {
+              try {
+                await setActive(member.id, false);
+                toast.success(`${name} deactivated`);
+              } catch (err) {
+                toast.error("Could not deactivate member", {
+                  description: err instanceof ApiClientError ? err.message : "Please try again.",
+                });
+              }
             }}
           >
             Deactivate

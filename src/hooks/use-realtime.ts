@@ -15,6 +15,7 @@ const RECONNECT_QUERY_KEYS = [
   ["settings"],
   ["stock"],
   ["qr"],
+  ["staff"],
 ] as const;
 
 /**
@@ -98,7 +99,10 @@ export function useRealtime(): { status: RealtimeStatus } {
         invalidate(["printers"]);
       });
       source.addEventListener("settings.updated", () => {
-        invalidate(["settings"]);
+        invalidate(["settings"], ["staff"]);
+      });
+      source.addEventListener("staff.updated", () => {
+        invalidate(["staff"]);
       });
       source.addEventListener("stock.updated", () => {
         invalidate(["stock"]);
