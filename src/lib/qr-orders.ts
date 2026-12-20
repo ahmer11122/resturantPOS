@@ -16,6 +16,8 @@ export interface QrConfig {
   mode: QrMode;
   sections: { id: string; label: string }[];
   menu: MenuItem[];
+  /** optional uploaded or custom photo URLs keyed by menu item id */
+  photos?: Record<string, string>;
   tables: { no: string; area: string; seats: number }[];
   waiters: string[];
   /** the till's order-number prefix, e.g. "SR-", so a guest's order reads like the bill the staff see */

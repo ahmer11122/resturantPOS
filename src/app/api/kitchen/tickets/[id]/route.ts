@@ -1,7 +1,9 @@
+import { eq } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { updateTicketSchema } from "@/lib/validators/kitchen";
 import { requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { orders } from "@/server/db/schema";
 import { publishPosEvent } from "@/server/events/bus";
 import { ok, parseJson, withHandler } from "@/server/http";
 import { updateKitchenTicketStatus } from "@/server/services/kitchen";
@@ -14,6 +16,11 @@ export const PATCH = withHandler(
     const input = await parseJson(req, updateTicketSchema);
 
     const ticket = updateKitchenTicketStatus(db, { auth, ticketId: id, input });
+    const orderRow = db
+      .select({ tableNo: orders.tableNo })
+      .from(orders)
+      .where(eq(orders.id, ticket.orderId))
+      .get();
 
     publishPosEvent(
       auth.branchId,
@@ -25,6 +32,7 @@ export const PATCH = withHandler(
         kind: ticket.kind,
         station: ticket.station,
         status: ticket.status,
+        tableNo: orderRow?.tableNo ?? null,
       },
       { station: ticket.station },
     );

@@ -10,7 +10,12 @@ export type PosEventType =
   | "table.updated"
   | "printer.updated"
   | "settings.updated"
-  | "stock.updated";
+  | "stock.updated"
+  | "qr.order.created"
+  | "qr.order.updated"
+  | "qr.request.created"
+  | "qr.request.updated"
+  | "qr.token.rotated";
 
 export interface PosEvent<T extends Record<string, unknown> = Record<string, unknown>> {
   id: number;
