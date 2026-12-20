@@ -1,6 +1,6 @@
 # Ready-to-Use Prompt Template for Smaller Coding Models (v6 — Final)
 
-Copy and paste this prompt for **each slice**, replacing `SLICE-01` with the next unchecked slice in `plan/00-MASTER-INDEX.md`:
+Copy and paste this prompt for **each slice**, replacing `SLICE-06` with the next unchecked slice in `plan/00-MASTER-INDEX.md`:
 
 ```text
 You are implementing SLICE-01 of the Restaurant POS backend plan (v6 — Final).
