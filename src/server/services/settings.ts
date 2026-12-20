@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { parseRolePerms, type RolePermsMap } from "@/lib/permissions";
+import { ALL_PERMS, ALL_ROLES, parsePermList, parseRolePerms, type RolePermsMap } from "@/lib/permissions";
 import type { OrderKind } from "@/lib/settings";
 import type { PatchBranchInput, PatchSettingsInput } from "@/lib/validators/settings";
 import type { PosDb } from "@/server/db";
@@ -146,13 +146,43 @@ export function patchBranchSettings(
 
     const existingSecurity = safeJsonObject(existing.securityConfigJson);
     const existingRolePerms = parseRolePerms(existing.securityConfigJson);
+    let nextRolePerms: RolePermsMap = existingRolePerms;
+    if (p.securityConfig?.rolePerms) {
+      const requestedManager = p.securityConfig.rolePerms.manager;
+      if (requestedManager !== undefined) {
+        const managerSet = new Set(parsePermList(requestedManager));
+        if (managerSet.size !== ALL_PERMS.length || !ALL_PERMS.every((perm) => managerSet.has(perm))) {
+          throw new ApiError(
+            400,
+            "MANAGER_ROLE_LOCKED",
+            "Managers must retain all permissions",
+          );
+        }
+      }
+      const merged: RolePermsMap = {
+        manager: [...ALL_PERMS],
+        cashier: [...existingRolePerms.cashier],
+        waiter: [...existingRolePerms.waiter],
+        host: [...existingRolePerms.host],
+        "kitchen-lead": [...existingRolePerms["kitchen-lead"]],
+        kitchen: [...existingRolePerms.kitchen],
+        rider: [...existingRolePerms.rider],
+      };
+      for (const role of ALL_ROLES) {
+        if (role === "manager") continue;
+        const incoming = p.securityConfig.rolePerms[role];
+        if (incoming !== undefined) {
+          merged[role] = parsePermList(incoming);
+        }
+      }
+      nextRolePerms = merged;
+    }
+
     const nextSecurity: Record<string, unknown> = p.securityConfig
       ? {
           ...existingSecurity,
           ...p.securityConfig,
-          rolePerms: p.securityConfig.rolePerms
-            ? { ...existingRolePerms, ...p.securityConfig.rolePerms }
-            : existingRolePerms,
+          rolePerms: nextRolePerms,
         }
       : { ...existingSecurity, rolePerms: existingRolePerms };
 
