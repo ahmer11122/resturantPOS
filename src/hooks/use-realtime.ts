@@ -16,6 +16,7 @@ const RECONNECT_QUERY_KEYS = [
   ["stock"],
   ["qr"],
   ["staff"],
+  ["reports", "overview"],
 ] as const;
 
 /**
@@ -75,22 +76,22 @@ export function useRealtime(): { status: RealtimeStatus } {
       };
 
       source.addEventListener("kitchen.ticket.created", () => {
-        invalidate(["kitchen", "tickets"], ["orders", "open"]);
+        invalidate(["kitchen", "tickets"], ["orders", "open"], ["reports", "overview"]);
       });
       source.addEventListener("kitchen.ticket.updated", () => {
-        invalidate(["kitchen", "tickets"]);
+        invalidate(["kitchen", "tickets"], ["reports", "overview"]);
       });
       source.addEventListener("order.created", () => {
-        invalidate(["orders", "open"], ["kitchen", "tickets"], ["tables"], ["bills"]);
+        invalidate(["orders", "open"], ["kitchen", "tickets"], ["tables"], ["bills"], ["reports", "overview"]);
       });
       source.addEventListener("order.updated", () => {
         invalidate(["orders", "open"], ["kitchen", "tickets"], ["bills"]);
       });
       source.addEventListener("order.paid", () => {
-        invalidate(["orders", "open"], ["bills"], ["tables"], ["shift", "current"], ["customers", "credit"]);
+        invalidate(["orders", "open"], ["bills"], ["tables"], ["shift", "current"], ["customers", "credit"], ["reports", "overview"]);
       });
       source.addEventListener("order.cancelled", () => {
-        invalidate(["orders", "open"], ["kitchen", "tickets"], ["bills"], ["tables"]);
+        invalidate(["orders", "open"], ["kitchen", "tickets"], ["bills"], ["tables"], ["reports", "overview"]);
       });
       source.addEventListener("table.updated", () => {
         invalidate(["tables"], ["orders", "open"]);

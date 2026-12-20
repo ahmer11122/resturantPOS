@@ -90,10 +90,6 @@ function formatUtcDate(epochMs: number): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
 }
 
-function addDaysStr(dateStr: string, delta: number): string {
-  return formatUtcDate(parseUtcDate(dateStr) + delta * DAY_MS);
-}
-
 function formatWhen(epochMs: number, dayClosesAt: string): { label: string; sub: string } {
   const bdate = getBusinessDate(epochMs, dayClosesAt, TIME_ZONE);
   const d = new Date(epochMs);

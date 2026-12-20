@@ -159,13 +159,22 @@ function StoryChart({ bars, fmt, curName, prevName }: { bars: Bar[]; fmt: Col["f
   const line = smooth(cur);
   // name every k-th point, so long names never run into each other
   const gap = n > 1 ? iw / (n - 1) : iw;
-  const every = Math.max(1, Math.ceil((Math.max(...bars.map((b) => b.label.length)) * 6.2 + 16) / Math.max(gap, 1)));
+  const maxLabelLen = n > 0 ? Math.max(1, ...bars.map((b) => b.label.length)) : 1;
+  const every = Math.max(1, Math.ceil((maxLabelLen * 6.2 + 16) / Math.max(gap, 1)));
   const pick = (clientX: number, el: Element) => {
     const x = clientX - el.getBoundingClientRect().left;
     setHover(n > 1 ? Math.max(0, Math.min(n - 1, Math.round(((x - PAD.l) / iw) * (n - 1)))) : 0);
   };
-  const a = bars[at];
+  const a = n > 0 ? bars[at] : undefined;
   const tipRight = X(at) < W - 210;
+
+  if (n === 0) {
+    return (
+      <div ref={ref} className="grid h-[230px] place-items-center text-[13px] text-muted-foreground">
+        No data in this date range.
+      </div>
+    );
+  }
 
   return (
     <div ref={ref} className="relative mt-2.5 h-[230px] touch-none select-none">
@@ -206,8 +215,8 @@ function StoryChart({ bars, fmt, curName, prevName }: { bars: Bar[]; fmt: Col["f
           {before && <path d={smooth(before)} fill="none" stroke="#a8a29e" strokeWidth="2" strokeDasharray="5 5" strokeLinecap="round" />}
           {n > 1 && <path d={`${line} L${cur[n - 1][0]},${base} L${cur[0][0]},${base} Z`} fill="url(#story-fill)" />}
           <path d={line} fill="none" stroke={OR} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-          {before && <circle cx={X(at)} cy={Y(a.p ?? 0)} r="4" fill="#a8a29e" className="stroke-white dark:stroke-card" strokeWidth="2" />}
-          <circle cx={X(at)} cy={Y(a.v)} r="4.5" fill={OR} className="stroke-white dark:stroke-card" strokeWidth="2.5" />
+          {a && before && <circle cx={X(at)} cy={Y(a.p ?? 0)} r="4" fill="#a8a29e" className="stroke-white dark:stroke-card" strokeWidth="2" />}
+          {a && <circle cx={X(at)} cy={Y(a.v)} r="4.5" fill={OR} className="stroke-white dark:stroke-card" strokeWidth="2.5" />}
         </svg>
       )}
       {W > 0 && a && (
@@ -292,6 +301,7 @@ export interface StoryReportProps {
 export function StoryReport({ def, result, range, prevRange, now, filter, metric, onMetric, group, onGroup, backTo, onBack, onDrill, onCsv, details }: StoryReportProps) {
   const tableRef = useRef<HTMLDivElement>(null);
   const dark = useIsDark();
+  const isLive = Boolean(result.live);
   const days = rangeKeys(range);
   const hasPrev = !!prevRange;
   const prevName = hasPrev ? (days.length === 7 ? "Week before" : days.length === 1 ? "Day before" : "Period before") : null;
@@ -365,21 +375,32 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
     .sort((a, z) => Math.abs(z.d) - Math.abs(a.d))
     .slice(0, 5);
 
-  /* the channel mix and the shifts, from the raw days */
+  /* the channel mix and the shifts, from the raw days (skipped on live SQL reports!) */
   const hourKey = `${keyOf(now)}T${now.getHours()}`;
   const filterId = filterKey(filter);
   const facts = useMemo(() => {
+    if (isLive) return null;
     const cur = collect(range, filter, now);
     const prev = prevRange ? total(collect(prevRange, filter, now)) : null;
     return { cur, t: total(cur), prev };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range.from, range.to, prevRange?.from, prevRange?.to, filterId, hourKey]);
-  const channels = CHANNELS.map((c) => ({
-    ...c,
-    net: facts.t.chNet[c.id] ?? 0,
-    orders: facts.t.chOrders[c.id] ?? 0,
-    d: facts.prev ? change(facts.t.chNet[c.id] ?? 0, facts.prev.chNet[c.id]) : null,
-  })).filter((c) => c.net > 0 || c.orders > 0);
+  }, [isLive, range.from, range.to, prevRange?.from, prevRange?.to, filterId, hourKey]);
+  const channels = isLive
+    ? (result.channels ?? []).map((c) => ({
+        ...c,
+        d: c.prevNet !== undefined && c.prevNet !== null ? change(c.net, c.prevNet) : null,
+      })).filter((c) => c.net > 0 || c.orders > 0)
+    : facts
+      ? CHANNELS.map((c) => ({
+          ...c,
+          net: facts.t.chNet[c.id] ?? 0,
+          orders: facts.t.chOrders[c.id] ?? 0,
+          d: facts.prev ? change(facts.t.chNet[c.id] ?? 0, facts.prev.chNet[c.id]) : null,
+        })).filter((c) => c.net > 0 || c.orders > 0)
+      : [];
+  const totalOrdersCount = isLive
+    ? channels.reduce((a, c) => a + c.orders, 0)
+    : (facts?.t.orders ?? 0);
   const chMax = Math.max(1, ...channels.map((c) => c.net));
   const chTotal = channels.reduce((a, c) => a + c.net, 0) || 1;
 
@@ -395,7 +416,9 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
           label: WEEKDAY[w],
           match: (k: string) => dateOf(k).getDay() === w,
         }));
-  const heat = DAYPARTS.map((p) => heatCols.map((c) => facts.cur.filter((d) => c.match(d.key)).reduce((a, d) => a + d.hourNet.slice(p.from, p.to).reduce((x, y) => x + y, 0), 0)));
+  const heat = facts
+    ? DAYPARTS.map((p) => heatCols.map((c) => facts.cur.filter((d) => c.match(d.key)).reduce((a, d) => a + d.hourNet.slice(p.from, p.to).reduce((x, y) => x + y, 0), 0)))
+    : DAYPARTS.map(() => heatCols.map(() => 0));
   const heatMax = Math.max(1, ...heat.flat());
   const shade = (n: number) => {
     const lvl = Math.min(4, Math.ceil((n / heatMax) * 4));
@@ -503,13 +526,14 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
     );
   };
 
-  /* the Top dishes podium sits beside the chart on sales and menu reports */
-  const dishes = def.category === "sales" || def.category === "menu";
+  /* the Top dishes podium sits beside the chart on demo sales and menu reports only */
+  const showDishes = !isLive && (def.category === "sales" || def.category === "menu");
   /* with no table under it, "At a glance" shares the last row with the Top dishes podium */
-  const withDishes = NO_TABLE.has(def.id) && !result.staffPanel && !result.paymentMix;
+  const showTable = isLive || !NO_TABLE.has(def.id);
+  const withDishes = !isLive && !showTable && !result.staffPanel && !result.paymentMix;
   const chartCard =
     chart && chartMetric ? (
-      <div className={cn(CARD, "flex min-w-0 flex-col px-5 py-[18px] print:break-inside-avoid", !dishes && "lg:col-span-2")}>
+      <div className={cn(CARD, "flex min-w-0 flex-col px-5 py-[18px] print:break-inside-avoid", !showDishes && "lg:col-span-2")}>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <h3 className="text-[15px] font-semibold tracking-[-0.01em]">{chart.title ?? `${chartMetric.label} by ${lower(result.firstCol)}`}</h3>
           <span className="flex-1" />
@@ -572,7 +596,7 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
         ))}
       </div>
 
-      {dishes && (
+      {showDishes && (
         <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_571px]">
           {chartCard}
           <TopDishes now={now} filter={filter} />
@@ -581,9 +605,9 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
 
       {/* ---------------- bento */}
       <div className="mt-4 grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
-        {!dishes && chartCard}
+        {!showDishes && chartCard}
 
-        {result.topProducts && (
+        {!isLive && result.topProducts && facts && (
           <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
             <TopProducts cur={facts.t.items} prev={facts.prev?.items ?? null} />
             {viewDetails("item-sales")}
@@ -596,7 +620,7 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
             {viewDetails("payment-methods")}
           </div>
         ) : (
-          <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid", dishes && "xl:col-span-2")}>
+          <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid", showDishes && "xl:col-span-2")}>
             <Head
               title={timeRows ? `${lowIsGood ? "Best" : "Busiest"} ${many}` : additive ? `Top ${many}` : `${many.charAt(0).toUpperCase()}${many.slice(1)}`}
               sub={`by ${lower(main.label)}`}
@@ -734,13 +758,13 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
             })()}
             {viewDetails(def.id)}
           </div>
-        ) : (
+        ) : (!isLive || result.channels) ? (
           <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
             <Head
               title="Where sales came from"
               right={
                 <span className="text-[12.5px] text-muted-foreground">
-                  {facts.t.orders.toLocaleString("en-PK", {
+                  {totalOrdersCount.toLocaleString("en-PK", {
                     maximumFractionDigits: 0,
                   })}{" "}
                   orders
@@ -774,10 +798,10 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
             )}
             {viewDetails("sales-by-type")}
           </div>
-        )}
+        ) : null}
 
-        {/* shifts */}
-        {chart && (
+        {/* shifts heatmap (demo reports only) */}
+        {!isLive && chart && (
           <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
             <Head title="When sales happen" right={<span className="text-[12.5px] text-muted-foreground">{busiest ? `Busiest: ${busiest.col} ${busiest.part}` : "Net sales per shift"}</span>} />
             <div
@@ -844,7 +868,7 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
           </div>
         )}
 
-        {result.staffPanel && (
+        {!isLive && result.staffPanel && facts && (
           <>
             <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] lg:col-span-2 print:break-inside-avoid")}>
               <StaffPanel cur={facts.t} />
@@ -869,9 +893,9 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
           </>
         )}
 
-        {/* the full table (Current stock leaves it out: its tiles and lists already say what is low or out) */}
-        {!NO_TABLE.has(def.id) && (
-          <div ref={tableRef} className={cn(CARD, "min-w-0 scroll-mt-4 px-5 pt-[18px] pb-2 lg:col-span-2", (!chart || dishes) && "xl:col-span-3")}>
+        {/* the full table (always shown on live SQL reports) */}
+        {showTable && (
+          <div ref={tableRef} className={cn(CARD, "min-w-0 scroll-mt-4 px-5 pt-[18px] pb-2 lg:col-span-2", (!chart || showDishes || isLive) && "xl:col-span-3")}>
             <Head
               title={`Every ${singular}`}
               sub={`${result.rows.length.toLocaleString("en-PK")} ${result.rows.length === 1 ? singular : many}${result.rows.some((r) => r.drill) ? " · click one to open it" : ""}`}

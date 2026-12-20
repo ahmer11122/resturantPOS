@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { Boxes, ChefHat, ChevronDown, ChevronRight, Clock3, IdCard, Landmark, Lock, ReceiptText, Search, ShieldAlert, Star, UsersRound, UtensilsCrossed, Wallet, X, type LucideIcon } from "lucide-react";
-import { canOpen, CATEGORIES, REPORTS, type CategoryId, type ViewerRole } from "@/lib/report-defs";
+import { canAccessReport, CATEGORIES, REPORTS, type CategoryId } from "@/lib/report-defs";
+import type { Perm } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
 
@@ -22,7 +23,7 @@ export const CATEGORY_ICON: Record<CategoryId, LucideIcon> = {
 const CADENCE: Record<string, string> = { "kpi-dashboard": "Daily", "sales-summary": "Daily", "z-report": "Daily", "x-report": "Each shift", "item-sales": "Weekly", "stock-levels": "Daily", "tax-summary": "Monthly", pnl: "Monthly" };
 
 /** The list of every report on the left: pinned ones first, then the catalogue by category. */
-export function ReportLibrary({ current, pins, onPick, nextEmail, role, className }: { current: string; pins: string[]; onPick: (id: string) => void; nextEmail: string | null; role: ViewerRole; className?: string }) {
+export function ReportLibrary({ current, pins, onPick, nextEmail, perms, className }: { current: string; pins: string[]; onPick: (id: string) => void; nextEmail: string | null; perms: readonly Perm[] | undefined; className?: string }) {
   const currentCat = REPORTS.find((r) => r.id === current)?.category ?? "sales";
   const [open, setOpen] = useState<Set<CategoryId>>(() => new Set([currentCat]));
   const [q, setQ] = useState("");
@@ -44,8 +45,12 @@ export function ReportLibrary({ current, pins, onPick, nextEmail, role, classNam
         )}
       >
         <span className="min-w-0 flex-1 truncate">{r.title}</span>
-        {(r.locked || !canOpen(role, r.category)) && <Lock className="size-3.5 shrink-0 text-[#c9c1ba]" aria-label="Not open to your role" />}
-        {r.isNew && <span className="rounded-full bg-[#ea580c] px-1.5 py-px text-[10.5px] font-semibold text-white">New</span>}
+        {(r.locked || !canAccessReport(perms, r.id)) && <Lock className="size-3.5 shrink-0 text-[#c9c1ba]" aria-label="Not open to your role" />}
+        {r.live ? (
+          <span className="size-1.5 shrink-0 rounded-full bg-[#22c55e]" title="Live SQL data" aria-label="Live" />
+        ) : (
+          <span className="rounded-full bg-[#f5f5f4] px-1.5 py-px text-[10px] font-semibold text-[#78716c] dark:bg-white/10 dark:text-white/55">Soon</span>
+        )}
       </button>
     );
   };

@@ -5,8 +5,9 @@ import { motion } from "motion/react";
 import { ArrowDownRight, ArrowUpRight, Bike, House, Store } from "lucide-react";
 import { useMenu } from "@/components/menu/menu-store";
 import { DishImage } from "@/components/terminal/dish-image";
-import { SALES, initials, onTheRoad, topDishesByRange, type SalesRange, type TopRange } from "@/lib/overview-data";
-import { fmt, mmss, pctChange, rs } from "@/lib/format";
+import { useOverviewReport, type OverviewSeries } from "@/hooks/use-reports-query";
+import { onTheRoad, initials, type SalesRange, type TopRange } from "@/lib/overview-data";
+import { fmt, mmss, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { ROUTE, START_AT, along, toPath } from "./overview-cards";
 import { PANEL, useOrderFlow } from "./order-pipeline";
@@ -125,46 +126,60 @@ export function niceStep(max: number) {
 
 export const axisK = (t: number) => (t === 0 ? "0" : t >= 1000 ? `${+(t / 1000).toFixed(1)}k` : String(t));
 
-/** Sales over time, switchable between today (by hour), this week (by day) and this month (by day). */
+/** Sales over time from live `/api/reports/overview`, switchable between today, week, and month. */
 export function SalesToday() {
   const [box, W] = useWidth<HTMLDivElement>();
   const [range, setRange] = useState<SalesRange>("day");
-  const S = SALES[range];
   const [hover, setHover] = useState<number | null>(null);
-  const lastIdx = S.now.reduce<number>((n, v, i) => (v != null ? i : n), 0);
-  const at = hover ?? lastIdx;
+  const overview = useOverviewReport();
 
-  const total = S.now.reduce<number>((a, v) => a + (v ?? 0), 0);
-  // like for like: whole earlier points, plus the share of the current point we're through
-  const before = S.before.slice(0, lastIdx).reduce((a, v) => a + v, 0) + S.before[lastIdx] * (range === "day" ? 1 : S.share);
-  const change = pctChange(total, before);
+  const emptySeries: OverviewSeries = {
+    title: range === "day" ? "Sales today" : range === "week" ? "Sales this week" : "Sales this month",
+    nowLabel: range === "day" ? "Today" : range === "week" ? "Last 7 days" : "Last 30 days",
+    beforeLabel: range === "day" ? "Last week" : range === "week" ? "Previous 7 days" : "Previous 30 days",
+    total: 0,
+    beforeTotal: 0,
+    changePct: 0,
+    points: [],
+  };
+  const S = overview.data?.series[range] ?? emptySeries;
+  const n = S.points.length;
+  const lastIdx = n ? S.points.reduce<number>((acc, p, i) => (p.now != null ? i : acc), 0) : 0;
+  const at = n ? Math.min(hover ?? lastIdx, n - 1) : 0;
+  const total = S.total;
+  const change = S.changePct;
 
-  const dataMax = Math.max(...S.before, ...S.now.map((v) => v ?? 0));
+  const dataMax = Math.max(
+    1000,
+    ...S.points.map((p) => p.before),
+    ...S.points.map((p) => p.now ?? 0),
+  );
   const step = niceStep(dataMax);
   const max = Math.ceil(dataMax / step) * step;
   const ticks = Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step);
-  const n = S.points.length;
   const iw = Math.max(0, W - PAD.l - PAD.r);
   const ih = H - PAD.t - PAD.b;
-  const X = (i: number) => PAD.l + (i * iw) / (n - 1);
+  const X = (i: number) => PAD.l + (n > 1 ? (i * iw) / (n - 1) : iw / 2);
   const Y = (v: number) => PAD.t + ih - (v / max) * ih;
-  const prev = S.before.map((v, i) => [X(i), Y(v)] as [number, number]);
-  const now = S.now.flatMap((v, i) => (v == null ? [] : [[X(i), Y(v)] as [number, number]]));
-  const nowLine = smooth(now);
+  const prev = S.points.map((p, i) => [X(i), Y(p.before)] as [number, number]);
+  const nowPts = S.points.flatMap((p, i) => (p.now == null ? [] : [[X(i), Y(p.now)] as [number, number]]));
+  const nowLine = smooth(nowPts);
   const base = PAD.t + ih;
 
   const pick = (clientX: number, el: Element) => {
+    if (n <= 1) return;
     const x = clientX - el.getBoundingClientRect().left;
     setHover(Math.max(0, Math.min(n - 1, Math.round(((x - PAD.l) / iw) * (n - 1)))));
   };
-  const tv = S.now[at];
+  const point = S.points[at];
+  const tv = point?.now ?? null;
   const tipRight = X(at) < W - 190;
   const vs =
     range === "day"
-      ? `vs last week by ${S.points[lastIdx]}`
+      ? `vs ${S.beforeLabel.toLowerCase()}`
       : range === "week"
-        ? `vs last week, up to ${S.points[lastIdx].split(" ")[0]}`
-        : `vs last month, up to ${S.points[lastIdx].split(" ").slice(1).join(" ")}`;
+        ? "vs previous 7 days"
+        : "vs previous 30 days";
 
   return (
     <section className={cn(PANEL, "flex min-w-0 flex-col px-[18px] pt-4 pb-3")} aria-label={S.title}>
@@ -207,7 +222,7 @@ export function SalesToday() {
       </div>
 
       <div ref={box} className="relative mt-2.5 h-[230px] touch-none select-none">
-        {W > 0 && (
+        {W > 0 && n > 0 && (
           <svg
             width={W}
             height={H}
@@ -231,35 +246,40 @@ export function SalesToday() {
                 </text>
               </g>
             ))}
-            {S.axis.map((l, i) =>
-              l ? (
+            {S.points.map((p, i) =>
+              p.axis ? (
                 <text key={i} x={X(i)} y={H - 6} textAnchor="middle" className={cn("text-[11px]", i === at ? "fill-[#1c1917] font-semibold dark:fill-white" : "fill-[#a8a29e]")}>
-                  {l}
+                  {p.axis}
                 </text>
               ) : null,
             )}
             <line x1={X(at)} x2={X(at)} y1={PAD.t} y2={base} className="stroke-[#d6d3d1] dark:stroke-white/20" />
             <path d={smooth(prev)} fill="none" stroke="#a8a29e" strokeWidth="2" strokeDasharray="5 5" strokeLinecap="round" />
-            <path d={`${nowLine} L${now[now.length - 1][0]},${base} L${now[0][0]},${base} Z`} fill="url(#sales-fill)" />
-            <path d={nowLine} fill="none" stroke="#ea580c" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-            <circle cx={X(at)} cy={Y(S.before[at])} r="4" fill="#a8a29e" className="stroke-white dark:stroke-card" strokeWidth="2" />
+            {nowPts.length > 1 && <path d={`${nowLine} L${nowPts[nowPts.length - 1][0]},${base} L${nowPts[0][0]},${base} Z`} fill="url(#sales-fill)" />}
+            {nowPts.length > 0 && <path d={nowLine} fill="none" stroke="#ea580c" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />}
+            {point && <circle cx={X(at)} cy={Y(point.before)} r="4" fill="#a8a29e" className="stroke-white dark:stroke-card" strokeWidth="2" />}
             {tv != null && <circle cx={X(at)} cy={Y(tv)} r="4.5" fill="#ea580c" className="stroke-white dark:stroke-card" strokeWidth="2.5" />}
           </svg>
         )}
-        {W > 0 && (
+        {W > 0 && point && (
           <div
             className="pointer-events-none absolute top-1 rounded-[10px] bg-[#1c1917] px-2.5 py-[7px] text-[11.5px] leading-[1.5] whitespace-nowrap text-white shadow-[0_8px_20px_-10px_rgba(0,0,0,0.4)] dark:bg-popover dark:text-popover-foreground dark:shadow-[0_12px_28px_-10px_rgba(0,0,0,0.7)] dark:ring-1 dark:ring-white/10"
             style={tipRight ? { left: X(at) + 12 } : { right: W - X(at) + 12 }}
           >
-            <b className="font-semibold">{S.points[at]}</b>
+            <b className="font-semibold">{point.label}</b>
             <span className="block">
               <span className="mr-1.5 inline-block size-2 rounded-[2px] bg-[#ea580c]" />
               {S.nowLabel} {tv != null ? rs(tv) : "—"}
             </span>
             <span className="block">
               <span className="mr-1.5 inline-block size-2 rounded-[2px] bg-[#a8a29e]" />
-              {S.beforePoints ? S.beforePoints[at] : S.beforeLabel} {rs(S.before[at])}
+              {S.beforeLabel} {rs(point.before)}
             </span>
+          </div>
+        )}
+        {n === 0 && (
+          <div className={cn("grid h-full place-items-center text-[13px]", MUTED)}>
+            {overview.isLoading ? "Loading sales..." : "No sales recorded yet."}
           </div>
         )}
       </div>
@@ -308,14 +328,22 @@ function Change({ value, className }: { value: number; className?: string }) {
   );
 }
 
-/** Top dishes as a podium: the best three side by side (#1 raised in the middle), then #4 and #5 as rows. */
+/** Top dishes from live `/api/reports/overview`: podium for top 3, rows for #4 and #5. */
 export function TopDishes() {
   const { items } = useMenu();
+  const overview = useOverviewReport();
   const [range, setRange] = useState<TopRange>("today");
   const r = RANGES.find((x) => x.id === range)!;
-  const rows = topDishesByRange[range].flatMap((d) => {
+  const rows = (overview.data?.topDishes[range] ?? []).map((d) => {
     const item = items.find((m) => m.id === d.id);
-    return item ? [{ ...d, item, revenue: d.sold * (item.variants?.[0]?.price ?? item.price) }] : [];
+    return {
+      id: d.id,
+      name: item?.name ?? d.name,
+      emoji: item?.emoji ?? d.emoji,
+      sold: d.sold,
+      revenue: d.revenue,
+      change: d.changePct,
+    };
   });
   const podium = [rows[1], rows[0], rows[2]].filter(Boolean);
   const rest = rows.slice(3);
@@ -346,68 +374,74 @@ export function TopDishes() {
         </div>
       </div>
 
-      {/* podium: 2 · 1 · 3 */}
-      <div className="mt-[18px] grid grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_minmax(0,1fr)] items-end gap-2.5">
-        {podium.map((d) => {
-          const rank = rows.indexOf(d) + 1;
-          const first = rank === 1;
-          return (
-            <motion.div
-              key={`${range}-${d.id}`}
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.3, delay: first ? 0 : 0.06 }}
-              className={cn(
-                "relative flex min-w-0 flex-col items-center rounded-2xl border px-2.5 text-center",
-                first
-                  ? "border-[#fbd5bd] bg-[linear-gradient(180deg,#fff4ec_0%,#ffffff_72%)] pt-[26px] pb-4 dark:border-[#ea580c]/30 dark:bg-[linear-gradient(180deg,rgba(234,88,12,0.14)_0%,transparent_72%)]"
-                  : "border-[#f0ece8] bg-[#faf8f6] pt-5 pb-3.5 dark:border-white/[0.07] dark:bg-white/[0.03]",
-              )}
-            >
-              <span
-                className={cn(
-                  "absolute top-2.5 left-2.5 rounded-full border px-[7px] py-px text-[11px] font-bold tabular-nums",
-                  first ? "border-[#ea580c] bg-[#ea580c] text-white" : "border-[#ebe7e3] bg-white text-[#78716c] dark:border-white/10 dark:bg-white/10 dark:text-white/70",
-                )}
-              >
-                {first ? "1st" : rank}
-              </span>
-              <DishImage
-                id={d.item.id}
-                emoji={d.item.emoji}
-                alt={d.item.name}
-                className={cn("shrink-0 rounded-full border-[3px] border-white shadow-[0_6px_14px_-6px_rgba(28,25,23,0.35)] dark:border-white/10", first ? "size-[84px]" : "size-16")}
-                emojiClass={first ? "text-3xl" : "text-2xl"}
-              />
-              <span className="mt-2.5 block max-w-full truncate text-[13px] font-semibold">{d.item.name}</span>
-              <b className={cn("mt-1.5 block leading-none font-semibold tracking-[-0.03em] tabular-nums", first ? "text-[28px]" : "text-[22px]")}>{fmt(d.sold)}</b>
-              <span className="mt-1 block max-w-full truncate text-[11px] text-[#a8a29e] dark:text-white/45">{first ? `plates · ${rs(d.revenue)}` : "plates"}</span>
-              <Change value={d.change} className="mt-2" />
-            </motion.div>
-          );
-        })}
-      </div>
+      {rows.length === 0 ? (
+        <div className={cn("grid flex-1 place-items-center py-14 text-center text-[13px]", MUTED)}>
+          {overview.isLoading ? "Loading top dishes..." : "No dishes sold in this period yet."}
+        </div>
+      ) : (
+        <>
+          <div className="mt-[18px] grid grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_minmax(0,1fr)] items-end gap-2.5">
+            {podium.map((d) => {
+              const rank = rows.indexOf(d) + 1;
+              const first = rank === 1;
+              return (
+                <motion.div
+                  key={`${range}-${d.id}`}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.3, delay: first ? 0 : 0.06 }}
+                  className={cn(
+                    "relative flex min-w-0 flex-col items-center rounded-2xl border px-2.5 text-center",
+                    first
+                      ? "border-[#fbd5bd] bg-[linear-gradient(180deg,#fff4ec_0%,#ffffff_72%)] pt-[26px] pb-4 dark:border-[#ea580c]/30 dark:bg-[linear-gradient(180deg,rgba(234,88,12,0.14)_0%,transparent_72%)]"
+                      : "border-[#f0ece8] bg-[#faf8f6] pt-5 pb-3.5 dark:border-white/[0.07] dark:bg-white/[0.03]",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "absolute top-2.5 left-2.5 rounded-full border px-[7px] py-px text-[11px] font-bold tabular-nums",
+                      first ? "border-[#ea580c] bg-[#ea580c] text-white" : "border-[#ebe7e3] bg-white text-[#78716c] dark:border-white/10 dark:bg-white/10 dark:text-white/70",
+                    )}
+                  >
+                    {first ? "1st" : rank}
+                  </span>
+                  <DishImage
+                    id={d.id}
+                    emoji={d.emoji}
+                    alt={d.name}
+                    className={cn("shrink-0 rounded-full border-[3px] border-white shadow-[0_6px_14px_-6px_rgba(28,25,23,0.35)] dark:border-white/10", first ? "size-[84px]" : "size-16")}
+                    emojiClass={first ? "text-3xl" : "text-2xl"}
+                  />
+                  <span className="mt-2.5 block max-w-full truncate text-[13px] font-semibold">{d.name}</span>
+                  <b className={cn("mt-1.5 block leading-none font-semibold tracking-[-0.03em] tabular-nums", first ? "text-[28px]" : "text-[22px]")}>{fmt(d.sold)}</b>
+                  <span className="mt-1 block max-w-full truncate text-[11px] text-[#a8a29e] dark:text-white/45">{first ? `plates · ${rs(d.revenue)}` : "plates"}</span>
+                  <Change value={d.change} className="mt-2" />
+                </motion.div>
+              );
+            })}
+          </div>
 
-      {/* the rest, as rows */}
-      <ol className="mt-auto pt-1" start={4}>
-        {rest.map((d, i) => (
-          <motion.li
-            key={`${range}-${d.id}`}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.1 + i * 0.04 }}
-            className="grid grid-cols-[18px_34px_minmax(0,1fr)_auto_auto] items-center gap-2.5 pt-3"
-          >
-            <span className="text-[12px] font-semibold text-[#a8a29e] tabular-nums">{i + 4}</span>
-            <DishImage id={d.item.id} emoji={d.item.emoji} alt={d.item.name} className="size-[34px] rounded-[10px]" emojiClass="text-lg" />
-            <span className="truncate text-[13px] font-semibold">{d.item.name}</span>
-            <Change value={d.change} />
-            <span className="min-w-[64px] text-right text-[13px] font-semibold tabular-nums">
-              {fmt(d.sold)} <span className="text-[11.5px] font-normal text-[#a8a29e]">sold</span>
-            </span>
-          </motion.li>
-        ))}
-      </ol>
+          <ol className="mt-auto pt-1" start={4}>
+            {rest.map((d, i) => (
+              <motion.li
+                key={`${range}-${d.id}`}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ delay: 0.1 + i * 0.04 }}
+                className="grid grid-cols-[18px_34px_minmax(0,1fr)_auto_auto] items-center gap-2.5 pt-3"
+              >
+                <span className="text-[12px] font-semibold text-[#a8a29e] tabular-nums">{i + 4}</span>
+                <DishImage id={d.id} emoji={d.emoji} alt={d.name} className="size-[34px] rounded-[10px]" emojiClass="text-lg" />
+                <span className="truncate text-[13px] font-semibold">{d.name}</span>
+                <Change value={d.change} />
+                <span className="min-w-[64px] text-right text-[13px] font-semibold tabular-nums">
+                  {fmt(d.sold)} <span className="text-[11.5px] font-normal text-[#a8a29e]">sold</span>
+                </span>
+              </motion.li>
+            ))}
+          </ol>
+        </>
+      )}
       <span className="sr-only">Change shown {r.vs}.</span>
     </section>
   );

@@ -1,30 +1,35 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
-  branches,
-  buildHistory,
-  incomingBills,
-  latestBills,
-  payments as basePayments,
-  today as baseToday,
-  type Bill,
-  type Branch,
-  type BranchId,
-  type DayPoint,
-} from "@/lib/pos-data";
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useOverviewReport } from "@/hooks/use-reports-query";
+import type { Bill, Branch, BranchId, DayPoint } from "@/lib/pos-data";
+import { useServerSettings } from "@/lib/use-settings";
+
+interface DashboardPaymentEntry {
+  method: string;
+  value: number;
+  color: string;
+}
 
 interface DashboardState {
   branch: Branch;
   setBranchId: (id: BranchId) => void;
-  /** scale a group-level money figure to the selected branch */
+  /** single-branch topology keeps scale factor at 1 */
   money: (n: number) => number;
-  /** scale a group-level count to the selected branch */
   count: (n: number) => number;
   sales: number;
   bills: number;
   hourly: number[];
-  payments: typeof basePayments;
+  payments: DashboardPaymentEntry[];
   history: DayPoint[];
   feed: Bill[];
   lastBillAt: number;
@@ -33,8 +38,9 @@ interface DashboardState {
 }
 
 const Ctx = createContext<DashboardState | null>(null);
-
-const LIVE_BILL_EVERY_MS = 25_000;
+const EMPTY_PAYMENTS: DashboardPaymentEntry[] = [];
+const EMPTY_FEED: Bill[] = [];
+const EMPTY_HOURLY: number[] = [];
 
 /* A shared 30-second clock. The server snapshot is null, so dates only render on the client
    and never cause a hydration mismatch. */
@@ -47,66 +53,85 @@ function subscribeClock(onChange: () => void) {
   return () => clearInterval(id);
 }
 function useClock() {
-  return useSyncExternalStore(subscribeClock, () => clockNow, () => null);
+  return useSyncExternalStore(
+    subscribeClock,
+    () => clockNow,
+    () => null,
+  );
 }
 
+/**
+ * Slimmed `<DashboardProvider>`:
+ * Zero fake 25-second `incomingBills` timer and zero simulated `buildHistory`/`baseToday` math.
+ * Reads live single-branch metadata from `/api/settings` and live totals/history from `/api/reports/overview`.
+ */
 export function DashboardProvider({ children }: { children: ReactNode }) {
-  const [branchId, setBranchId] = useState<BranchId>("all");
+  const queryClient = useQueryClient();
+  const serverSettings = useServerSettings();
+  const overview = useOverviewReport();
   const now = useClock();
-  const [sales, setSales] = useState(baseToday.sales);
-  const [bills, setBills] = useState(baseToday.bills);
-  const [hourly, setHourly] = useState(baseToday.hourly);
-  const [payments, setPayments] = useState(basePayments);
-  const [feed, setFeed] = useState<Bill[]>(latestBills);
+  const [branchId, setBranchId] = useState<BranchId>("all");
   const [lastBillAt, setLastBillAt] = useState(0);
 
-  /** Adds a paid bill to today's figures — used by the POS terminal and the demo feed. */
-  const recordSale = useCallback((src: Omit<Bill, "no" | "time">) => {
-    const time = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-    setFeed((f) => [{ ...src, no: f[0].no + 1, time }, ...f].slice(0, 8));
-    setSales((s) => s + src.amount);
-    setBills((b) => b + 1);
-    setHourly((h) => h.map((v, idx) => (idx === h.length - 1 ? v + src.amount : v)));
-    const method = src.pay === "Cash" ? "Cash" : src.pay === "Card" ? "Card" : src.pay === "Online" ? "Foodpanda" : "Wallet";
-    setPayments((p) => p.map((x) => (x.method === method ? { ...x, value: x.value + src.amount } : x)));
+  const serverBranch = serverSettings.data?.branch;
+  const branch = useMemo<Branch>(() => {
+    const id = (serverBranch?.id ?? (branchId === "all" ? "gulberg" : branchId)) as BranchId;
+    return {
+      id,
+      name: serverBranch?.name ?? "Gulberg",
+      meta: "Main branch",
+      share: 1,
+      avgMod: 1,
+    };
+  }, [serverBranch, branchId]);
+
+  const money = useCallback((n: number) => n, []);
+  const count = useCallback((n: number) => Math.max(0, Math.round(n)), []);
+
+  const recordSale = useCallback(() => {
     setLastBillAt(Date.now());
-  }, []);
+    void queryClient.invalidateQueries({ queryKey: ["reports"] });
+  }, [queryClient]);
 
-  // simulated live bills from other terminals so the dashboard visibly updates
-  useEffect(() => {
-    let i = 0;
-    const id = setInterval(() => recordSale(incomingBills[i++ % incomingBills.length]), LIVE_BILL_EVERY_MS);
-    return () => clearInterval(id);
-  }, [recordSale]);
+  const overviewData = overview.data;
+  const sales = overviewData?.today.netSales ?? 0;
+  const bills = overviewData?.today.orderCount ?? 0;
 
-  const branch = branches.find((b) => b.id === branchId) ?? branches[0];
-  const money = useCallback((n: number) => n * branch.share, [branch]);
-  const count = useCallback((n: number) => Math.max(0, Math.round((n * branch.share) / branch.avgMod)), [branch]);
+  const hourly = useMemo<number[]>(() => {
+    if (!overviewData) return EMPTY_HOURLY;
+    return overviewData.series.day.points.map((p) => p.now ?? 0);
+  }, [overviewData]);
 
-  // rebuilt once per calendar day (and when a live bill lands), not on every clock tick
-  const dayKey = now?.toDateString() ?? null;
-  const history = useMemo(() => {
-    if (!dayKey) return [];
-    const h = buildHistory(new Date(dayKey));
-    h[h.length - 1] = { ...h[h.length - 1], sales, bills };
-    return h;
-  }, [dayKey, sales, bills]);
+  const history = useMemo<DayPoint[]>(() => {
+    if (!overviewData?.history30d?.length) return [];
+    return overviewData.history30d.map((h) => {
+      const [y, m, d] = h.date.split("-").map(Number);
+      return {
+        date: new Date(y, m - 1, d),
+        sales: h.sales,
+        bills: h.bills,
+      };
+    });
+  }, [overviewData]);
 
-  const value: DashboardState = {
-    branch,
-    setBranchId,
-    money,
-    count,
-    sales,
-    bills,
-    hourly,
-    payments,
-    history,
-    feed,
-    lastBillAt,
-    now,
-    recordSale,
-  };
+  const value = useMemo<DashboardState>(
+    () => ({
+      branch,
+      setBranchId,
+      money,
+      count,
+      sales,
+      bills,
+      hourly,
+      payments: EMPTY_PAYMENTS,
+      history,
+      feed: EMPTY_FEED,
+      lastBillAt,
+      now,
+      recordSale,
+    }),
+    [branch, money, count, sales, bills, hourly, history, lastBillAt, now, recordSale],
+  );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
