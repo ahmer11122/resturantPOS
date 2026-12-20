@@ -1,12 +1,13 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api-client";
 import { hydrateFoodTypesFromServer } from "@/lib/custom-food-types";
 import { getCustomPhoto, setCustomPhoto } from "@/lib/custom-photos";
 import { menu as seed, type CategoryId, type DealPart, type MenuItem, type ModifierGroup, type Variant } from "@/lib/menu-data";
 import { costRatioOf, hydrateSectionsFromServer, type ServerMenuSectionSnapshot } from "@/lib/menu-sections";
+import { loadCachedMenuSnapshot, saveCachedMenuSnapshot } from "@/lib/offline/db";
 import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 
@@ -130,20 +131,37 @@ export function MenuProvider({ children }: { children: ReactNode }) {
     staleTime: 30_000,
   });
 
+  const [cachedMenu, setCachedMenu] = useState<ServerMenuResponse | null>(null);
+
   useEffect(() => {
-    if (!query.data) return;
-    hydrateSectionsFromServer(query.data.sections);
-    hydrateFoodTypesFromServer(query.data.foodTypes);
-    for (const s of query.data.items) {
+    let active = true;
+    void loadCachedMenuSnapshot<ServerMenuResponse>().then((snap) => {
+      if (active && snap) setCachedMenu(snap);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const effectiveData = query.data ?? cachedMenu;
+
+  useEffect(() => {
+    if (!effectiveData) return;
+    hydrateSectionsFromServer(effectiveData.sections);
+    hydrateFoodTypesFromServer(effectiveData.foodTypes);
+    for (const s of effectiveData.items) {
       if (s.imageUrl && s.imageUrl.startsWith("/api/uploads/")) {
         setCustomPhoto(s.id, s.imageUrl);
       }
     }
-  }, [query.data]);
+    if (query.data) {
+      void saveCachedMenuSnapshot(query.data);
+    }
+  }, [effectiveData, query.data]);
 
   const items = useMemo<MenuItem[]>(
-    () => (query.data ? query.data.items.map(fromServerItem) : SEED),
-    [query.data],
+    () => (effectiveData ? effectiveData.items.map(fromServerItem) : SEED),
+    [effectiveData],
   );
 
   const itemsRef = useRef(items);

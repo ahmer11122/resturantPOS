@@ -11,6 +11,7 @@ import { getSettings } from "@/lib/settings";
 import { ManagerApprovalHost } from "@/components/manager-approval";
 import { SettingsEffects } from "@/components/settings-effects";
 import { LoginGate } from "@/components/login/login-gate";
+import { OfflineBanner } from "@/components/shared/offline-banner";
 
 /** Screens that bring their own full-window chrome (the overview dashboard and the cashier terminal). */
 const FULL_SCREEN = ["/", "/pos"];
@@ -29,6 +30,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return (
       <>
         {children}
+        <OfflineBanner />
         <ManagerApprovalHost />
         <SettingsEffects />
         <LoginGate />
@@ -48,6 +50,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     <div className="min-h-svh bg-[#f5f4f2] md:pt-3 dark:bg-sidebar print:block print:min-h-0 print:p-0">
       {/* the side panels keep their action buttons bottom-right, so toasts go to the top */}
       <Toaster id={screenScope(pathname)} position="top-center" />
+      <OfflineBanner />
       <ManagerApprovalHost />
       <SettingsEffects />
       <LoginGate />

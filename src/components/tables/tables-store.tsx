@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api-client";
 import { tabTotal } from "@/lib/bills-data";
 import { clampSpot, findSpot } from "@/lib/floor-layout";
+import { loadCachedTablesSnapshot, saveCachedTablesSnapshot } from "@/lib/offline/db";
 import { areas as seedAreas, tables as seed, type Area, type AreaId, type DiningTable, type TableStatus } from "@/lib/pos-data";
 import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
@@ -154,11 +155,25 @@ export function TablesProvider({ children }: { children: ReactNode }) {
   const layoutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let active = true;
+    void loadCachedTablesSnapshot<ServerFloorResponse>().then((snap) => {
+      if (!active || !snap || query.data) return;
+      const mapped = mapServerTables(snap);
+      setLocalAreas(mapped.areas);
+      setLocalTables(mapped.tables);
+    });
+    return () => {
+      active = false;
+    };
+  }, [query.data]);
+
+  useEffect(() => {
     if (!query.data) return;
     const mapped = mapServerTables(query.data);
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setLocalAreas(mapped.areas);
     setLocalTables(mapped.tables);
+    void saveCachedTablesSnapshot(query.data);
   }, [query.data]);
 
   useEffect(() => {

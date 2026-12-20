@@ -1,8 +1,13 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { apiPatch, apiPost } from "@/lib/api-client";
+import { apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import { newId } from "@/lib/id";
+import {
+  enqueueOrderCreate,
+  enqueueOrderSendRound,
+  isLikelyNetworkError,
+} from "@/lib/offline/queue";
 import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
 import { toast } from "@/lib/toast";
 import { payWhenOf, usePos, type CartLine, type Order } from "./pos-store";
@@ -187,65 +192,130 @@ export function useOrderActions() {
     };
 
     if (!order.serverId) {
+      const clientOrderId = newId();
       const payloadLines = unsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
-      void apiPost<{
-        order: { id: string; billNo: number; lines: Array<{ id: string }> };
-        tickets: Array<{ id: string; ticketNo: string }>;
-        printWarnings?: string[];
-      }>(
-        "/api/orders",
-        {
-          id: newId(),
-          serviceType: order.type,
-          payWhen: payWhenOf(order),
-          tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
-          customerName: order.customer.name,
-          guests: order.guests,
-          deliveryPhone: order.customer.phone,
-          deliveryAddress: order.customer.address,
-          sendNow: true,
-          lines: payloadLines,
-        },
-        { idempotencyKey: idemKey },
-      )
-        .then((res) => {
-          dispatch({
-            type: "bindServer",
-            localNumber,
-            serverId: res.order.id,
-            billNo: res.order.billNo,
-            lineIds: unsentLines
-              .map((l, idx) => ({ key: l.key, serverLineId: res.order.lines[idx]?.id ?? "" }))
-              .filter((x) => x.serverLineId),
-          });
-          handlePrintWarnings(res.tickets ?? [], res.printWarnings);
-          void queryClient.invalidateQueries({ queryKey: ["tables"] });
-          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
-          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+      const createPayload = {
+        id: clientOrderId,
+        serviceType: order.type,
+        payWhen: payWhenOf(order),
+        tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+        customerName: order.customer.name,
+        guests: order.guests,
+        deliveryPhone: order.customer.phone,
+        deliveryAddress: order.customer.address,
+        sendNow: true,
+        lines: payloadLines,
+      };
+      const queueLabel = `${orderLabel(order)} · ${items.reduce((a, i) => a + i.qty, 0)} items`;
+
+      const queueCreateOffline = () => {
+        dispatch({
+          type: "bindServer",
+          localNumber,
+          serverId: clientOrderId,
+          billNo: localNumber,
+          lineIds: [],
+        });
+        void enqueueOrderCreate({
+          orderId: clientOrderId,
+          payload: createPayload,
+          idempotencyKey: idemKey,
+          label: queueLabel,
         })
-        .catch(() => {});
+          .then(() => {
+            toast.warning("Saved offline — Pending Sync", {
+              description: `${queueLabel} will sync automatically when connection returns.`,
+            });
+          })
+          .catch(() => {
+            toast.error("Could not queue order offline");
+          });
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        queueCreateOffline();
+      } else {
+        void apiPost<{
+          order: { id: string; billNo: number; lines: Array<{ id: string }> };
+          tickets: Array<{ id: string; ticketNo: string }>;
+          printWarnings?: string[];
+        }>("/api/orders", createPayload, { idempotencyKey: idemKey })
+          .then((res) => {
+            dispatch({
+              type: "bindServer",
+              localNumber,
+              serverId: res.order.id,
+              billNo: res.order.billNo,
+              lineIds: unsentLines
+                .map((l, idx) => ({ key: l.key, serverLineId: res.order.lines[idx]?.id ?? "" }))
+                .filter((x) => x.serverLineId),
+            });
+            handlePrintWarnings(res.tickets ?? [], res.printWarnings);
+            void queryClient.invalidateQueries({ queryKey: ["tables"] });
+            void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+            void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          })
+          .catch((err) => {
+            if (isLikelyNetworkError(err)) {
+              queueCreateOffline();
+            } else {
+              const msg = err instanceof ApiClientError ? err.message : "Could not send order to server";
+              toast.error("Order not saved on server", { description: msg });
+            }
+          });
+      }
     } else {
+      const serverOrderId = order.serverId;
       const lineIncrements = unsentLines
         .filter((l) => l.serverLineId)
         .map((l) => ({ lineId: l.serverLineId!, addQty: l.qty - l.sentQty }));
       const newLines = unsentLines
         .filter((l) => !l.serverLineId)
         .map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
-      void apiPost<{
-        tickets: Array<{ id: string; ticketNo: string }>;
-        printWarnings?: string[];
-      }>(
-        `/api/orders/${encodeURIComponent(order.serverId)}/send-round`,
-        { lines: newLines, lineIncrements },
-        { idempotencyKey: idemKey },
-      )
-        .then((res) => {
-          handlePrintWarnings(res.tickets ?? [], res.printWarnings);
-          void queryClient.invalidateQueries({ queryKey: ["tables"] });
-          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
-          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+      const roundPayload = { lines: newLines, lineIncrements };
+      const queueLabel = `Add round · ${orderLabel(order)} (${items.reduce((a, i) => a + i.qty, 0)} items)`;
+
+      const queueRoundOffline = () => {
+        void enqueueOrderSendRound({
+          orderId: serverOrderId,
+          payload: roundPayload,
+          idempotencyKey: idemKey,
+          label: queueLabel,
         })
-        .catch(() => {});
+          .then(() => {
+            toast.warning("Round queued offline — Pending Sync", {
+              description: `${queueLabel} will sync in order when connection returns.`,
+            });
+          })
+          .catch(() => {
+            toast.error("Could not queue round offline");
+          });
+      };
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        queueRoundOffline();
+      } else {
+        void apiPost<{
+          tickets: Array<{ id: string; ticketNo: string }>;
+          printWarnings?: string[];
+        }>(`/api/orders/${encodeURIComponent(serverOrderId)}/send-round`, roundPayload, {
+          idempotencyKey: idemKey,
+        })
+          .then((res) => {
+            handlePrintWarnings(res.tickets ?? [], res.printWarnings);
+            void queryClient.invalidateQueries({ queryKey: ["tables"] });
+            void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+            void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          })
+          .catch((err) => {
+            if (isLikelyNetworkError(err)) {
+              queueRoundOffline();
+            } else {
+              const msg = err instanceof ApiClientError ? err.message : "Could not send round to server";
+              toast.error("Kitchen round not saved on server", { description: msg });
+            }
+          });
+      }
     }
     }
 
