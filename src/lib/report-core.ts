@@ -103,6 +103,17 @@ export interface ReportResult {
   rows: Row[];
   total?: Row;
   note: string;
+  /** true when built from live SQLite tables (skips demo side cards and collect() in StoryReport) */
+  live?: boolean;
+  /** server-aggregated channel breakdown for live reports */
+  channels?: Array<{
+    id: string;
+    label: string;
+    color: string;
+    net: number;
+    orders: number;
+    prevNet?: number | null;
+  }>;
 }
 
 export type GroupBy = "hour" | "day" | "week" | "month" | "bill";
@@ -131,6 +142,8 @@ export interface ReportDef {
   /** reports laid out over time offer these groupings */
   groups?: GroupBy[];
   isNew?: boolean;
+  /** true for reports connected to live SQLite tables */
+  live?: boolean;
   /** not available yet: the reason */
   locked?: string;
   build?: (ctx: ReportCtx) => ReportResult;
