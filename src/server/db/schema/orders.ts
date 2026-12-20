@@ -302,6 +302,49 @@ export const customerCreditPayments = sqliteTable(
   (t) => [index("idx_customer_credit_payments_customer_created").on(t.customerId, t.createdAt)],
 );
 
+export const qrOrders = sqliteTable(
+  "qr_orders",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    orderNo: integer("order_no").notNull(),
+    tableNo: text("table_no").notNull(),
+    guests: integer("guests").notNull().default(2),
+    waiterName: text("waiter_name"),
+    guestName: text("guest_name").notNull().default(""),
+    note: text("note").notNull().default(""),
+    linesJson: text("lines_json").notNull().default("[]"),
+    total: integer("total").notNull().default(0),
+    status: text("status", { enum: ["waiting", "accepted", "declined"] })
+      .notNull()
+      .default("waiting"),
+    declineReason: text("decline_reason"),
+    linkedOrderId: text("linked_order_id").references(() => orders.id, { onDelete: "set null" }),
+    decidedById: text("decided_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    createdAt: integer("created_at").notNull(),
+    decidedAt: integer("decided_at"),
+  },
+  (t) => [index("idx_qr_orders_branch_table_created").on(t.branchId, t.tableNo, t.createdAt)],
+);
+
+export const qrRequests = sqliteTable(
+  "qr_requests",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    tableNo: text("table_no").notNull(),
+    kind: text("kind", { enum: ["waiter", "bill"] }).notNull(),
+    waiterName: text("waiter_name"),
+    done: integer("done").notNull().default(0),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("idx_qr_requests_branch_table_done").on(t.branchId, t.tableNo, t.done)],
+);
+
 export type OrderRow = typeof orders.$inferSelect;
 export type OrderLineRow = typeof orderLines.$inferSelect;
 export type KitchenTicketRow = typeof kitchenTickets.$inferSelect;
@@ -312,3 +355,5 @@ export type GiftVoucherRow = typeof giftVouchers.$inferSelect;
 export type OrderPaymentRow = typeof orderPayments.$inferSelect;
 export type OrderRefundRow = typeof orderRefunds.$inferSelect;
 export type CustomerCreditPaymentRow = typeof customerCreditPayments.$inferSelect;
+export type QrOrderRow = typeof qrOrders.$inferSelect;
+export type QrRequestRow = typeof qrRequests.$inferSelect;
