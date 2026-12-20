@@ -5,6 +5,7 @@
    Runs on the guest's own phone, outside the POS login, and talks only to `/api/qr/*`. */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { ArrowLeft, Bell, Check, ChevronDown, Minus, Plus, ReceiptText, Search, ShieldAlert, X } from "lucide-react";
 import type { MenuItem } from "@/lib/menu-data";
 import { DISH_PHOTO } from "@/lib/dish-media";
@@ -289,7 +290,8 @@ function readInitialQuery(): {
 }
 
 export function GuestApp() {
-  const [urlInfo] = useState(readInitialQuery);
+  const router = useRouter();
+  const [urlInfo, setUrlInfo] = useState(readInitialQuery);
   const preview = urlInfo.preview;
 
   const [config, setConfig] = useState<QrConfig | null>(null);
@@ -383,12 +385,56 @@ export function GuestApp() {
 
   // Initial load + 30s safety refresh for mobile wakeups
   useEffect(() => {
-    void refreshPublic();
+    let cancelled = false;
+    const url = buildPublicUrl();
+    const fetchNow = () => {
+      void guestFetch<PublicQrPayload>(url)
+        .then((data) => {
+          if (cancelled) return;
+          setConfig(data.config);
+          setVerifiedTable(data.table);
+          setTokenValid(data.tokenValid);
+          setTokenRevoked(false);
+          setFailed(false);
+          if (data.tokenValid) {
+            setOrders(data.orders);
+            setRequests(data.requests);
+            if (data.table) {
+              setSaved((prev) => {
+                if (prev.table === data.table!.no && prev.token === activeToken) return prev;
+                const next = { ...prev, table: data.table!.no, token: activeToken };
+                try {
+                  localStorage.setItem(KEY, JSON.stringify(next));
+                } catch {}
+                return next;
+              });
+            }
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (err instanceof GuestApiError && err.status === 403 && err.code === "INVALID_TABLE_TOKEN") {
+            setTokenValid(false);
+            setVerifiedTable(null);
+            setTokenRevoked(true);
+            if (!urlInfo.hasTokenParam) {
+              save({ token: undefined });
+            }
+          } else {
+            setFailed(true);
+          }
+        });
+    };
+
+    fetchNow();
     const id = setInterval(() => {
-      if (!tokenRevoked) void refreshPublic();
+      if (!tokenRevoked) fetchNow();
     }, 30_000);
-    return () => clearInterval(id);
-  }, [refreshPublic, tokenRevoked]);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [buildPublicUrl, activeToken, urlInfo.hasTokenParam, tokenRevoked, save]);
 
   // Table-scoped Guest SSE (`/api/qr/events`) for real-time order acceptance & kitchen progress
   useEffect(() => {
@@ -583,7 +629,10 @@ export function GuestApp() {
           <button
             type="button"
             onClick={() => {
-              window.location.href = "/m";
+              save({ token: undefined, table: undefined });
+              setUrlInfo({ preview: false, hasTokenParam: false });
+              setTokenRevoked(false);
+              router.replace("/m");
             }}
             className="mt-5 h-11 rounded-[12px] bg-[#231d19] px-5 text-[14px] font-medium text-white transition-transform duration-150 active:scale-[0.97]"
           >

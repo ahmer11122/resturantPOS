@@ -25,7 +25,6 @@ import {
   orders,
   qrOrders,
   qrRequests,
-  settings,
   staffMembers,
   type DiningTableRow,
   type KitchenTicketRow,

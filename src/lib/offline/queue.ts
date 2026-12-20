@@ -271,6 +271,7 @@ async function runFlush(db: PosOfflineDb, opts: FlushOutboxOptions): Promise<Flu
     }
 
     if (!opts.force && row.nextRetryAt > nowFn()) {
+      deferredOrderIds.add(row.orderId);
       continue;
     }
 
