@@ -1,22 +1,30 @@
 "use client";
 
-/* Restaurant › QR menu. One code for every table: guests scan it, pick their dishes, table and waiter and send the
-   order. This screen holds the code, the printed cards and the ordering switches; the orders themselves arrive on
-   the Waiter screen, where a waiter accepts them. */
+/* Restaurant › QR menu. Each table carries a stable revocable QR token (`dining_tables.qr_token`) so printed
+   stickers never break at midnight, yet lost or abused stickers can be rotated in one tap. */
 
-import { useEffect, useMemo, useState } from "react";
-import { Check, CircleAlert, Copy, ExternalLink, Printer, Smartphone } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, CircleAlert, Copy, ExternalLink, Printer, RotateCw, Smartphone } from "lucide-react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { ScreenHeading } from "@/components/screen-heading";
 import { Switch } from "@/components/ui/switch";
-import { useTables } from "@/components/tables/tables-store";
+import { useTables, type LiveTable } from "@/components/tables/tables-store";
 import { useSettings } from "@/lib/use-settings";
 import { rs } from "@/lib/format";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { QrCode } from "./qr-code";
 import { useQr } from "./qr-store";
-
 
 /* ------------------------------------------------------------------ printed cards */
 
@@ -39,17 +47,31 @@ function PrintCard({ name, link, table, area }: { name: string; link: string; ta
   );
 }
 
+type PrintTarget = "all" | "one" | { tableNo: string } | null;
+
 /* ------------------------------------------------------------------ screen */
 
 export function QrMenuScreen() {
-  const { orders, link, onWifi, status, prefs, setPrefs } = useQr();
+  const { orders, link, onWifi, status, prefs, setPrefs, rotateTableToken } = useQr();
   const [previewing, setPreviewing] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const { tables, areas } = useTables();
   const settings = useSettings();
-  const [printing, setPrinting] = useState<"all" | "one" | null>(null);
+  const [printing, setPrinting] = useState<PrintTarget>(null);
+  const [rotateTarget, setRotateTarget] = useState<LiveTable | null>(null);
+  const [rotating, setRotating] = useState(false);
   const name = settings.name || "Spice Route";
+
+  const tableUrl = useCallback(
+    (t: LiveTable) => {
+      if (!link) return "";
+      const params = new URLSearchParams({ t: t.no });
+      if (t.qrToken) params.set("token", t.qrToken);
+      return `${link}?${params.toString()}`;
+    },
+    [link],
+  );
 
   useEffect(() => {
     if (!printing) return;
@@ -79,26 +101,56 @@ export function QrMenuScreen() {
     toast.success(v ? "The code now opens your web address" : "The code opens this computer on the Wi-Fi again", { description: "Print the table cards again so they carry the new code." });
   };
 
-  const copy = async () => {
+  const copyLink = async (url: string, label = "Menu link") => {
     try {
-      await navigator.clipboard.writeText(link);
-      toast.success("Menu link copied", { description: link });
+      await navigator.clipboard.writeText(url);
+      toast.success(`${label} copied`, { description: url });
     } catch {
-      toast.error("Could not copy", { description: link });
+      toast.error("Could not copy", { description: url });
+    }
+  };
+
+  const confirmRotate = async () => {
+    if (!rotateTarget || rotating) return;
+    setRotating(true);
+    try {
+      const rotated = await rotateTableToken(rotateTarget.id ?? rotateTarget.no);
+      if (rotated) {
+        toast.success(`Table ${rotated.tableNo} QR token rotated`, {
+          description: "The old printed sticker is revoked immediately. Print a fresh card for this table.",
+          action: {
+            label: "Print card",
+            onClick: () => setPrinting({ tableNo: rotated.tableNo }),
+          },
+        });
+      }
+      setRotateTarget(null);
+    } finally {
+      setRotating(false);
     }
   };
 
   const banner =
     status === "offline"
-      ? { icon: CircleAlert, tone: "text-[#b91c1c]", title: "The menu server can't be reached", sub: "Guests can't send orders until this device is back online. Check the internet or restart the POS." }
+      ? { icon: CircleAlert, tone: "text-[#b91c1c]", title: "The menu server can't be reached", sub: "Guests can't send orders until this device is back online. Check the connection or restart the POS." }
       : !prefs.open
         ? { icon: CircleAlert, tone: "text-[#b45309]", title: "Ordering from phones is paused", sub: "Guests can still scan and see the menu. Turn ordering on to take orders again." }
         : {
             icon: Check,
             tone: "text-[#15803d]",
             title: "Orders from guests' phones arrive on this device",
-            sub: prefs.mode === "check" ? "Keep the POS open here. Each order shows on the Waiter screen, and the kitchen sees it once a waiter accepts." : "Keep the POS open here. Orders go straight to the kitchen, no one checks them first.",
+            sub: prefs.mode === "check" ? "Each order shows on the Waiter screen, and the kitchen sees it once a waiter accepts." : "Orders go straight to the kitchen automatically, firing KOTs with no waiter check.",
           };
+
+  const firstTable = tables[0];
+  const previewSrc = firstTable
+    ? `/m?preview=1&t=${encodeURIComponent(firstTable.no)}${firstTable.qrToken ? `&token=${encodeURIComponent(firstTable.qrToken)}` : ""}`
+    : "/m?preview=1";
+
+  const printSingleTable =
+    printing && typeof printing === "object"
+      ? tables.find((t) => t.no === printing.tableNo) ?? null
+      : null;
 
   return (
     <>
@@ -107,7 +159,7 @@ export function QrMenuScreen() {
           <ScreenHeading
             trail={[{ label: "Restaurant" }, { label: "QR menu" }]}
             title="QR menu"
-            description="One code for every table. Guests scan it, pick their dishes, table and waiter, and send the order."
+            description="Stable per-table QR stickers. Guests scan their table's card, pick dishes, and send orders directly to the POS."
           />
 
           {/* what this device is doing, and the two switches that change it */}
@@ -149,9 +201,8 @@ export function QrMenuScreen() {
           </div>
 
           <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
-            {/* ---------------- orders */}
+            {/* ---------------- stats & table QR token management */}
             <div className="min-w-0 space-y-6">
-
               <dl className="grid grid-cols-3 gap-4 border-t pt-4 text-[13px]">
                 <div>
                   <dt className="text-muted-foreground">Phone orders today</dt>
@@ -168,6 +219,62 @@ export function QrMenuScreen() {
                   </dd>
                 </div>
               </dl>
+
+              <section className="rounded-2xl border bg-card">
+                <div className="border-b px-5 py-4">
+                  <h2 className="text-[15px] font-semibold">Table QR codes</h2>
+                  <p className="mt-0.5 text-[13px] text-muted-foreground">
+                    Each printed table card carries a permanent token. If a sticker is lost or abused, rotate its token to revoke the old card immediately.
+                  </p>
+                </div>
+                <ul className="divide-y">
+                  {tables.map((t) => {
+                    const areaName = areas.find((a) => a.id === t.area)?.name ?? "";
+                    const tokenTail = t.qrToken ? `…${t.qrToken.slice(-6)}` : "—";
+                    const tUrl = tableUrl(t);
+                    return (
+                      <li key={t.no} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                        <div className="min-w-0">
+                          <p className="text-[14px] font-semibold">
+                            Table {t.no}
+                            {areaName && <span className="ml-2 font-normal text-muted-foreground">· {areaName}</span>}
+                          </p>
+                          <p className="mt-0.5 font-mono text-[11.5px] text-muted-foreground">
+                            Token {tokenTail} · {t.seats} seats
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!tUrl}
+                            onClick={() => void copyLink(tUrl, `Table ${t.no} link`)}
+                            aria-label={`Copy Table ${t.no} QR link`}
+                            className="flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] font-medium transition-transform duration-150 hover:bg-muted active:scale-[0.97] disabled:opacity-50"
+                          >
+                            <Copy className="size-3.5" /> Copy
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!tUrl}
+                            onClick={() => setPrinting({ tableNo: t.no })}
+                            aria-label={`Print Table ${t.no} QR card`}
+                            className="flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] font-medium transition-transform duration-150 hover:bg-muted active:scale-[0.97] disabled:opacity-50"
+                          >
+                            <Printer className="size-3.5" /> Card
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRotateTarget(t)}
+                            className="flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/5 px-2.5 text-[12.5px] font-medium text-amber-800 transition-transform duration-150 hover:bg-amber-500/15 active:scale-[0.97] dark:text-amber-300"
+                          >
+                            <RotateCw className="size-3.5" /> Rotate Table QR Token
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
             </div>
 
             {/* ---------------- the code */}
@@ -191,7 +298,7 @@ export function QrMenuScreen() {
                 <button type="button" disabled={!link} onClick={() => setPrinting("one")} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
                   <Printer className="size-4" /> One
                 </button>
-                <button type="button" disabled={!link} onClick={copy} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
+                <button type="button" disabled={!link} onClick={() => void copyLink(link)} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
                   <Copy className="size-4" /> Link
                 </button>
                 <a href={link ? `${link}` : undefined} target="_blank" rel="noreferrer" className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
@@ -256,12 +363,37 @@ export function QrMenuScreen() {
                 ) : (
                   <p className="mt-1 text-muted-foreground">Your website. It opens on any phone, on Wi-Fi or mobile data.</p>
                 )}
-                <p className="mt-3 text-muted-foreground">Each table&apos;s card opens the menu with that table already picked. Dishes, prices and sold-out items come from Menu, so the cards never need reprinting.</p>
+                <p className="mt-3 text-muted-foreground">Each table&apos;s card carries its own revocable token so printed stickers stay valid across days. Dishes, prices and sold-out items update live.</p>
               </div>
             </aside>
           </div>
         </div>
       </div>
+
+      {/* Rotate table token confirmation */}
+      <AlertDialog open={Boolean(rotateTarget)} onOpenChange={(o) => !o && setRotateTarget(null)}>
+        <AlertDialogContent className="rounded-2xl">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Rotate QR token for Table {rotateTarget?.no}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The previous printed QR sticker for Table {rotateTarget?.no} will be revoked immediately and any phone scanning it will be blocked. Print a fresh card for this table right after rotating.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={rotating}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={rotating}
+              onClick={(e) => {
+                e.preventDefault();
+                void confirmRotate();
+              }}
+              className="bg-brand text-brand-foreground hover:bg-[#c2410c]"
+            >
+              {rotating ? "Rotating…" : "Rotate token"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <Dialog open={previewing} onOpenChange={setPreviewing}>
         <DialogContent className="w-auto max-w-none gap-0 rounded-[28px] border-0 bg-transparent p-0 shadow-none sm:max-w-none" showCloseButton={false}>
@@ -270,11 +402,11 @@ export function QrMenuScreen() {
           <div className="flex flex-col items-center">
             <div className="rounded-[46px] bg-[#1d1a18] p-[9px] shadow-[0_30px_70px_-30px_rgba(0,0,0,0.6)]">
               <div className="relative h-[min(760px,calc(100svh-9rem))] w-[360px] overflow-hidden rounded-[38px] bg-white">
-                {previewing && <iframe title="Guest menu preview" src={`/m?preview=1&t=${tables[0]?.no ?? ""}`} className="size-full border-0" />}
+                {previewing && <iframe title="Guest menu preview" src={previewSrc} className="size-full border-0" />}
               </div>
             </div>
             <div className="mt-4 flex items-center gap-3 text-[13px] text-white">
-              <span>Table {tables[0]?.no} · preview, nothing is sent</span>
+              <span>Table {firstTable?.no} · preview, nothing is sent</span>
               <button type="button" onClick={() => setPreviewing(false)} className="h-9 rounded-xl bg-white px-4 font-medium text-[#1c1917]">
                 Close
               </button>
@@ -290,10 +422,25 @@ export function QrMenuScreen() {
             <div className="mx-auto w-[360px]">
               <PrintCard name={name} link={link} />
             </div>
+          ) : printSingleTable ? (
+            <div className="mx-auto w-[360px]">
+              <PrintCard
+                name={name}
+                link={tableUrl(printSingleTable)}
+                table={printSingleTable.no}
+                area={areas.find((a) => a.id === printSingleTable.area)?.name}
+              />
+            </div>
           ) : (
             <div className="grid grid-cols-2 gap-6">
               {tables.map((t) => (
-                <PrintCard key={t.no} name={name} link={`${link}?t=${t.no}`} table={t.no} area={areas.find((a) => a.id === t.area)?.name} />
+                <PrintCard
+                  key={t.no}
+                  name={name}
+                  link={tableUrl(t)}
+                  table={t.no}
+                  area={areas.find((a) => a.id === t.area)?.name}
+                />
               ))}
             </div>
           )}

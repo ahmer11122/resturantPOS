@@ -103,6 +103,21 @@ export function useRealtime(): { status: RealtimeStatus } {
       source.addEventListener("stock.updated", () => {
         invalidate(["stock"]);
       });
+      source.addEventListener("qr.order.created", () => {
+        invalidate(["qr"], ["kitchen", "tickets"], ["orders", "open"], ["tables"]);
+      });
+      source.addEventListener("qr.order.updated", () => {
+        invalidate(["qr"], ["kitchen", "tickets"], ["orders", "open"], ["tables"]);
+      });
+      source.addEventListener("qr.request.created", () => {
+        invalidate(["qr"]);
+      });
+      source.addEventListener("qr.request.updated", () => {
+        invalidate(["qr"]);
+      });
+      source.addEventListener("qr.token.rotated", () => {
+        invalidate(["tables"], ["qr"]);
+      });
 
       source.onerror = () => {
         if (disposed) return;

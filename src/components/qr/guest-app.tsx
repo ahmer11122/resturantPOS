@@ -1,14 +1,15 @@
 "use client";
 
-/* What a guest sees after scanning the QR code: the live menu, their order, their table and waiter, and then
-   the order's progress with "Call waiter" and "Ask for the bill". Runs on the guest's own phone, outside the POS
-   login, and talks only to /api/qr. */
+/* What a guest sees after scanning a table's QR card: the live menu, their order, their table and waiter,
+   and real-time order progress via table-scoped SSE (`/api/qr/events`) with "Call waiter" and "Ask for the bill".
+   Runs on the guest's own phone, outside the POS login, and talks only to `/api/qr/*`. */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Bell, Check, ChevronDown, Minus, Plus, ReceiptText, Search, X } from "lucide-react";
+import { ArrowLeft, Bell, Check, ChevronDown, Minus, Plus, ReceiptText, Search, ShieldAlert, X } from "lucide-react";
 import type { MenuItem } from "@/lib/menu-data";
 import { DISH_PHOTO } from "@/lib/dish-media";
 import { rs } from "@/lib/format";
+import { newId } from "@/lib/id";
 import { agoText, clockOf, orderId, priceOf, qrItemCount, type QrConfig, type QrOrder, type QrPick, type QrRequest } from "@/lib/qr-orders";
 import { cn } from "@/lib/utils";
 
@@ -23,11 +24,36 @@ interface CartPick extends QrPick {
 
 interface Saved {
   table?: string;
+  token?: string;
   waiter?: string;
   name?: string;
   guests?: number;
   cart?: CartPick[];
-  orders?: string[];
+}
+
+interface PublicQrPayload {
+  config: QrConfig;
+  table: { no: string; area: string; seats: number } | null;
+  tokenValid: boolean;
+  orders: QrOrder[];
+  requests: QrRequest[];
+}
+
+interface ApiEnvelope<T> {
+  ok: boolean;
+  data?: T;
+  error?: { code?: string; message?: string };
+}
+
+class GuestApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "GuestApiError";
+  }
 }
 
 const load = (): Saved => {
@@ -38,17 +64,42 @@ const load = (): Saved => {
   }
 };
 
-async function api<T>(body?: unknown, query = ""): Promise<T> {
-  const res = await fetch(`/api/qr${query}`, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store" });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? "Something went wrong. Please try again.");
-  return data as T;
+async function guestFetch<T>(
+  url: string,
+  opts: { method?: "GET" | "POST"; body?: unknown; idempotencyKey?: string } = {},
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  if (opts.idempotencyKey) headers["Idempotency-Key"] = opts.idempotencyKey;
+
+  const res = await fetch(url, {
+    method: opts.method ?? "GET",
+    cache: "no-store",
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+
+  let payload: ApiEnvelope<T> | null = null;
+  try {
+    payload = (await res.json()) as ApiEnvelope<T>;
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok || !payload?.ok) {
+    throw new GuestApiError(
+      res.status,
+      payload?.error?.code ?? "REQUEST_FAILED",
+      payload?.error?.message ?? "Something went wrong. Please try again.",
+    );
+  }
+  return payload.data as T;
 }
 
 const pickKey = (p: QrPick) => [p.itemId, p.variantId ?? "", [...p.modifierIds].sort().join("+"), p.note ?? ""].join("|");
 
-function Photo({ item, className }: { item: MenuItem; className?: string }) {
-  const src = DISH_PHOTO[item.id];
+function Photo({ item, photos, className }: { item: MenuItem; photos?: Record<string, string>; className?: string }) {
+  const src = photos?.[item.id] || DISH_PHOTO[item.id];
   return src ? (
     // eslint-disable-next-line @next/next/no-img-element
     <img src={src} alt="" loading="lazy" className={cn("object-cover", className)} />
@@ -64,7 +115,17 @@ const needsChoice = (m: MenuItem) => !!(m.variants?.length || m.modifiers?.lengt
 
 /* ------------------------------------------------------------------ dish sheet */
 
-function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => void; onAdd: (p: QrPick) => void }) {
+function DishSheet({
+  item,
+  photos,
+  onClose,
+  onAdd,
+}: {
+  item: MenuItem;
+  photos?: Record<string, string>;
+  onClose: () => void;
+  onAdd: (p: QrPick) => void;
+}) {
   const [variantId, setVariant] = useState(item.variants?.[0]?.id);
   const [mods, setMods] = useState<string[]>(() => (item.modifiers ?? []).flatMap((g) => (g.type === "single" && g.required ? [g.options[0].id] : [])));
   const [qty, setQty] = useState(1);
@@ -82,7 +143,7 @@ function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => vo
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40" onClick={onClose}>
       <div className="flex max-h-[92svh] w-full max-w-[480px] flex-col overflow-hidden rounded-t-[22px] bg-white" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={item.name}>
         <div className="relative shrink-0">
-          <Photo item={item} className="h-[220px] w-full text-[64px]" />
+          <Photo item={item} photos={photos} className="h-[220px] w-full text-[64px]" />
           <button type="button" onClick={onClose} aria-label="Close" className="absolute right-3 top-3 grid size-9 place-items-center rounded-full bg-white text-[#231d19]">
             <X className="size-[18px]" />
           </button>
@@ -188,29 +249,6 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 const SELECT =
   "h-12 w-full appearance-none rounded-[12px] border border-[#e7e1da] bg-white pl-3.5 pr-10 text-[15px] text-[#231d19] outline-none focus:border-[#231d19]";
 
-function TableSelect({ config, value, onChange, id }: { config: QrConfig; value: string; onChange: (v: string) => void; id?: string }) {
-  const areas = [...new Set(config.tables.map((t) => t.area))];
-  return (
-    <div className="relative">
-      <select id={id} value={value} onChange={(e) => onChange(e.target.value)} className={SELECT}>
-        <option value="">Choose your table</option>
-        {areas.map((a) => (
-          <optgroup key={a} label={a || "Tables"}>
-            {config.tables
-              .filter((t) => t.area === a)
-              .map((t) => (
-                <option key={t.no} value={t.no}>
-                  {t.no} · {a}
-                </option>
-              ))}
-          </optgroup>
-        ))}
-      </select>
-      <ChevronDown className="pointer-events-none absolute right-3.5 top-1/2 size-4 -translate-y-1/2 text-[#8a7f76]" />
-    </div>
-  );
-}
-
 function Stepper({ value, onChange, min = 1, max = 30, label }: { value: number; onChange: (v: number) => void; min?: number; max?: number; label: string }) {
   return (
     <div className="flex h-9 items-center rounded-[10px] border border-[#e7e1da]" role="group" aria-label={label}>
@@ -229,18 +267,50 @@ function Stepper({ value, onChange, min = 1, max = 30, label }: { value: number;
 
 type View = "menu" | "cart" | "status";
 
+function readInitialQuery(): {
+  preview: boolean;
+  urlTable?: string;
+  urlToken?: string;
+  hasTokenParam: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { preview: false, hasTokenParam: false };
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const rawTable = (sp.get("table") ?? sp.get("t"))?.trim();
+  const hasTokenParam = sp.has("token");
+  const rawToken = sp.get("token")?.trim();
+  return {
+    preview: sp.has("preview"),
+    urlTable: rawTable ? rawTable.toUpperCase() : undefined,
+    urlToken: rawToken || undefined,
+    hasTokenParam,
+  };
+}
+
 export function GuestApp() {
+  const [urlInfo] = useState(readInitialQuery);
+  const preview = urlInfo.preview;
+
   const [config, setConfig] = useState<QrConfig | null>(null);
+  const [verifiedTable, setVerifiedTable] = useState<{ no: string; area: string; seats: number } | null>(null);
+  const [tokenValid, setTokenValid] = useState(false);
+  const [tokenRevoked, setTokenRevoked] = useState(false);
   const [failed, setFailed] = useState(false);
-  // saved guest details, and the table from the card's link (the server render has neither; nothing shows until the menu loads)
+
   const [saved, setSaved] = useState<Saved>(() => {
     if (typeof window === "undefined") return {};
     const s = load();
-    const t = new URLSearchParams(window.location.search).get("t");
-    return t ? { ...s, table: t.toUpperCase() } : s;
+    return {
+      ...s,
+      table: urlInfo.urlTable ?? s.table,
+      token: urlInfo.hasTokenParam ? urlInfo.urlToken : s.token,
+    };
   });
-  // /m?preview=1 is the POS's phone preview: everything works except sending
-  const [preview] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).has("preview"));
+
+  const activeToken = urlInfo.hasTokenParam ? (urlInfo.urlToken ?? "") : (saved.token ?? "");
+  const requestedTable = urlInfo.urlTable ?? saved.table ?? "";
+
   const [view, setView] = useState<View>("menu");
   const [open, setOpen] = useState<MenuItem | null>(null);
   const [query, setQuery] = useState("");
@@ -255,13 +325,6 @@ export function GuestApp() {
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   const tabsRef = useRef<HTMLDivElement>(null);
 
-  // the live menu
-  useEffect(() => {
-    api<{ config: QrConfig }>()
-      .then((d) => setConfig(d.config))
-      .catch(() => setFailed(true));
-  }, []);
-
   const save = useCallback((patch: Partial<Saved>) => {
     setSaved((s) => {
       const next = { ...s, ...patch };
@@ -272,32 +335,94 @@ export function GuestApp() {
     });
   }, []);
 
-  // keep the menu fresh (sold-out dishes, prices) while the guest browses
-  useEffect(() => {
-    const id = setInterval(() => api<{ config: QrConfig }>().then((d) => setConfig(d.config)).catch(() => {}), 30_000);
-    return () => clearInterval(id);
-  }, []);
+  const buildPublicUrl = useCallback(() => {
+    const params = new URLSearchParams();
+    if (requestedTable) params.set("table", requestedTable);
+    if (urlInfo.hasTokenParam || activeToken) {
+      params.set("token", activeToken);
+    }
+    const qs = params.toString();
+    return `/api/qr/public${qs ? `?${qs}` : ""}`;
+  }, [requestedTable, activeToken, urlInfo.hasTokenParam]);
 
-  // follow this visit's orders
-  const orderIds = saved.orders ?? [];
-  const idsKey = orderIds.join(",");
+  const refreshPublic = useCallback(async () => {
+    try {
+      const data = await guestFetch<PublicQrPayload>(buildPublicUrl());
+      setConfig(data.config);
+      setVerifiedTable(data.table);
+      setTokenValid(data.tokenValid);
+      setTokenRevoked(false);
+      setFailed(false);
+      if (data.tokenValid) {
+        setOrders(data.orders);
+        setRequests(data.requests);
+        if (data.table) {
+          setSaved((prev) => {
+            if (prev.table === data.table!.no && prev.token === activeToken) return prev;
+            const next = { ...prev, table: data.table!.no, token: activeToken };
+            try {
+              localStorage.setItem(KEY, JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+        }
+      }
+    } catch (err) {
+      if (err instanceof GuestApiError && err.status === 403 && err.code === "INVALID_TABLE_TOKEN") {
+        setTokenValid(false);
+        setVerifiedTable(null);
+        setTokenRevoked(true);
+        if (!urlInfo.hasTokenParam) {
+          save({ token: undefined });
+        }
+      } else {
+        setFailed(true);
+      }
+    }
+  }, [buildPublicUrl, activeToken, urlInfo.hasTokenParam, save]);
+
+  // Initial load + 30s safety refresh for mobile wakeups
   useEffect(() => {
-    if (!idsKey) return;
-    let stop = false;
-    const tick = async () => {
-      const got = await Promise.all(idsKey.split(",").map((id) => api<{ order: QrOrder; requests: QrRequest[] }>(undefined, `?order=${id}`).catch(() => null)));
-      if (stop) return;
-      const live = got.filter((g) => g !== null);
-      setOrders(live.map((g) => g.order).sort((a, b) => b.createdAt - a.createdAt));
-      setRequests(live[0]?.requests ?? []);
+    void refreshPublic();
+    const id = setInterval(() => {
+      if (!tokenRevoked) void refreshPublic();
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [refreshPublic, tokenRevoked]);
+
+  // Table-scoped Guest SSE (`/api/qr/events`) for real-time order acceptance & kitchen progress
+  useEffect(() => {
+    if (preview || !tokenValid || !activeToken || typeof EventSource === "undefined") {
+      return;
+    }
+
+    const params = new URLSearchParams({ token: activeToken });
+    if (verifiedTable?.no) params.set("table", verifiedTable.no);
+
+    const es = new EventSource(`/api/qr/events?${params.toString()}`);
+    const onRefresh = () => {
+      void refreshPublic();
     };
-    void tick();
-    const id = setInterval(tick, 4000);
+    const onRevoked = () => {
+      es.close();
+      setTokenValid(false);
+      setTokenRevoked(true);
+      save({ token: undefined });
+    };
+
+    es.addEventListener("qr.order.created", onRefresh);
+    es.addEventListener("qr.order.updated", onRefresh);
+    es.addEventListener("qr.request.created", onRefresh);
+    es.addEventListener("qr.request.updated", onRefresh);
+    es.addEventListener("kitchen.ticket.created", onRefresh);
+    es.addEventListener("kitchen.ticket.updated", onRefresh);
+    es.addEventListener("settings.updated", onRefresh);
+    es.addEventListener("token.revoked", onRevoked);
+
     return () => {
-      stop = true;
-      clearInterval(id);
+      es.close();
     };
-  }, [idsKey]);
+  }, [preview, tokenValid, activeToken, verifiedTable?.no, refreshPublic, save]);
 
   useEffect(() => {
     if (!flash) return;
@@ -306,8 +431,8 @@ export function GuestApp() {
   }, [flash]);
 
   const menu = useMemo(() => config?.menu ?? [], [config]);
-  // a table from the link that this restaurant doesn't have counts as none
-  const table = config?.tables.some((t) => t.no === saved.table) ? saved.table! : "";
+  const table = verifiedTable?.no ?? (preview && config?.tables.some((t) => t.no === requestedTable) ? requestedTable : "");
+  const canPlaceOrders = Boolean(config?.open && (tokenValid || preview));
   const cart = useMemo(() => saved.cart ?? [], [saved.cart]);
   const lines = useMemo(() => cart.map((p) => ({ pick: p, line: priceOf(menu, p) })), [cart, menu]);
   const cartTotal = lines.reduce((a, l) => a + (l.line ? l.line.unitPrice * l.line.qty : 0), 0);
@@ -368,46 +493,106 @@ export function GuestApp() {
     if (!config || sending) return;
     setError("");
     if (preview) return setError("This is the POS preview, so the order was not sent. Guests send it from their own phone.");
-    if (!table) return setError("Choose your table so we bring the food to the right place.");
+    if (!tokenValid || !activeToken || !table) {
+      return setError("Scan the QR card on your table to place an order.");
+    }
     if (unavailable.length) return setError("Some dishes are no longer available. Remove them first.");
     setSending(true);
     try {
-      const { order } = await api<{ order: QrOrder }>({
-        action: "order",
-        table,
-        guests: saved.guests ?? 2,
-        waiter: saved.waiter ?? "",
-        name: saved.name ?? "",
-        note,
-        items: cart.map((c) => ({ itemId: c.itemId, variantId: c.variantId, modifierIds: c.modifierIds, qty: c.qty, note: c.note })),
+      const { order } = await guestFetch<{ order: QrOrder }>("/api/qr/orders", {
+        method: "POST",
+        idempotencyKey: newId(),
+        body: {
+          tableToken: activeToken,
+          table,
+          guests: saved.guests ?? 2,
+          waiter: saved.waiter ?? "",
+          name: saved.name ?? "",
+          note,
+          items: cart.map((c) => ({
+            itemId: c.itemId,
+            variantId: c.variantId,
+            modifierIds: c.modifierIds,
+            qty: c.qty,
+            note: c.note,
+          })),
+        },
       });
-      save({ cart: [], orders: [order.id, ...orderIds].slice(0, 12) });
-      setOrders((o) => [order, ...o]);
+      save({ cart: [] });
+      setOrders((o) => [order, ...o.filter((x) => x.id !== order.id)]);
       setNote("");
       setView("status");
       window.scrollTo({ top: 0 });
     } catch (e) {
-      setError((e as Error).message);
-      api<{ config: QrConfig }>().then((d) => setConfig(d.config)).catch(() => {});
+      if (e instanceof GuestApiError && e.status === 403 && e.code === "INVALID_TABLE_TOKEN") {
+        setTokenValid(false);
+        setTokenRevoked(true);
+      } else {
+        setError((e as Error).message);
+        void refreshPublic();
+      }
     } finally {
       setSending(false);
     }
   };
 
   const ask = async (kind: "waiter" | "bill") => {
-    const where = orders[0]?.table ?? table;
-    if (!where) {
-      setView("cart");
-      return setError("Choose your table first.");
+    if (preview) {
+      setFlash("Preview mode — calls are not sent to waiters.");
+      return;
+    }
+    if (!tokenValid || !activeToken || !table) {
+      setFlash("Scan the QR card on your table first.");
+      return;
     }
     try {
-      const { request } = await api<{ request: QrRequest }>({ action: "request", table: where, kind, waiter: orders[0]?.waiter ?? saved.waiter ?? "" });
+      const { request } = await guestFetch<{ request: QrRequest }>("/api/qr/requests", {
+        method: "POST",
+        body: {
+          tableToken: activeToken,
+          table,
+          kind,
+          waiter: orders[0]?.waiter ?? saved.waiter ?? "",
+        },
+      });
       setRequests((r) => [request, ...r.filter((x) => x.id !== request.id)]);
       setFlash(kind === "waiter" ? "A waiter is on the way" : "Your bill is on its way");
     } catch (e) {
-      setFlash((e as Error).message);
+      if (e instanceof GuestApiError && e.status === 403 && e.code === "INVALID_TABLE_TOKEN") {
+        setTokenValid(false);
+        setTokenRevoked(true);
+      } else {
+        setFlash((e as Error).message);
+      }
     }
   };
+
+  /* ---- revoked / invalid table QR token ---- */
+
+  if (tokenRevoked) {
+    return (
+      <div className="mx-auto grid min-h-svh max-w-[480px] place-items-center bg-white px-8 text-center text-[#231d19]">
+        <div className="max-w-xs">
+          <span className="mx-auto grid size-12 place-items-center rounded-2xl bg-[#fef2f2] text-[#b91c1c]">
+            <ShieldAlert className="size-6" />
+          </span>
+          <p className="mt-4 text-[18px] font-semibold">This table QR code is no longer active</p>
+          <p className="mt-1.5 text-[14px] leading-relaxed text-[#6f645b]">
+            The restaurant has updated this table&apos;s code. Please scan the new card on your table or ask your waiter for help.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              window.location.href = "/m";
+            }}
+            className="mt-5 h-11 rounded-[12px] bg-[#231d19] px-5 text-[14px] font-medium text-white transition-transform duration-150 active:scale-[0.97]"
+          >
+            View menu only
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   /* ---- loading / error ---- */
 
@@ -417,7 +602,7 @@ export function GuestApp() {
         {failed ? (
           <div>
             <p className="text-[17px] font-semibold">The menu could not load</p>
-            <p className="mt-1 text-[14px] text-[#8a7f76]">Check your internet connection and try again.</p>
+            <p className="mt-1 text-[14px] text-[#8a7f76]">Check your Wi-Fi connection and try again.</p>
             <button type="button" onClick={() => location.reload()} className="mt-5 h-11 rounded-[12px] bg-[#231d19] px-5 text-[14px] font-medium text-white">
               Try again
             </button>
@@ -429,7 +614,7 @@ export function GuestApp() {
     );
   }
 
-  const tableInfo = config.tables.find((t) => t.no === table);
+  const tableInfo = verifiedTable ?? config.tables.find((t) => t.no === table) ?? null;
   const latest = orders[0];
   const stage = latest?.kitchen ?? "new";
   const idOf = (o: QrOrder) => orderId(o.no, config?.prefix);
@@ -475,19 +660,16 @@ export function GuestApp() {
                 </div>
               </div>
               <div className="mt-3 flex items-center justify-between gap-3 border-t border-[#f3efea] pt-3 text-[13.5px]">
-                <span className={config.open ? "font-medium text-[#15803d]" : "font-medium text-[#b45309]"}>{config.open ? "Ordering from your table" : "Menu only right now"}</span>
-                <label className="relative flex items-center gap-1 font-medium">
-                  {tableInfo ? `Table ${tableInfo.no} · ${tableInfo.area}` : "Choose your table"}
-                  <ChevronDown className="size-4 text-[#8a7f76]" />
-                  <select aria-label="Your table" value={table} onChange={(e) => save({ table: e.target.value })} className="absolute inset-0 cursor-pointer opacity-0">
-                    <option value="">Choose your table</option>
-                    {config.tables.map((t) => (
-                      <option key={t.no} value={t.no}>
-                        {t.no} · {t.area}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <span className={canPlaceOrders ? "font-medium text-[#15803d]" : "font-medium text-[#b45309]"}>
+                  {!config.open
+                    ? "Menu only right now"
+                    : tokenValid || preview
+                      ? "Ordering from your table"
+                      : "Scan table card to order"}
+                </span>
+                <span className="font-medium text-[#231d19]">
+                  {tableInfo ? `Table ${tableInfo.no}${tableInfo.area ? ` · ${tableInfo.area}` : ""}` : "Browse menu"}
+                </span>
               </div>
             </div>
             {searching && (
@@ -504,11 +686,27 @@ export function GuestApp() {
                 Ordering from the phone is paused right now. You can still look at the menu and order with your waiter.
               </p>
             )}
+            {config.open && !tokenValid && !preview && (
+              <p className="mt-3 border-l-2 border-[#e2541b] pl-3 text-[13px] leading-[1.45] text-[#6f645b]">
+                You are browsing the menu. Scan the QR sticker on your table to place an order or call a waiter.
+              </p>
+            )}
             {latest && (
               <button type="button" onClick={() => setView("status")} className="mt-3 flex w-full items-center justify-between rounded-[12px] border border-[#e7e1da] px-3.5 py-2.5 text-left text-[13.5px]">
                 <span>
                   <span className="font-medium">Order {idOf(latest)}</span>{" "}
-                  <span className="text-[#8a7f76]">· {latest.status === "waiting" ? "waiting for a waiter" : latest.status === "accepted" ? "in the kitchen" : "not accepted"}</span>
+                  <span className="text-[#8a7f76]">
+                    ·{" "}
+                    {latest.status === "waiting"
+                      ? "waiting for a waiter"
+                      : latest.status === "accepted"
+                        ? stage === "served"
+                          ? "served"
+                          : stage === "ready" || stage === "handed"
+                            ? "ready"
+                            : "in the kitchen"
+                        : "not accepted"}
+                  </span>
                 </span>
                 <span className="font-medium">View</span>
               </button>
@@ -546,12 +744,12 @@ export function GuestApp() {
                       <button
                         key={m.id}
                         type="button"
-                        onClick={() => (needsChoice(m) || !config.open ? setOpen(m) : add({ itemId: m.id, modifierIds: [], qty: 1 }))}
+                        onClick={() => (needsChoice(m) || !canPlaceOrders ? setOpen(m) : add({ itemId: m.id, modifierIds: [], qty: 1 }))}
                         className="w-[150px] shrink-0 snap-start text-left"
                       >
                         <span className="relative block">
-                          <Photo item={m} className="h-[124px] w-full rounded-[16px]" />
-                          {config.open && (
+                          <Photo item={m} photos={config.photos} className="h-[124px] w-full rounded-[16px]" />
+                          {canPlaceOrders && (
                             <span className="absolute bottom-2 right-2 grid size-8 place-items-center rounded-full bg-white shadow-[0_2px_6px_rgba(35,29,25,0.18)]">
                               <Plus className="size-4" />
                             </span>
@@ -564,33 +762,33 @@ export function GuestApp() {
                   </div>
                 ) : (
                   g.items.map((m) => {
-                  const inCart = cart.filter((c) => c.itemId === m.id).reduce((a, c) => a + c.qty, 0);
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      disabled={m.soldOut}
-                      onClick={() => (needsChoice(m) || !config.open ? setOpen(m) : add({ itemId: m.id, modifierIds: [], qty: 1 }))}
-                      className="flex w-full gap-4 border-b border-[#f3efea] py-4 text-left disabled:cursor-default"
-                    >
-                      <span className={cn("min-w-0 flex-1", m.soldOut && "opacity-50")}>
-                        <span className="block text-[15px] font-medium">
-                          {inCart > 0 && <span className="mr-1.5 font-semibold text-[#e2541b] tabular-nums">{inCart}×</span>}
-                          {m.name}
-                        </span>
-                        {m.description && <span className="mt-1 line-clamp-2 block text-[13px] leading-[1.4] text-[#8a7f76]">{m.description}</span>}
-                        <span className="mt-1.5 block text-[14px] tabular-nums">{m.soldOut ? "Sold out today" : m.variants?.length ? `from ${rs(fromPrice(m))}` : rs(m.price)}</span>
-                      </span>
-                      <span className={cn("relative shrink-0", m.soldOut && "opacity-50 grayscale")}>
-                        <Photo item={m} className="size-[92px] rounded-[14px]" />
-                        {!m.soldOut && config.open && (
-                          <span className="absolute -bottom-2 right-2 grid size-8 place-items-center rounded-full border border-[#e7e1da] bg-white shadow-[0_2px_6px_rgba(35,29,25,0.12)]">
-                            <Plus className="size-4" />
+                    const inCart = cart.filter((c) => c.itemId === m.id).reduce((a, c) => a + c.qty, 0);
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={m.soldOut}
+                        onClick={() => (needsChoice(m) || !canPlaceOrders ? setOpen(m) : add({ itemId: m.id, modifierIds: [], qty: 1 }))}
+                        className="flex w-full gap-4 border-b border-[#f3efea] py-4 text-left disabled:cursor-default"
+                      >
+                        <span className={cn("min-w-0 flex-1", m.soldOut && "opacity-50")}>
+                          <span className="block text-[15px] font-medium">
+                            {inCart > 0 && <span className="mr-1.5 font-semibold text-[#e2541b] tabular-nums">{inCart}×</span>}
+                            {m.name}
                           </span>
-                        )}
-                      </span>
-                    </button>
-                  );
+                          {m.description && <span className="mt-1 line-clamp-2 block text-[13px] leading-[1.4] text-[#8a7f76]">{m.description}</span>}
+                          <span className="mt-1.5 block text-[14px] tabular-nums">{m.soldOut ? "Sold out today" : m.variants?.length ? `from ${rs(fromPrice(m))}` : rs(m.price)}</span>
+                        </span>
+                        <span className={cn("relative shrink-0", m.soldOut && "opacity-50 grayscale")}>
+                          <Photo item={m} photos={config.photos} className="size-[92px] rounded-[14px]" />
+                          {!m.soldOut && canPlaceOrders && (
+                            <span className="absolute -bottom-2 right-2 grid size-8 place-items-center rounded-full border border-[#e7e1da] bg-white shadow-[0_2px_6px_rgba(35,29,25,0.12)]">
+                              <Plus className="size-4" />
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    );
                   })
                 )}
               </section>
@@ -598,7 +796,7 @@ export function GuestApp() {
             <p className="pt-8 text-center text-[12px] leading-[1.5] text-[#a39a91]">Prices in rupees. Tax and service charge are added to the bill.</p>
           </main>
 
-          {cartCount > 0 && config.open && (
+          {cartCount > 0 && canPlaceOrders && (
             <div className="fixed inset-x-0 bottom-0 z-30 mx-auto max-w-[480px] bg-gradient-to-t from-white via-white/95 to-white/0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-6">
               <button
                 type="button"
@@ -667,9 +865,12 @@ export function GuestApp() {
                 </button>
 
                 <div className="mt-4 divide-y divide-[#f3efea] border-t border-[#f0ebe5]">
-                  <Field label="Your table" hint="Required">
-                    <TableSelect id="guest-table" config={config} value={table} onChange={(v) => save({ table: v })} />
-                  </Field>
+                  <div className="flex items-center justify-between py-3.5">
+                    <p className="text-[13px] font-semibold">Your table</p>
+                    <p className="text-[14.5px] font-semibold text-[#231d19]">
+                      {tableInfo ? `Table ${tableInfo.no}${tableInfo.area ? ` · ${tableInfo.area}` : ""}` : "Not scanned"}
+                    </p>
+                  </div>
                   <div className="flex items-center justify-between py-3.5">
                     <p className="text-[13px] font-semibold">People at the table</p>
                     <Stepper value={saved.guests ?? 2} onChange={(v) => save({ guests: v })} label="People at the table" />
@@ -731,10 +932,20 @@ export function GuestApp() {
               <button
                 type="button"
                 onClick={send}
-                disabled={sending || !config.open}
+                disabled={sending || !canPlaceOrders}
                 className="flex h-14 w-full items-center justify-between rounded-[16px] bg-[#e2541b] px-5 text-[15px] font-semibold text-white active:bg-[#c2410c] disabled:bg-[#d6cfc7]"
               >
-                <span>{!config.open ? "Ordering is paused" : sending ? "Sending…" : preview ? "Send order (preview)" : "Send order"}</span>
+                <span>
+                  {!config.open
+                    ? "Ordering is paused"
+                    : !tokenValid && !preview
+                      ? "Scan your table card to order"
+                      : sending
+                        ? "Sending…"
+                        : preview
+                          ? "Send order (preview)"
+                          : "Send order"}
+                </span>
                 <span className="tabular-nums">{rs(cartTotal)}</span>
               </button>
             </div>
@@ -775,7 +986,7 @@ export function GuestApp() {
             </h1>
             <p className="mt-1.5 text-[14px] leading-[1.45] text-[#6f645b]">
               {latest.status === "waiting"
-                ? "This usually takes a minute. Keep this page open, it updates by itself."
+                ? "This usually takes a minute. Keep this page open, it updates live."
                 : latest.status === "accepted"
                   ? stage === "served"
                     ? "Your order has been served at your table. Ask your waiter if you need anything else."
@@ -887,7 +1098,7 @@ export function GuestApp() {
         </>
       )}
 
-      {open && <DishSheet item={open} onClose={() => setOpen(null)} onAdd={add} />}
+      {open && <DishSheet item={open} photos={config.photos} onClose={() => setOpen(null)} onAdd={add} />}
 
       {flash && (
         <div role="status" className="fixed inset-x-0 top-4 z-[60] mx-auto w-fit max-w-[90vw] rounded-full bg-[#231d19] px-4 py-2.5 text-[13.5px] font-medium text-white shadow-lg">
