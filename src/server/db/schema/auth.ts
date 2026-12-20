@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { branches } from "./core";
 
 export const staffMembers = sqliteTable(
@@ -106,7 +106,40 @@ export const auditLogs = sqliteTable(
   (t) => [index("idx_audit_branch_created").on(t.branchId, t.createdAt)],
 );
 
+export const attendancePunches = sqliteTable(
+  "attendance_punches",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    memberId: text("member_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "cascade" }),
+    businessDate: text("business_date").notNull(),
+    scheduledStart: integer("scheduled_start"),
+    scheduledEnd: integer("scheduled_end"),
+    clockIn: integer("clock_in"),
+    clockOut: integer("clock_out"),
+    breakStartedAt: integer("break_started_at"),
+    breakMins: integer("break_mins").notNull().default(0),
+    status: text("status", {
+      enum: ["scheduled", "clocked_in", "on_break", "clocked_out", "off"],
+    })
+      .notNull()
+      .default("scheduled"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    index("idx_attendance_branch_date").on(t.branchId, t.businessDate),
+    index("idx_attendance_member_date").on(t.memberId, t.businessDate),
+    uniqueIndex("uq_attendance_member_business_date").on(t.branchId, t.memberId, t.businessDate),
+  ],
+);
+
 export type StaffMemberRow = typeof staffMembers.$inferSelect;
 export type SessionRow = typeof sessions.$inferSelect;
 export type ApprovalTokenRow = typeof approvalTokens.$inferSelect;
 export type AuditLogRow = typeof auditLogs.$inferSelect;
+export type AttendancePunchRow = typeof attendancePunches.$inferSelect;
