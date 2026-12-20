@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { requireAuth } from "@/server/auth/guard";
 import { getDb, getSqlite } from "@/server/db";
-import { createVerifiedBackup, getBackupHealth } from "@/server/db/backup";
+import { createVerifiedBackup, getBackupHealth, getDefaultBackupDir, writeBackupStatus } from "@/server/db/backup";
 import { ApiError, ok, withHandler } from "@/server/http";
 import { writeAuditLog } from "@/server/services/audit";
 
@@ -12,7 +12,18 @@ export const POST = withHandler(async (req: NextRequest) => {
     throw new ApiError(403, "FORBIDDEN", "Permission to run database backups is required");
   }
 
+  const startedAt = Date.now();
   const backup = await createVerifiedBackup(getSqlite(), { reason: "manual" });
+  writeBackupStatus(getDefaultBackupDir(), {
+    ok: true,
+    source: "manual",
+    at: backup.createdAt,
+    filename: backup.filename,
+    sizeBytes: backup.sizeBytes,
+    integrity: backup.integrity,
+    durationMs: Math.max(0, Date.now() - startedAt),
+    prunedCount: backup.pruned.length,
+  });
   writeAuditLog(db, {
     branchId: auth.branchId,
     actorId: auth.member.id,

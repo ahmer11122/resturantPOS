@@ -15,6 +15,17 @@ function extractHostPort(hostHeader: string | null): string {
   }
 }
 
+function sanitizeHealthError(msg: string | undefined): string | null {
+  if (!msg) return null;
+  const cleaned = msg
+    .replace(/[A-Za-z]:\\[^\s"']+/g, "<path>")
+    .replace(/\/[^\s"']+/g, "<path>")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
 export const GET = withHandler(async (req: NextRequest) => {
   const hostPort = req.nextUrl.port || extractHostPort(req.headers.get("host"));
 
@@ -31,6 +42,19 @@ export const GET = withHandler(async (req: NextRequest) => {
 
   const lanUrl = await getLanBaseUrl(hostPort);
   const backup = getBackupHealth();
+  const sanitizedError = sanitizeHealthError(backup.lastRun?.error ?? backup.lastRun?.offsite?.error);
+
+  let backupWarning: string | null = null;
+  if (backup.lastRun && !backup.lastRun.ok) {
+    backupWarning = sanitizedError ? `Last backup run failed: ${sanitizedError}` : "Last backup run failed";
+  } else if (backup.lastRun?.offsite?.attempted && !backup.lastRun.offsite.ok) {
+    backupWarning = "Local backup succeeded, but offsite sync failed";
+  } else if (backup.stale) {
+    backupWarning =
+      backup.snapshotCount === 0
+        ? "No verified database backup found yet"
+        : "Latest database backup is older than 24 hours";
+  }
 
   return ok(
     {
@@ -48,10 +72,19 @@ export const GET = withHandler(async (req: NextRequest) => {
         latestAt: backup.latestAt,
         ageHours: backup.ageHours,
         stale: backup.stale,
-        warning: backup.stale
-          ? backup.snapshotCount === 0
-            ? "No verified database backup found yet"
-            : "Latest database backup is older than 24 hours"
+        warning: backupWarning,
+        lastRun: backup.lastRun
+          ? {
+              ok: backup.lastRun.ok,
+              source: backup.lastRun.source,
+              at: backup.lastRun.at,
+              filename: backup.lastRun.filename,
+              sizeBytes: backup.lastRun.sizeBytes,
+              integrity: backup.lastRun.integrity,
+              durationMs: backup.lastRun.durationMs,
+              offsiteOk: backup.lastRun.offsite?.attempted ? backup.lastRun.offsite.ok : null,
+              error: sanitizedError,
+            }
           : null,
       },
       lanUrl,

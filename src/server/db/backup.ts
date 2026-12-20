@@ -6,6 +6,27 @@ import Database from "better-sqlite3";
 const BACKUP_FILE_RE = /^pos-backup-.*\.db$/;
 const STALE_BACKUP_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_KEEP_COUNT = 14;
+export const BACKUP_STATUS_FILENAME = "backup-status.json";
+
+export interface BackupOffsiteStatus {
+  attempted: boolean;
+  ok: boolean;
+  target: string | null;
+  error?: string;
+}
+
+export interface BackupRunStatus {
+  ok: boolean;
+  source: "scheduled" | "manual" | "pre-migration";
+  at: number;
+  filename: string | null;
+  sizeBytes: number | null;
+  integrity: "ok" | "failed";
+  durationMs: number;
+  prunedCount: number;
+  offsite?: BackupOffsiteStatus;
+  error?: string;
+}
 
 export interface BackupResult {
   ok: true;
@@ -25,6 +46,7 @@ export interface BackupHealth {
   latestAt: number | null;
   ageHours: number | null;
   stale: boolean;
+  lastRun: BackupRunStatus | null;
 }
 
 export function getDefaultBackupDir(): string {
@@ -172,13 +194,82 @@ export function createSyncPreMigrationBackup(
   return finalizeBackup(backupDir, filename, destPath, opts.keep);
 }
 
+export function writeBackupStatus(backupDir: string, status: BackupRunStatus): void {
+  const dir = path.resolve(/*turbopackIgnore: true*/ backupDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, BACKUP_STATUS_FILENAME);
+  const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(status, null, 2), "utf8");
+    fs.renameSync(tmpPath, target);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup of temp status file
+    }
+    throw err;
+  }
+}
+
+export function readBackupStatus(backupDir = getDefaultBackupDir()): BackupRunStatus | null {
+  try {
+    const dir = path.resolve(/*turbopackIgnore: true*/ backupDir);
+    const statusPath = path.join(dir, BACKUP_STATUS_FILENAME);
+    if (!fs.existsSync(statusPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(statusPath, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object") return null;
+    const s = raw as Record<string, unknown>;
+    if (
+      typeof s.ok !== "boolean" ||
+      (s.source !== "scheduled" && s.source !== "manual" && s.source !== "pre-migration") ||
+      typeof s.at !== "number" ||
+      (s.integrity !== "ok" && s.integrity !== "failed") ||
+      typeof s.durationMs !== "number" ||
+      typeof s.prunedCount !== "number"
+    ) {
+      return null;
+    }
+    const offsiteRaw = s.offsite;
+    const offsite =
+      offsiteRaw && typeof offsiteRaw === "object"
+        ? {
+            attempted: Boolean((offsiteRaw as Record<string, unknown>).attempted),
+            ok: Boolean((offsiteRaw as Record<string, unknown>).ok),
+            target:
+              typeof (offsiteRaw as Record<string, unknown>).target === "string"
+                ? ((offsiteRaw as Record<string, unknown>).target as string)
+                : null,
+            error:
+              typeof (offsiteRaw as Record<string, unknown>).error === "string"
+                ? ((offsiteRaw as Record<string, unknown>).error as string)
+                : undefined,
+          }
+        : undefined;
+    return {
+      ok: s.ok,
+      source: s.source,
+      at: s.at,
+      filename: typeof s.filename === "string" ? s.filename : null,
+      sizeBytes: typeof s.sizeBytes === "number" ? s.sizeBytes : null,
+      integrity: s.integrity,
+      durationMs: s.durationMs,
+      prunedCount: s.prunedCount,
+      offsite,
+      error: typeof s.error === "string" ? s.error : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function getLatestBackupPath(backupDir = getDefaultBackupDir()): string | null {
-  const files = listBackupFiles(path.resolve(backupDir));
+  const files = listBackupFiles(path.resolve(/*turbopackIgnore: true*/ backupDir));
   return files[0]?.fullPath ?? null;
 }
 
 export function getBackupHealth(backupDir = getDefaultBackupDir()): BackupHealth {
-  const resolved = path.resolve(backupDir);
+  const resolved = path.resolve(/*turbopackIgnore: true*/ backupDir);
   const files = listBackupFiles(resolved);
   const latest = files[0] ?? null;
   const ageMs = latest ? Math.max(0, Date.now() - latest.mtimeMs) : null;
@@ -191,5 +282,6 @@ export function getBackupHealth(backupDir = getDefaultBackupDir()): BackupHealth
     latestAt: latest ? Math.round(latest.mtimeMs) : null,
     ageHours: ageMs !== null ? Math.round((ageMs / 3_600_000) * 10) / 10 : null,
     stale: ageMs === null || ageMs > STALE_BACKUP_MS,
+    lastRun: readBackupStatus(resolved),
   };
 }

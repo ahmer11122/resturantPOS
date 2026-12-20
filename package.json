@@ -12,7 +12,9 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/server/db/migrate.ts",
     "db:seed": "tsx src/server/db/seed.ts",
-    "db:restore": "tsx scripts/restore-db.ts"
+    "db:backup": "tsx scripts/backup-scheduled.ts",
+    "db:restore": "tsx scripts/restore-db.ts",
+    "bench:sqlite": "tsx scripts/bench-sqlite-full.ts"
   },
   "dependencies": {
     "@point-of-sale/receipt-printer-encoder": "^4.0.1",
