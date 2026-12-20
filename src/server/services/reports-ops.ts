@@ -85,11 +85,6 @@ function parseUtcDate(dateStr: string): number {
   return Date.UTC(y, m - 1, d);
 }
 
-function formatUtcDate(epochMs: number): string {
-  const d = new Date(epochMs);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-}
-
 function formatWhen(epochMs: number, dayClosesAt: string): { label: string; sub: string } {
   const bdate = getBusinessDate(epochMs, dayClosesAt, TIME_ZONE);
   const d = new Date(epochMs);

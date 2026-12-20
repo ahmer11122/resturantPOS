@@ -65,5 +65,5 @@ SLICE-01  (Cleanup + cn Fix + Node/TS Check + SQLite WAL Disk Test + Core Tables
 - [x] **SLICE-08**: `slices/SLICE-08-qr-guest-and-offline-queue.md`
 - [x] **SLICE-09**: `slices/SLICE-09-expenses-vendors-dues.md`
 - [x] **SLICE-10**: `slices/SLICE-10-staff-attendance-payroll.md`
-- [ ] **SLICE-11**: `slices/SLICE-11-reports-overview.md`
+- [x] **SLICE-11**: `slices/SLICE-11-reports-overview.md`
 - [ ] **SLICE-12**: `slices/SLICE-12-deployment-recovery-audit.md`
