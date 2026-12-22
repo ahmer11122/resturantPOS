@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Download, Minus, Plus, RotateCcw } from "lucide-react";
+import { apiGet, apiPost } from "@/lib/api-client";
 import { toast } from "@/lib/toast";
 import { useIsDark, setTheme } from "@/hooks/use-theme";
 import { DEFAULT_SETTINGS, TAX_AUTHORITIES, type BranchId, type Channel, type Settings } from "@/lib/settings";
@@ -154,11 +156,11 @@ export function TaxPage({ s, set }: PageProps) {
       </Group>
 
       <Group title={`${s.authority} e-invoicing`}>
-        <Row label="Live invoice reporting" help={s.connected.pra ? "POS ID 0042 · every bill is reported as it is paid." : "Bills are not being reported. Connect it in Integrations."}>
-          <StatusBadge on={s.connected.pra} />
-          <button type="button" className={PILL} onClick={() => toast.success("Connection works", { description: `${s.authority} answered in 0.4 s.` })} disabled={!s.connected.pra}>
-            Test connection
-          </button>
+        <Row
+          label="Live invoice reporting"
+          help={`Live ${s.authority}/FBR POS-ID reporting is not integrated yet. Bills print with local reference numbers only.`}
+        >
+          <StatusBadge on={false} offText="Not integrated" />
         </Row>
       </Group>
     </>
@@ -432,23 +434,73 @@ export function NotifyPage({ s, set }: PageProps) {
 
 /* ------------------------------------------------------------ connected apps */
 
-/** One app the POS talks to, with its status and a Connect / Disconnect button. */
-export function ConnectRow({ s, set, app, label, help }: PageProps & { app: keyof Settings["connected"]; label: string; help: string }) {
-  const on = s.connected[app];
+/** One external integration row — honest status until the live API connector is wired. */
+export function ConnectRow({ label, help }: PageProps & { app: keyof Settings["connected"]; label: string; help: string }) {
   return (
-    <Row label={label} help={help}>
-      <StatusBadge on={on} />
-      <button type="button" className={cn(PILL, "w-[104px] justify-center", !on && "bg-[#1c1917] text-white ring-0 hover:bg-[#292524] dark:bg-white dark:text-[#1c1917]")} onClick={() => set("connected", { ...s.connected, [app]: !on })}>
-        {on ? "Disconnect" : "Connect"}
-      </button>
+    <Row label={label} help={`${help} External API sync is not integrated yet; manual recording works at the till.`}>
+      <StatusBadge on={false} offText="Not integrated" />
     </Row>
   );
 }
 
 /* ------------------------------------------------------------ backup & data */
 
+interface HealthBackupDto {
+  backup: {
+    snapshotCount: number;
+    latestAt: number | null;
+    stale: boolean;
+    warning: string | null;
+  };
+}
+
+function formatBackupTime(ms: number | null | undefined): string {
+  if (!ms) return "Never";
+  return new Date(ms).toLocaleString("en-GB", {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export function BackupGroups({ s, set, replace }: PageProps) {
-  const [last, setLast] = useState("today, 2:00 AM");
+  const queryClient = useQueryClient();
+  const [backingUp, setBackingUp] = useState(false);
+  const healthQuery = useQuery({
+    queryKey: ["system", "health"],
+    queryFn: () => apiGet<HealthBackupDto>("/api/system/health"),
+    staleTime: 30_000,
+  });
+  const backup = healthQuery.data?.backup;
+  const lastText = healthQuery.isLoading
+    ? "Checking…"
+    : backup
+      ? `${formatBackupTime(backup.latestAt)} · ${backup.snapshotCount} snapshot${backup.snapshotCount === 1 ? "" : "s"}${backup.warning ? ` (${backup.warning})` : ""}`
+      : "Unavailable";
+
+  const runBackup = async () => {
+    if (backingUp) return;
+    setBackingUp(true);
+    try {
+      const res = await apiPost<{
+        sizeBytes: number;
+        snapshotCount: number;
+        integrity: string;
+      }>("/api/system/backup", {});
+      await queryClient.invalidateQueries({ queryKey: ["system", "health"] });
+      toast.success("Backup created", {
+        description: `${Math.round(res.sizeBytes / 1024)} KB verified (${res.integrity}) · ${res.snapshotCount} snapshots kept.`,
+      });
+    } catch (err) {
+      toast.error("Backup failed", {
+        description: err instanceof Error ? err.message : "Could not create database backup.",
+      });
+    } finally {
+      setBackingUp(false);
+    }
+  };
+
   const download = () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify(s, null, 2)], { type: "application/json" }));
     const a = document.createElement("a");
@@ -460,20 +512,18 @@ export function BackupGroups({ s, set, replace }: PageProps) {
   return (
     <>
       <Group title="Automatic backup">
-        <Row label="Back up every night" help={s.autoBackup ? `Sales, menu, staff and settings, every night at the time on the right.` : "Off. Only manual backups are kept."}>
+        <Row label="Back up every night" help={s.autoBackup ? `Sales, menu, staff and settings, every night at the time on the right (requires scheduled task).` : "Off. Only manual backups are kept."}>
           <TextField label="Backup time" type="time" w="w-[130px]" value={s.backupTime} onChange={(v) => set("backupTime", v)} />
           <Toggle on={s.autoBackup} onChange={(v) => set("autoBackup", v)} label="Back up every night" />
         </Row>
-        <Row label="Last backup" help={`Finished ${last}.`}>
+        <Row label="Last backup" help={lastText}>
           <button
             type="button"
+            disabled={backingUp}
             className={PILL}
-            onClick={() => {
-              setLast(`today, ${new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`);
-              toast.success("Backup finished");
-            }}
+            onClick={() => void runBackup()}
           >
-            Back up now
+            {backingUp ? "Backing up…" : "Back up now"}
           </button>
         </Row>
       </Group>

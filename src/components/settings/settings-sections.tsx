@@ -763,6 +763,28 @@ export function NotificationsPage(p: PageProps) {
 
 export function SecurityPage(p: PageProps) {
   const { s, set } = p;
+  const [signingOutAll, setSigningOutAll] = useState(false);
+
+  const signOutAll = async () => {
+    if (signingOutAll) return;
+    setSigningOutAll(true);
+    try {
+      const res = await apiPost<{ revokedCount: number }>("/api/auth/logout", { all: true });
+      toast.success(
+        res.revokedCount > 0
+          ? `Signed out ${res.revokedCount} other session${res.revokedCount === 1 ? "" : "s"}`
+          : "No other active sessions found",
+        { description: "Other tills must sign in again with a PIN." },
+      );
+    } catch (err) {
+      toast.error("Could not sign out other tills", {
+        description: err instanceof ApiClientError ? err.message : "Manager access is required.",
+      });
+    } finally {
+      setSigningOutAll(false);
+    }
+  };
+
   return (
     <>
       <Group title="Sign-in">
@@ -775,9 +797,14 @@ export function SecurityPage(p: PageProps) {
         <Row label="Two-step sign-in for owners" help="A code by SMS when an owner signs in on a new device.">
           <Toggle on={s.ownerTwoStep} onChange={(v) => set("ownerTwoStep", v)} label="Two-step sign-in for owners" />
         </Row>
-        <Row label="Signed-in tills" help="6 tills and 2 kitchen screens are signed in now.">
-          <button type="button" className={cn(PILL, "text-[#b42318] hover:ring-[#fecdca] dark:text-[#fca5a5] dark:hover:ring-red-400/30")} onClick={() => toast.success("All tills signed out", { description: "Staff sign in again with their PIN." })}>
-            <LogOut className="size-3.5" /> Sign out all
+        <Row label="Signed-in tills" help="Signs out every other till and kitchen screen on this branch.">
+          <button
+            type="button"
+            disabled={signingOutAll}
+            className={cn(PILL, "text-[#b42318] hover:ring-[#fecdca] dark:text-[#fca5a5] dark:hover:ring-red-400/30")}
+            onClick={() => void signOutAll()}
+          >
+            <LogOut className="size-3.5" /> {signingOutAll ? "Signing out…" : "Sign out all"}
           </button>
         </Row>
       </Group>

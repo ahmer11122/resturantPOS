@@ -27,7 +27,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
-import { changedKeys, loadSettings, saveSettings, type Settings } from "@/lib/settings";
+import { changedKeys, loadSettings, saveSettingsAsync, type Settings } from "@/lib/settings";
 import { cn } from "@/lib/utils";
 import { CARD, LINE, MUTED } from "./settings-bits";
 import type { PageProps } from "./settings-pages";
@@ -179,6 +179,7 @@ function Screen() {
   const [lastIn, setLastIn] = useState<Record<string, string>>({});
   const [saved, setSaved] = useState<Settings>(loadSettings);
   const [draft, setDraft] = useState<Settings>(saved);
+  const [saving, setSaving] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const changed = changedKeys(draft, saved);
@@ -200,11 +201,20 @@ function Screen() {
     replace: setDraft,
   };
 
-  const save = () => {
-    if (!changed.length) return;
-    saveSettings(draft);
-    setSaved(draft);
-    toast.success("Settings saved", { description: "Tills use the new settings from the next order." });
+  const save = async () => {
+    if (!changed.length || saving) return;
+    setSaving(true);
+    try {
+      const res = await saveSettingsAsync(draft);
+      if (!res.ok) {
+        toast.error("Settings not saved", { description: res.message });
+        return;
+      }
+      setSaved(draft);
+      toast.success("Settings saved", { description: "Tills use the new settings from the next order." });
+    } finally {
+      setSaving(false);
+    }
   };
 
   // Ctrl S / ⌘S saves
@@ -262,11 +272,11 @@ function Screen() {
             <div className={cn("flex items-center gap-2 border-t px-5 py-4", LINE, changed.length > 0 && "sticky bottom-0 z-10 bg-white/90 backdrop-blur-md dark:bg-card/90")}>
               <button
                 type="button"
-                onClick={save}
-                disabled={!changed.length}
+                onClick={() => void save()}
+                disabled={!changed.length || saving}
                 className="h-9 rounded-full bg-[#ea580c] px-6 text-[13px] font-semibold text-white transition-colors hover:bg-[#c2410c] disabled:bg-[#f6bb9b] dark:disabled:bg-[#ea580c]/35 dark:disabled:text-white/60"
               >
-                Save
+                {saving ? "Saving…" : "Save"}
               </button>
               {changed.length > 0 && (
                 <>

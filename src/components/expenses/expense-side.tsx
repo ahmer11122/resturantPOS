@@ -24,7 +24,7 @@ export function ComingUp({ bills, now, onPay, id, className }: { bills: Upcoming
     <section id={id} className={cn(CARD, "scroll-mt-6 px-[22px] py-5", className)}>
       <Head
         title="Upcoming expenses"
-        sub="next 7 days"
+        sub="scheduled reminders"
         right={total > 0 && <span className="inline-flex h-6 items-center rounded-full bg-[#fff1e8] px-2.5 text-[12px] font-semibold text-[#c2410c] tabular-nums dark:bg-[#f26b2a]/15 dark:text-[#fdba74]">{rs(total)}</span>}
       />
       {bills.length ? (

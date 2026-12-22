@@ -131,6 +131,8 @@ export interface FilterBarProps {
   onCategories: (c: string[]) => void;
   /** "4:00 AM": when the business day ends (Settings → General) */
   dayCloses: string;
+  /** hides filters that aren't yet wired on live SQLite reports (branch switcher, users, categories, dayparts) */
+  liveOnly?: boolean;
   /** status and actions at the right end of the bar */
   right?: ReactNode;
 }
@@ -168,26 +170,33 @@ export function FilterBar(p: FilterBarProps) {
         ))}
       </Menu>
 
-      <Menu
-        label="Branch"
-        trigger={
-          <button type="button" className={PILL}>
-            <Store className="size-[15px] text-muted-foreground" />
-            {branch.name}
-            <ChevronDown className="size-3.5 text-muted-foreground" />
-          </button>
-        }
-      >
-        {branches.map((b) => (
-          <Popover.Close key={b.id} asChild>
-            <button type="button" onClick={() => p.onBranch(b.id)} className={ITEM}>
-              <Tick on={p.branchId === b.id} />
-              <span className="flex-1">{b.name}</span>
-              <span className="text-[11.5px] text-muted-foreground">{b.id === "all" ? b.meta : b.code}</span>
+      {p.liveOnly ? (
+        <span className={cn(PILL, "cursor-default text-muted-foreground hover:border-[#ece8e4] dark:hover:border-white/10")}>
+          <Store className="size-[15px] text-muted-foreground" />
+          {branch.name}
+        </span>
+      ) : (
+        <Menu
+          label="Branch"
+          trigger={
+            <button type="button" className={PILL}>
+              <Store className="size-[15px] text-muted-foreground" />
+              {branch.name}
+              <ChevronDown className="size-3.5 text-muted-foreground" />
             </button>
-          </Popover.Close>
-        ))}
-      </Menu>
+          }
+        >
+          {branches.map((b) => (
+            <Popover.Close key={b.id} asChild>
+              <button type="button" onClick={() => p.onBranch(b.id)} className={ITEM}>
+                <Tick on={p.branchId === b.id} />
+                <span className="flex-1">{b.name}</span>
+                <span className="text-[11.5px] text-muted-foreground">{b.id === "all" ? b.meta : b.code}</span>
+              </button>
+            </Popover.Close>
+          ))}
+        </Menu>
+      )}
 
       <Menu
         label="Channels"
@@ -213,6 +222,8 @@ export function FilterBar(p: FilterBarProps) {
         )}
       </Menu>
 
+      {!p.liveOnly && (
+        <>
       <Menu
         label="User"
         width={270}
@@ -299,6 +310,8 @@ export function FilterBar(p: FilterBarProps) {
           </button>
         ))}
       </Menu>
+        </>
+      )}
 
       <Link href="/settings?s=general" title="Business day cut-off: sales after midnight count for the previous day until this time. Change it in Settings → General." className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[11px] px-2 text-[12.5px] whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground">
         <MoonStar className="size-[15px]" />

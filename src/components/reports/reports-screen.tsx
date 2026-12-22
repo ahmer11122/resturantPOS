@@ -484,6 +484,7 @@ export function ReportsScreen() {
               categories={cats}
               onCategories={setCats}
               dayCloses={clock(cutoff)}
+              liveOnly
               right={actions}
             />
           </div>

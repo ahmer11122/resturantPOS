@@ -5,17 +5,18 @@ import { AnimatePresence, motion } from "motion/react";
 import { toast } from "@/lib/toast";
 import { Check, ChefHat, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, HandPlatter, MapPin, Minus, Timer, TrendingUp, X } from "lucide-react";
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
+import { useOverviewReport } from "@/hooks/use-reports-query";
 import { getSettings } from "@/lib/settings";
 
 /** Settings › Kitchen: target and warning minutes. */
 const lateAfter = () => getSettings().kdsTarget * 60;
 const warnAfter = () => Math.min(getSettings().kdsWarn, getSettings().kdsTarget) * 60;
 import { useMenu } from "@/components/menu/menu-store";
-import { DEMO_CUSTOMERS, DELIVERED_BEFORE, ROAD_BEFORE, STATION_CAPACITY, onTheRoad } from "@/lib/overview-data";
+import { STATION_CAPACITY } from "@/lib/overview-data";
 import { type KitchenItem, type ServiceType, type Station } from "@/lib/pos-data";
 import { mmss, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { customerOf, priced } from "./recent-orders";
+import { priced } from "./recent-orders";
 import { PAPER, RAIL, clock, useOpenedAt } from "@/components/kitchen/kot-paper";
 
 /** The card look for this dashboard: white, hairline border, no heavy shadow. */
@@ -45,19 +46,19 @@ const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.le
 /** Late: not accepted in time, cooking past the kitchen's limit, or left waiting at the pass. */
 const isLate = (t: LiveTicket) => (t.status === "new" ? t.elapsed > ACCEPT_SEC : t.status === "ready" ? t.waitingSec > PICKUP_SEC : t.elapsed > lateAfter());
 
-/** Everything the pipeline and the board read: live kitchen tickets plus riders on the road. */
+/** Everything the pipeline and the board read: live kitchen tickets and live overview delivery counts. */
 export function useOrderFlow() {
-  const { tickets, served, now, avgPrepSec } = useKitchen();
+  const { tickets, served, avgPrepSec } = useKitchen();
+  const overview = useOverviewReport();
   return useMemo(() => {
     const by = (s: LiveTicket["status"]) => tickets.filter((t) => t.status === s);
     const fresh = by("new");
     const cooking = by("preparing");
     const ready = by("ready");
-    // riders loop their trip in the demo, so the board, the map and the ETA always agree
-    const road = onTheRoad.map((r) => ({ ...r, leftSec: r.etaSec - (now % r.etaSec) }));
+    const road: Array<{ id: string; rider: string; customer: string; platform: string; area: string; etaSec: number; leftSec: number; items: string[] }> = [];
     const late = tickets.filter(isLate);
-    const out = ROAD_BEFORE + road.length;
-    const delivered = DELIVERED_BEFORE + served.length;
+    const out = overview.data?.liveCounts.out ?? 0;
+    const delivered = overview.data?.liveCounts.delivered ?? served.length;
     return {
       fresh,
       cooking,
@@ -67,9 +68,9 @@ export function useOrderFlow() {
       counts: { new: fresh.length, preparing: cooking.length, ready: ready.length, out, delivered } as Record<Stage, number>,
       open: fresh.length + cooking.length + ready.length + out,
       avgPrepSec,
-      avgEtaSec: avg(road.map((r) => r.leftSec)) || 18 * 60,
+      avgEtaSec: 0,
     };
-  }, [tickets, served, now, avgPrepSec]);
+  }, [tickets, served, avgPrepSec, overview.data]);
 }
 
 /* ---------------------------------------------------------------- pipeline */
@@ -243,7 +244,8 @@ function whereOf(source: string, type: ServiceType) {
 }
 
 function rowOf(t: LiveTicket): BoardRow {
-  const base = { id: t.id, name: customerOf(t.id, t.source), where: whereOf(t.source, t.type), type: t.type, items: t.items.map((i) => i.name), lines: t.items, count: t.items.reduce((a, i) => a + i.qty, 0), age: t.elapsed + t.waitingSec };
+  const [, who = ""] = t.source.split(" · ");
+  const base = { id: t.id, name: who || t.source, where: whereOf(t.source, t.type), type: t.type, items: t.items.map((i) => i.name), lines: t.items, count: t.items.reduce((a, i) => a + i.qty, 0), age: t.elapsed + t.waitingSec };
   if (t.status === "new") {
     const late = t.elapsed > ACCEPT_SEC;
     return { ...base, stage: "new", late, time: t.elapsed, fill: Math.min(1, t.elapsed / ACCEPT_SEC), tone: late ? RED : GREEN, note: late ? `${mins(t.elapsed - ACCEPT_SEC)} late` : "accept", noteTone: late ? "text-[#b91c1c] font-semibold dark:text-[#fca5a5]" : undefined };
@@ -382,37 +384,13 @@ export function LiveOrders({ query = "", focus = null, onFocus = () => {} }: { q
   const rail = useRef<HTMLDivElement>(null);
 
   const rows = useMemo<BoardRow[]>(() => {
-    // one name per customer on the rail, even when two demo tickets hash to the same one
-    const used = new Set<string>(flow.road.map((r) => r.customer));
-    const live = tickets.map((t) => {
-      const r = rowOf(t);
-      let name = r.name;
-      for (let i = DEMO_CUSTOMERS.indexOf(name) + 1; used.has(name) && i <= DEMO_CUSTOMERS.length * 2; i++) name = DEMO_CUSTOMERS[i % DEMO_CUSTOMERS.length];
-      used.add(name);
-      return { ...r, name, total: t.items.reduce((a, k) => a + priced(menu, k).total, 0) };
-    });
-    const road: BoardRow[] = flow.road.map((r) => {
-      const dishes = r.items.map((id) => menu.find((m) => m.id === id));
-      return {
-        id: r.id,
-        name: r.customer,
-        where: r.platform,
-        type: "delivery",
-        stage: "out",
-        late: false,
-        items: dishes.map((d, i) => d?.name ?? r.items[i]),
-        lines: dishes.map((d, i) => ({ qty: 1, name: d?.name ?? r.items[i], station: d?.station ?? "Kitchen", done: true })),
-        count: r.items.length,
-        total: dishes.reduce((a, d) => a + (d ? (d.variants?.[0]?.price ?? d.price) : 0), 0),
-        time: r.leftSec,
-        fill: 1 - r.leftSec / r.etaSec,
-        tone: "#4f46e5",
-        note: r.leftSec ? "to arrive" : "arriving",
-        age: 0,
-      };
-    });
-    return [...live, ...road].sort((a, b) => b.age - a.age);
-  }, [tickets, flow.road, menu]);
+    return tickets
+      .map((t) => ({
+        ...rowOf(t),
+        total: t.items.reduce((a, k) => a + priced(menu, k).total, 0),
+      }))
+      .sort((a, b) => b.age - a.age);
+  }, [tickets, menu]);
 
   const term = query.trim().toLowerCase();
   const inFocus = (r: BoardRow) => (focus === "late" ? r.late : focus ? r.stage === focus : true);

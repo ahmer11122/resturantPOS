@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Popover } from "radix-ui";
 import { Bell, BellOff, Bike, Boxes, CalendarClock, CalendarX2, CheckCheck, ChevronRight, Clock3, ConciergeBell, type LucideIcon } from "lucide-react";
 import { useKitchen } from "./kitchen-store";
+import { useOverviewReport } from "@/hooks/use-reports-query";
 import { notifiesInApp, useSettings } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
 
@@ -32,28 +33,15 @@ const ICON: Record<Kind, LucideIcon> = {
 /** Kinds that need someone to act: their icon is drawn in red rather than brand orange. */
 const URGENT = new Set<Kind>(["late", "absent"]);
 
-/** Earlier alerts of the day, newest first. Demo data until the backend sends them. */
-const HISTORY: Note[] = [
-  { id: "stock-chicken", kind: "stock", title: "Chicken (boneless) is running low", body: "6 kg left, below the reorder level of 15 kg. Order more before dinner.", time: "12 min ago", href: "/settings" },
-  { id: "book-zain", kind: "booking", title: "New booking: Zain & family", body: "6 guests tonight at 9:00 PM, table T11 held.", time: "25 min ago", href: "/reservations" },
-  { id: "rider-1046", kind: "rider", title: "Rider picked up order #1046", body: "Kashif is on the way to DHA Phase 5, about 18 min.", time: "31 min ago" },
-  { id: "staff-imran", kind: "staff-late", title: "Imran Ali came in late", body: "In at 7:10 PM, 40 min after the shift started.", time: "1 h ago", href: "/staff" },
-  { id: "absent-sana", kind: "absent", title: "Sana Iqbal marked absent", body: "No check-in by the end of the shift. Ask the manager to correct it if she was at work.", time: "1 d ago", href: "/staff" },
-  { id: "stock-mint", kind: "stock", title: "Fresh mint is running low", body: "4 bunches left, below the reorder level of 10.", time: "1 d ago", href: "/settings" },
-  { id: "staff-hamza", kind: "staff-late", title: "Hamza Tariq came in late", body: "In at 3:22 PM, 22 min after the shift started.", time: "1 d ago", href: "/staff" },
-  { id: "book-farah", kind: "booking", title: "Booking changed: Farah Siddiqui", body: "Moved to 8:30 PM, still 2 guests.", time: "2 d ago", href: "/reservations" },
-];
-/** What was unread when the app opened: the newest three. */
-const FIRST_UNREAD = ["stock-chicken", "book-zain", "rider-1046"];
-
 /**
- * The bell in the top bar and its panel: every alert newest first, unread ones tinted with a dot,
- * "Mark all read" in the header and "Clear read" in the footer. Live kitchen alerts sit on top.
+ * The bell in the top bar and its panel: live kitchen alerts plus real server alerts
+ * (low/out-of-stock, pending expense approvals, waiting QR orders).
  */
 export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
   const { tickets, lateTickets } = useKitchen();
+  const overview = useOverviewReport();
   const s = useSettings();
-  const [read, setRead] = useState<Set<string>>(() => new Set(HISTORY.map((n) => n.id).filter((id) => !FIRST_UNREAD.includes(id))));
+  const [read, setRead] = useState<Set<string>>(() => new Set());
   const [cleared, setCleared] = useState<Set<string>>(() => new Set());
 
   // Settings › Notifications: only the alerts set to show "In the app" appear here
@@ -65,9 +53,52 @@ export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
       ...lateTickets.map((t) => ({ id: `late-${t.id}`, kind: "late" as const, title: `Order ${t.id} is running late`, body: `Open for ${Math.floor(t.elapsed / 60)} min at the kitchen. Check with the station.`, time: "Now", href: "/kitchen" })),
       ...tickets.filter((t) => t.status === "ready").map((t) => ({ id: `ready-${t.id}`, kind: "ready" as const, title: `Order ${t.id} is ready at the pass`, body: `${t.source}. Serve or hand it to the rider.`, time: "Now", href: "/kitchen" })),
     ];
-    return [...live, ...HISTORY].filter((n) => allowed(n.kind) && !cleared.has(n.id));
+    const alerts = overview.data?.alerts;
+    if (alerts) {
+      if (alerts.outOfStockCount > 0) {
+        live.push({
+          id: `out-of-stock-${alerts.outOfStockCount}`,
+          kind: "stock",
+          title: `${alerts.outOfStockCount} stock item${alerts.outOfStockCount === 1 ? "" : "s"} out of stock`,
+          body: "Restock or update availability so dishes stay accurate.",
+          time: "Live",
+          href: "/stock",
+        });
+      }
+      if (alerts.lowStockCount > 0) {
+        live.push({
+          id: `low-stock-${alerts.lowStockCount}`,
+          kind: "stock",
+          title: `${alerts.lowStockCount} stock item${alerts.lowStockCount === 1 ? "" : "s"} running low`,
+          body: "Below reorder level. Check Stock before the next rush.",
+          time: "Live",
+          href: "/stock",
+        });
+      }
+      if (alerts.pendingExpensesCount > 0) {
+        live.push({
+          id: `pending-expenses-${alerts.pendingExpensesCount}`,
+          kind: "booking",
+          title: `${alerts.pendingExpensesCount} expense request${alerts.pendingExpensesCount === 1 ? "" : "s"} awaiting approval`,
+          body: "Review pending team spend requests in Expenses.",
+          time: "Live",
+          href: "/expenses",
+        });
+      }
+      if (alerts.pendingQrOrdersCount > 0) {
+        live.push({
+          id: `pending-qr-${alerts.pendingQrOrdersCount}`,
+          kind: "ready",
+          title: `${alerts.pendingQrOrdersCount} QR table order${alerts.pendingQrOrdersCount === 1 ? "" : "s"} waiting`,
+          body: "Accept or decline guest phone orders on the Waiter screen.",
+          time: "Live",
+          href: "/waiter",
+        });
+      }
+    }
+    return live.filter((n) => allowed(n.kind) && !cleared.has(n.id));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- allowed only reads settings
-  }, [tickets, lateTickets, s, cleared]);
+  }, [tickets, lateTickets, overview.data?.alerts, s, cleared]);
 
   const unread = list.filter((n) => !read.has(n.id)).length;
   const readCount = list.length - unread;

@@ -142,13 +142,14 @@ function StoryChart({ bars, fmt, curName, prevName }: { bars: Bar[]; fmt: Col["f
   const at = Math.min(hover ?? n - 1, n - 1);
   const withPrev = !!prevName && bars.some((b) => b.p !== null);
   const vals = bars.flatMap((b) => (withPrev ? [b.v, b.p ?? 0] : [b.v]));
-  const hi = Math.max(1e-6, ...vals),
+  const hi = Math.max(fmt === "pct" ? 1 : 10, ...vals),
     lo = Math.min(0, ...vals);
   const step = niceStep(hi - lo || 1);
   const max = Math.ceil(hi / step) * step,
     min = Math.floor(lo / step) * step;
-  const ticks: number[] = [];
-  for (let v = min; v <= max + step / 2; v += step) ticks.push(Math.round(v * 1000) / 1000);
+  const rawTicks: number[] = [];
+  for (let v = min; v <= max + step / 2; v += step) rawTicks.push(Math.round(v * 1000) / 1000);
+  const ticks = [...new Set(rawTicks)];
   const iw = Math.max(0, W - PAD.l - PAD.r),
     ih = CH - PAD.t - PAD.b;
   const X = (i: number) => PAD.l + (n > 1 ? (i * iw) / (n - 1) : iw / 2);

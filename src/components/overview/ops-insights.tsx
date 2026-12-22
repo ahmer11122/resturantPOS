@@ -20,6 +20,7 @@ const MUTED = "text-[#78716c] dark:text-white/55";
 export function OnTheRoad() {
   const { counts, road } = useOrderFlow();
   const lead = road[0];
+  if (!lead) return null;
   const left = lead.leftSec;
   const { point, done } = along(START_AT + (1 - START_AT) * (1 - left / lead.etaSec));
   const [sx, sy] = ROUTE[0];
@@ -156,7 +157,7 @@ export function SalesToday() {
   );
   const step = niceStep(dataMax);
   const max = Math.ceil(dataMax / step) * step;
-  const ticks = Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step);
+  const ticks = [...new Set(Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step))];
   const iw = Math.max(0, W - PAD.l - PAD.r);
   const ih = H - PAD.t - PAD.b;
   const X = (i: number) => PAD.l + (n > 1 ? (i * iw) / (n - 1) : iw / 2);
@@ -184,7 +185,10 @@ export function SalesToday() {
   return (
     <section className={cn(PANEL, "flex min-w-0 flex-col px-[18px] pt-4 pb-3")} aria-label={S.title}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <h2 className="text-[15px] font-semibold tracking-[-0.01em]">{S.title}</h2>
+        <div className="flex items-baseline gap-2">
+          <h2 className="text-[15px] font-semibold tracking-[-0.01em]">{S.title}</h2>
+          <span className={cn("text-[12px]", MUTED)}>Net sales · ex. tax</span>
+        </div>
         <div className="ml-auto flex rounded-full bg-[#f5f3f1] p-[3px] dark:bg-white/[0.06]" role="tablist" aria-label="Period">
           {PERIODS.map((p) => (
             <button

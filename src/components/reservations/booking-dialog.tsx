@@ -7,7 +7,7 @@ import { Armchair, Ban, Check, Clock3, Globe, MessageCircle, Phone, Radio, Rotat
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useTables } from "@/components/tables/tables-store";
 import { useReservations } from "./reservations-store";
-import { BOOKING_STATUS, GuestAvatar, OCCASION_ICON, OCCASION_TAG, STATUS_ICON, whatsappLink } from "./book-ui";
+import { BOOKING_STATUS, OCCASION_ICON, OCCASION_TAG, STATUS_ICON, whatsappLink } from "./book-ui";
 import { fmtMin, type Booking, type BookingStatus } from "@/lib/reservations-data";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";

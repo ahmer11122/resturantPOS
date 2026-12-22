@@ -45,7 +45,7 @@ export function PendingApprovals({ requests, now, onApprove, onReject }: { reque
                     <span className="min-w-0 flex-1">
                       <span className="block text-[14px] leading-5 font-semibold tracking-[-0.01em]">{r.what}</span>
                       <span className={cn("mt-0.5 block truncate text-[12.5px]", MUTED)}>
-                        {r.vendor} · {catOf(r.cat).name}
+                        {r.vendor} · {catOf(r.cat).name} · {payLabel(r)}
                       </span>
                     </span>
                     <b className="text-[14px] font-semibold tabular-nums">{rs(r.amount)}</b>
@@ -59,7 +59,7 @@ export function PendingApprovals({ requests, now, onApprove, onReject }: { reque
                       <X className="size-3.5" strokeWidth={2.4} /> Reject
                     </button>
                     <button type="button" onClick={() => onApprove(r)} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#16a34a] px-3.5 text-[12.5px] font-semibold text-white transition-colors outline-none hover:bg-[#15803d] focus-visible:ring-3 focus-visible:ring-[#16a34a]/30">
-                      <Check className="size-3.5" strokeWidth={2.6} /> Approve
+                      <Check className="size-3.5" strokeWidth={2.6} /> Approve &amp; pay
                     </button>
                   </div>
                 </div>
