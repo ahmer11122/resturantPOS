@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { NextRequest } from "next/server";
+import { readSessionToken, resolveSession } from "@/server/auth/session";
 import { getDb, getSqlite } from "@/server/db";
 import { getBackupHealth } from "@/server/db/backup";
 import { branches } from "@/server/db/schema";
@@ -40,7 +41,9 @@ export const GET = withHandler(async (req: NextRequest) => {
     .from(branches)
     .all();
 
-  const lanUrl = await getLanBaseUrl(hostPort);
+  const auth = resolveSession(db, readSessionToken(req));
+  const isAuthed = Boolean(auth && !auth.locked);
+  const lanUrl = isAuthed ? await getLanBaseUrl(hostPort) : undefined;
   const backup = getBackupHealth();
   const sanitizedError = sanitizeHealthError(backup.lastRun?.error ?? backup.lastRun?.offsite?.error);
 
@@ -68,7 +71,7 @@ export const GET = withHandler(async (req: NextRequest) => {
       },
       backup: {
         snapshotCount: backup.snapshotCount,
-        latestFile: backup.latestFile,
+        ...(isAuthed ? { latestFile: backup.latestFile } : {}),
         latestAt: backup.latestAt,
         ageHours: backup.ageHours,
         stale: backup.stale,
@@ -78,7 +81,7 @@ export const GET = withHandler(async (req: NextRequest) => {
               ok: backup.lastRun.ok,
               source: backup.lastRun.source,
               at: backup.lastRun.at,
-              filename: backup.lastRun.filename,
+              ...(isAuthed ? { filename: backup.lastRun.filename } : {}),
               sizeBytes: backup.lastRun.sizeBytes,
               integrity: backup.lastRun.integrity,
               durationMs: backup.lastRun.durationMs,
@@ -87,7 +90,7 @@ export const GET = withHandler(async (req: NextRequest) => {
             }
           : null,
       },
-      lanUrl,
+      ...(isAuthed ? { lanUrl } : {}),
       timestamp: Date.now(),
     },
     { headers: { "Cache-Control": "no-store" } },

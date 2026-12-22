@@ -4,6 +4,7 @@ const WINDOW_MS = 5 * 60_000; // 5 minutes
 const COOLDOWN_MS = 120_000; // 120 seconds
 const MEMBER_LIMIT = 5;
 const IP_LIMIT = 25;
+const PIN_ONLY_GLOBAL_LIMIT = 15;
 const MAX_BUCKETS = 1000;
 
 interface Bucket {
@@ -14,6 +15,7 @@ interface Bucket {
 interface RateLimitStore {
   members: Map<string, Bucket>;
   ips: Map<string, Bucket>;
+  pinOnlyGlobal: Bucket;
 }
 
 declare global {
@@ -25,6 +27,7 @@ function getStore(): RateLimitStore {
     globalThis.__posPinRateLimit = {
       members: new Map(),
       ips: new Map(),
+      pinOnlyGlobal: { failures: [], cooldownUntil: 0 },
     };
   }
   return globalThis.__posPinRateLimit;
@@ -77,22 +80,43 @@ function recordBucketFailure(map: Map<string, Bucket>, key: string, limit: numbe
 }
 
 export function getClientIp(req: Request): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+  const trustProxy =
+    process.env.TRUST_PROXY === "true" ||
+    process.env.VITEST === "true" ||
+    process.env.NODE_ENV === "test";
+  if (trustProxy) {
+    const forwarded = req.headers.get("x-forwarded-for");
+    if (forwarded) {
+      const first = forwarded.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    const realIp = req.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
   }
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
   return "lan-local";
 }
 
-/** Checks per-member (5 / 5m -> 120s) and per-IP (25 / 5m -> 120s) PIN lockouts. */
-export function checkPinRateLimit(opts: { memberId?: string; ip: string; now?: number }): void {
+/** Checks per-member (5 / 5m -> 120s), per-IP (25 / 5m -> 120s), and optional global PIN-only (15 / 5m -> 120s) lockouts. */
+export function checkPinRateLimit(opts: {
+  memberId?: string;
+  ip: string;
+  pinOnly?: boolean;
+  now?: number;
+}): void {
   const now = opts.now ?? Date.now();
   const store = getStore();
   if (opts.memberId) {
     checkBucket(store.members, opts.memberId, "member", now);
+  }
+  if (opts.pinOnly && store.pinOnlyGlobal.cooldownUntil > now) {
+    const retryAfterSec = Math.max(1, Math.ceil((store.pinOnlyGlobal.cooldownUntil - now) / 1000));
+    throw new ApiError(
+      429,
+      "RATE_LIMITED",
+      `Too many failed PIN-only attempts. Select your name or try again in ${retryAfterSec}s.`,
+      { scope: "pin-only-global", retryAfterSec },
+      { "Retry-After": String(retryAfterSec) },
+    );
   }
   checkBucket(store.ips, opts.ip, "ip", now);
 }
@@ -103,12 +127,29 @@ export function isMemberRateLimited(memberId: string, now = Date.now()): boolean
   return Boolean(bucket && bucket.cooldownUntil > now);
 }
 
-/** Records a failed PIN attempt against the IP ceiling and optional target member. */
-export function recordPinFailure(opts: { memberId?: string; ip: string; now?: number }): void {
+/** Records a failed PIN attempt against the IP ceiling, optional target member, and optional global PIN-only bucket. */
+export function recordPinFailure(opts: {
+  memberId?: string;
+  ip: string;
+  pinOnly?: boolean;
+  now?: number;
+}): void {
   const now = opts.now ?? Date.now();
   const store = getStore();
   if (opts.memberId) {
     recordBucketFailure(store.members, opts.memberId, MEMBER_LIMIT, now);
+  }
+  if (opts.pinOnly) {
+    const recent = store.pinOnlyGlobal.failures.filter((t) => now - t < WINDOW_MS);
+    recent.push(now);
+    const cooldownUntil =
+      recent.length >= PIN_ONLY_GLOBAL_LIMIT
+        ? now + COOLDOWN_MS
+        : store.pinOnlyGlobal.cooldownUntil;
+    store.pinOnlyGlobal = {
+      failures: recent.length >= PIN_ONLY_GLOBAL_LIMIT ? [] : recent,
+      cooldownUntil,
+    };
   }
   recordBucketFailure(store.ips, opts.ip, IP_LIMIT, now);
 }
@@ -123,4 +164,5 @@ export function resetPinRateLimits(): void {
   const store = getStore();
   store.members.clear();
   store.ips.clear();
+  store.pinOnlyGlobal = { failures: [], cooldownUntil: 0 };
 }

@@ -167,6 +167,62 @@ function generateRandomPin(length: 4 | 6 = 4): string {
   return String(randomInt(1_000, 10_000));
 }
 
+async function isPinTaken(
+  db: PosDb,
+  branchId: string,
+  rawPin: string,
+  excludeMemberId?: string,
+): Promise<boolean> {
+  const conditions = [
+    eq(staffMembers.branchId, branchId),
+    eq(staffMembers.active, 1),
+    isNull(staffMembers.deletedAt),
+    isNotNull(staffMembers.pinHash),
+  ];
+  if (excludeMemberId) {
+    conditions.push(ne(staffMembers.id, excludeMemberId));
+  }
+  const rows = db
+    .select({ pinHash: staffMembers.pinHash })
+    .from(staffMembers)
+    .where(and(...conditions))
+    .all();
+  if (rows.length === 0) return false;
+  const checks = await Promise.all(rows.map((r) => verifyPin(rawPin, r.pinHash)));
+  return checks.some(Boolean);
+}
+
+/** Ensures no other active staff member in this branch shares the same PIN (outside any DB tx). */
+async function assertPinUnique(
+  db: PosDb,
+  branchId: string,
+  rawPin: string,
+  excludeMemberId?: string,
+): Promise<void> {
+  if (await isPinTaken(db, branchId, rawPin, excludeMemberId)) {
+    throw new ApiError(
+      409,
+      "PIN_IN_USE",
+      "That PIN is already assigned to another team member. Choose a different PIN.",
+    );
+  }
+}
+
+async function generateUniquePin(
+  db: PosDb,
+  branchId: string,
+  length: 4 | 6 = 4,
+  excludeMemberId?: string,
+): Promise<string> {
+  for (let i = 0; i < 20; i++) {
+    const candidate = generateRandomPin(length);
+    if (!(await isPinTaken(db, branchId, candidate, excludeMemberId))) {
+      return candidate;
+    }
+  }
+  throw new ApiError(500, "PIN_GENERATION_FAILED", "Could not generate a unique PIN. Please try again.");
+}
+
 function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
   try {
@@ -635,7 +691,9 @@ export async function createStaffMember(
   requirePerm(auth, "staff");
 
   const config = resolveBranchStaffConfig(db, auth.branchId);
-  const rawPin = input.pin ?? generateRandomPin(config.pinLength);
+  const rawPin = input.pin
+    ? (await assertPinUnique(db, auth.branchId, input.pin), input.pin)
+    : await generateUniquePin(db, auth.branchId, config.pinLength);
   // Run async scrypt OUTSIDE the synchronous better-sqlite3 transaction
   const pinHash = await hashPin(rawPin);
 
@@ -964,6 +1022,7 @@ export async function resetStaffPin(
       throw new ApiError(400, "PIN_UNCHANGED", "That's your PIN now. Choose a different one.");
     }
 
+    await assertPinUnique(db, auth.branchId, input.pin, memberId);
     const pinHash = await hashPin(input.pin);
     const sessionsRevoked = db.transaction((tx) => {
       tx.update(staffMembers)
@@ -1005,7 +1064,9 @@ export async function resetStaffPin(
   // Manager-triggered PIN reset: requires `staff` perm and revokes ALL sessions immediately
   requirePerm(auth, "staff");
   const config = resolveBranchStaffConfig(db, auth.branchId);
-  const rawPin = input.pin ?? generateRandomPin(config.pinLength);
+  const rawPin = input.pin
+    ? (await assertPinUnique(db, auth.branchId, input.pin, memberId), input.pin)
+    : await generateUniquePin(db, auth.branchId, config.pinLength, memberId);
   const pinHash = await hashPin(rawPin);
 
   const sessionsRevoked = db.transaction((tx) => {
@@ -1260,6 +1321,7 @@ export function getPayrollReport(
         gte(attendancePunches.businessDate, from),
         lte(attendancePunches.businessDate, to),
         isNotNull(attendancePunches.clockIn),
+        isNotNull(attendancePunches.clockOut),
       ),
     )
     .all();
@@ -1311,7 +1373,7 @@ export function getPayrollReport(
       team: m.team,
       active: m.active === 1 && m.deletedAt === null,
       hourlyRate: m.hourlyRate,
-      daysWorked: memberPunches.length,
+      daysWorked: new Set(memberPunches.map((p) => p.businessDate)).size,
       breakMins,
       totalMins,
       regularMins,

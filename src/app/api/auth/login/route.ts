@@ -76,7 +76,7 @@ export const POST = withHandler(async (req: NextRequest) => {
     matched = candidate;
   } else {
     // PIN-only login (matches LoginScreen UX; optional preferredMemberId unlocks locked till first)
-    checkPinRateLimit({ ip });
+    checkPinRateLimit({ ip, pinOnly: true });
 
     const candidates = db
       .select()
@@ -122,7 +122,7 @@ export const POST = withHandler(async (req: NextRequest) => {
     }
 
     if (!hit) {
-      recordPinFailure({ memberId: body.preferredMemberId, ip });
+      recordPinFailure({ memberId: body.preferredMemberId, ip, pinOnly: true });
       throw new ApiError(401, "INVALID_PIN", "That PIN isn't right. Try again.");
     }
 
