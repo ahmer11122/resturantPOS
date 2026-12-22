@@ -7,8 +7,8 @@ import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { PRIMARY } from "@/components/tables/layout-editor";
-import { paidAmount, refundedAmount, type BillMethod } from "@/lib/bills-data";
-import { rs } from "@/lib/format";
+import { billTotals, paidAmount, refundedAmount, type BillMethod } from "@/lib/bills-data";
+import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { apiPost, ApiClientError } from "@/lib/api-client";
 import { useSession } from "@/lib/session";
@@ -154,7 +154,7 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
           {t.discount > 0 && <Line label={`Discount ${bill.discountPct}%`} value={`− ${rs(t.discount)}`} tone="save" />}
           {t.service > 0 && <Line label="Service charge 5%" value={rs(t.service)} tone="muted" />}
           {t.delivery > 0 && <Line label="Delivery" value={rs(t.delivery)} tone="muted" />}
-          <Line label="Sales tax 16%" value={rs(t.tax)} tone="muted" />
+          <Line label={`Sales tax ${t.taxPct}%`} value={rs(t.tax)} tone="muted" />
           <Line label="Total" value={rs(t.total)} strong />
         </>
       )}
@@ -178,22 +178,31 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
   const { settle } = useBillActions();
   const s = useSettings();
   const options = settleMethods(s);
-  const due = bill.totals.total;
   const empty = !bill.lines.length;
   const [picked, setMethod] = useState<BillMethod>("Cash");
   const method = options.includes(picked) ? picked : options[0];
+  const payKind = method === "Card" ? "card" : method === "JazzCash" || method === "Easypaisa" ? "wallet" : "cash";
+  const priced = billTotals(bill.lines, bill.type, bill.discountPct, payKind);
+  const due = priced.total;
   const [cash, setCash] = useState("");
-  const given = cash ? Number(cash.replace(/[^\d]/g, "")) || 0 : due;
+  const [submitting, setSubmitting] = useState(false);
+  const given = cash.trim() ? parseMoney(cash) : due;
   const short = method === "Cash" && given < due;
   const change = method === "Cash" ? given - due : 0;
 
-  const pay = () => {
-    if (empty || short) return;
-    const no = settle(bill, [{ method, amount: due, tendered: change > 0 ? given : undefined }]);
-    toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} by ${method}${change > 0 ? ` · give back ${rs(change)}` : ""}` });
-    if (drawerOpens(method === "Cash" ? "cash" : method === "Card" ? "card" : method === "Bank" ? "other" : "wallet", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
-    if (s.autoPrint) toast.success("Receipt printed", { description: receiptPrintText(s) });
-    onPaid(no);
+  const pay = async () => {
+    if (empty || short || submitting) return;
+    setSubmitting(true);
+    try {
+      const no = await settle(bill, [{ method, amount: due, tendered: change > 0 ? given : undefined }]);
+      if (no === null) return;
+      toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} by ${method}${change > 0 ? ` · give back ${rs(change)}` : ""}` });
+      if (drawerOpens(method === "Cash" ? "cash" : method === "Card" ? "card" : method === "Bank" ? "other" : "wallet", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
+      if (s.autoPrint) toast.success("Receipt printed", { description: receiptPrintText(s) });
+      onPaid(no);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -201,6 +210,7 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
       <p className="text-[12.5px] text-muted-foreground">Amount due</p>
       <p className="mt-0.5 text-[32px] leading-none font-bold tracking-[-0.04em] tabular-nums">{rs(due)}</p>
       {bill.discountPct > 0 && <p className="mt-1.5 text-[12px] text-[#16a34a] dark:text-[#4ade80]">{bill.discountPct}% discount included</p>}
+      {priced.taxPct !== bill.totals.taxPct && <p className="mt-1 text-[12px] text-[#16a34a] dark:text-[#4ade80]">{method} tax rate ({priced.taxPct}%) applied</p>}
 
       <div className="mt-4 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Paid by">
         {options.map((m) => {
@@ -248,9 +258,9 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
           <label className="flex h-10 items-center gap-2 rounded-[10px] border px-3 text-[13px] focus-within:ring-2 focus-within:ring-ring/40">
             <span className="text-muted-foreground">Cash received</span>
             <input
-              inputMode="numeric"
+              inputMode="decimal"
               value={cash}
-              onChange={(e) => setCash(e.target.value)}
+              onChange={(e) => setCash(cleanMoneyInput(e.target.value))}
               placeholder={String(due)}
               aria-invalid={short}
               className="h-full min-w-0 flex-1 bg-transparent text-right font-semibold tabular-nums outline-none placeholder:text-foreground/40"
@@ -262,8 +272,8 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
         </div>
       )}
 
-      <Button className={cn(PRIMARY, "mt-4 h-12 w-full rounded-[14px] text-[15px]")} disabled={empty || short} onClick={pay}>
-        <Check /> {PAY_LABEL[method](rs(due))}
+      <Button className={cn(PRIMARY, "mt-4 h-12 w-full rounded-[14px] text-[15px]")} disabled={empty || short || submitting} onClick={() => void pay()}>
+        <Check /> {submitting ? "Recording payment…" : PAY_LABEL[method](rs(due))}
       </Button>
       <div className="mt-2 grid grid-cols-2 gap-2">
         <Button variant="outline" className="h-10 rounded-[12px]" disabled={empty || due < 2 || !s.splitBill} title={s.splitBill ? undefined : "Splitting is switched off in Settings › Billing"} onClick={onSplit}>

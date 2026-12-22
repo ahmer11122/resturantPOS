@@ -6,10 +6,11 @@ import { usePos, type CartLine, type Order } from "@/components/pos/pos-store";
 import { useTables } from "@/components/tables/tables-store";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { useMenu } from "@/components/menu/menu-store";
-import { askManagerToken } from "@/components/manager-approval";
-import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
+import { approveIf, askManagerToken } from "@/components/manager-approval";
+import { apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import { newId } from "@/lib/id";
 import { useSession } from "@/lib/session";
+import { getSettings } from "@/lib/settings";
 import { toast } from "@/lib/toast";
 import {
   billTotals,
@@ -135,18 +136,22 @@ function serverToClosedBill(b: ServerBillDto): ClosedBill {
 
 interface BillsState {
   closed: ClosedBill[];
+  /** Live open/parked server bills from `GET /api/bills` */
+  openBills: BillView[];
+  /** True once `GET /api/bills` has answered with authoritative server data */
+  isServerBacked: boolean;
   /** DB `orders.id` indexed by `billNo` for live SQLite bills */
   serverIdByBillNo: Record<number, string>;
   /** tables whose seeded tab has been settled, so a new party there starts a fresh bill */
   usedTabs: Set<string>;
   addClosed: (b: ClosedBill, fromTab?: string) => void;
-  refund: (no: number, amount: number, reason: string) => void;
+  refund: (no: number, amount: number, reason: string) => Promise<boolean>;
   /** discounts given to open bills from the Bills screen, by bill key (null clears it) */
   discounts: Record<string, number>;
   setDiscount: (key: string, pct: number | null) => void;
   /** items changed on open bills from the Bills screen, by bill key: the new lines and what changed */
   edits: Record<string, { lines?: BillLine[]; changes: BillChange[] }>;
-  saveEdit: (key: string, lines: BillLine[], change: BillChange) => void;
+  saveEdit: (key: string, lines: BillLine[] | undefined, change: BillChange) => void;
   clearEdit: (key: string) => void;
   /** the bill moved to the terminal: its lines now come from the POS order, only the change history stays here */
   keepHistoryOnly: (key: string) => void;
@@ -161,6 +166,41 @@ const nowMinutes = () => {
   const d = new Date();
   return d.getHours() * 60 + d.getMinutes();
 };
+
+function serverToOpenBillView(b: ServerBillDto): BillView {
+  const lines: BillLine[] = b.lines
+    .filter((l) => l.qty > 0)
+    .map((l) => ({
+      serverLineId: l.id,
+      name: l.name,
+      detail: l.detail || undefined,
+      qty: l.qty,
+      unit: l.unitPrice,
+      round: l.roundNo,
+    }));
+  const type = mapServiceType(b.serviceType);
+  const minutesOpen = Math.max(0, Math.floor((Date.now() - b.openedAt) / 60_000));
+  return {
+    key: b.tableNo ? `t-${b.tableNo}` : `srv-${b.billNo}`,
+    serverId: b.id,
+    no: b.billNo,
+    state: "open",
+    type,
+    table: b.tableNo ?? undefined,
+    customer: b.customerName.trim() || undefined,
+    guests: b.serviceType === "dine-in" ? b.guests : undefined,
+    server: b.serverName ?? undefined,
+    cashier: b.cashierName ?? undefined,
+    opened: fmtClock(b.openedAt),
+    sortAt: -minutesOpen,
+    lines,
+    discountPct: b.discountPct,
+    totals: billTotals(lines, type, b.discountPct),
+    payments: [],
+    refunds: [],
+    minutesOpen,
+  };
+}
 
 export function BillsProvider({ children }: { children: ReactNode }) {
   const session = useSession();
@@ -191,14 +231,21 @@ export function BillsProvider({ children }: { children: ReactNode }) {
     return map;
   }, [billsQuery.data]);
 
+  const isServerBacked = billsQuery.isSuccess;
+
   const closed = useMemo(() => {
     if (!billsQuery.isSuccess) return localClosed;
-    const serverClosed = billsQuery.data.bills
+    return billsQuery.data.bills
       .filter((b) => b.status === "closed" || b.status === "voided" || b.status === "cancelled")
       .map(serverToClosedBill);
-    if (serverClosed.length > 0) return serverClosed;
-    return localClosed;
   }, [billsQuery.isSuccess, billsQuery.data, localClosed]);
+
+  const openBills = useMemo(() => {
+    if (!billsQuery.isSuccess) return [];
+    return billsQuery.data.bills
+      .filter((b) => b.status === "open" || b.status === "parked")
+      .map(serverToOpenBillView);
+  }, [billsQuery.isSuccess, billsQuery.data]);
 
   const addClosed = useCallback((b: ClosedBill, fromTab?: string) => {
     setLocalClosed((l) => [b, ...l.filter((x) => x.no !== b.no)]);
@@ -206,11 +253,23 @@ export function BillsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refund = useCallback(
-    (no: number, amount: number, reason: string) => {
+    async (no: number, amount: number, reason: string): Promise<boolean> => {
+      const cfg = getSettings();
       const serverId = serverIdByBillNo[no];
       const actor = session?.member?.name ?? CASHIER;
 
       if (!serverId) {
+        const needsLocalPin = cfg.refundsNeedManager && session?.member?.role !== "manager";
+        if (
+          !(await approveIf(
+            needsLocalPin,
+            `Approve a Rs ${amount.toLocaleString("en-PK")} refund`,
+            `Bill #${no} · ${reason}`,
+            "refund",
+          ))
+        ) {
+          return false;
+        }
         setLocalClosed((l) =>
           l.map((b) =>
             b.no === no
@@ -218,36 +277,42 @@ export function BillsProvider({ children }: { children: ReactNode }) {
               : b,
           ),
         );
-        return;
+        return true;
       }
 
-      void (async () => {
-        try {
-          let approvalToken: string | undefined;
-          if (!session?.perms?.includes("refunds")) {
-            const approved = await askManagerToken({
-              title: `Approve Rs ${amount} refund`,
-              detail: `Bill #${no} · ${reason}`,
-              action: "refund",
-              entityId: serverId,
-              maxAmount: amount,
-            });
-            if (!approved) return;
-            approvalToken = approved.approvalToken;
-          }
-
-          await apiPost(
-            `/api/bills/${encodeURIComponent(serverId)}/refund`,
-            { amount, reason },
-            { idempotencyKey: newId(), approvalToken },
-          );
-          await queryClient.invalidateQueries({ queryKey: ["bills"] });
-          await queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
-        } catch (err) {
-          const message = err instanceof ApiClientError ? err.message : "Could not record refund";
-          toast.error(message);
+      try {
+        let approvalToken: string | undefined;
+        const needsToken =
+          session?.member?.role !== "manager" &&
+          (!session?.perms?.includes("refunds") || cfg.refundsNeedManager);
+        if (needsToken) {
+          const approved = await askManagerToken({
+            title: `Approve a Rs ${amount.toLocaleString("en-PK")} refund`,
+            detail: `Bill #${no} · ${reason}`,
+            action: "refund",
+            entityId: serverId,
+            maxAmount: amount,
+          });
+          if (!approved) return false;
+          approvalToken = approved.approvalToken;
         }
-      })();
+
+        await apiPost(
+          `/api/bills/${encodeURIComponent(serverId)}/refund`,
+          { amount, reason },
+          { idempotencyKey: newId(), approvalToken },
+        );
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["bills"] }),
+          queryClient.invalidateQueries({ queryKey: ["shift", "current"] }),
+          queryClient.invalidateQueries({ queryKey: ["reports", "overview"] }),
+        ]);
+        return true;
+      } catch (err) {
+        const message = err instanceof ApiClientError ? err.message : "Could not record refund";
+        toast.error(message);
+        return false;
+      }
     },
     [serverIdByBillNo, session, queryClient],
   );
@@ -261,8 +326,14 @@ export function BillsProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const saveEdit = useCallback((key: string, lines: BillLine[], change: BillChange) => {
-    setEdits((e) => ({ ...e, [key]: { lines, changes: [...(e[key]?.changes ?? []), change] } }));
+  const saveEdit = useCallback((key: string, lines: BillLine[] | undefined, change: BillChange) => {
+    setEdits((e) => ({
+      ...e,
+      [key]: {
+        ...(lines ? { lines } : {}),
+        changes: [...(e[key]?.changes ?? []), change],
+      },
+    }));
   }, []);
 
   const clearEdit = useCallback((key: string) => {
@@ -281,6 +352,8 @@ export function BillsProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     () => ({
       closed,
+      openBills,
+      isServerBacked,
       serverIdByBillNo,
       usedTabs,
       addClosed,
@@ -294,6 +367,8 @@ export function BillsProvider({ children }: { children: ReactNode }) {
     }),
     [
       closed,
+      openBills,
+      isServerBacked,
       serverIdByBillNo,
       usedTabs,
       addClosed,
@@ -354,7 +429,7 @@ export interface BillView {
 }
 
 export const posLines = (lines: CartLine[]): BillLine[] =>
-  lines.map((l) => ({ name: l.name, detail: [l.variant, ...l.modifiers].filter(Boolean).join(" · ") || undefined, qty: l.qty, unit: l.unitPrice }));
+  lines.map((l) => ({ serverLineId: l.serverLineId, name: l.name, detail: [l.variant, ...l.modifiers].filter(Boolean).join(" · ") || undefined, qty: l.qty, unit: l.unitPrice }));
 
 /** A bill's history from the Bills screen and from the terminal together; undefined when there is none. */
 export const mergeChanges = (a?: BillChange[], b?: BillChange[]) => (a?.length || b?.length ? [...(a ?? []), ...(b ?? [])] : undefined);
@@ -416,9 +491,9 @@ function openFromOrder(o: Order, extra: Partial<BillView> = {}): BillView {
   };
 }
 
-/** Every bill of the day: open ones from the floor and the terminal, then the closed ones. */
+/** Every bill of the day: open ones from the server/floor/terminal, then the closed ones. */
 export function useAllBills(): BillView[] {
-  const { closed, serverIdByBillNo, usedTabs, discounts, edits } = useBills();
+  const { closed, openBills, isServerBacked, serverIdByBillNo, usedTabs, discounts, edits } = useBills();
   const { tables } = useTables();
   const { state } = usePos();
 
@@ -426,37 +501,76 @@ export function useAllBills(): BillView[] {
     const orders = [state.order, ...state.held].filter((o) => o.lines.length);
     const open: BillView[] = [];
 
-    // seated tables: their POS order if they have one, else the tab they ran up before the shift
-    for (const t of tables) {
-      if (t.status !== "occupied" && t.status !== "billing") continue;
-      const order = orders.find((o) => o.type === "dine-in" && o.table === t.no);
-      // already paid before the meal: nothing open unless they have ordered again
-      if (t.prepaid && !order) continue;
-      const tab = !usedTabs.has(t.no) ? OPEN_TABS[t.no] : undefined;
-      const common = { table: t.no, guests: t.guests, server: t.server, billRequested: t.status === "billing", minutesOpen: t.mins, sortAt: -t.mins, opened: "" };
-      if (order) {
-        open.push(openFromOrder(order, { ...common, key: `t-${t.no}` }));
-      } else {
-        const lines = tab?.lines ?? [];
-        open.push({
-          key: `t-${t.no}`,
-          serverId: tab?.no ? serverIdByBillNo[tab.no] : undefined,
-          no: tab?.no,
-          state: "open",
-          type: "dine-in",
-          lines,
-          discountPct: 0,
-          totals: billTotals(lines, "dine-in"),
-          payments: [],
-          refunds: [],
-          ...common,
-        });
+    if (isServerBacked) {
+      const seenOrderNos = new Set<number>();
+      const seenServerIds = new Set<string>();
+      for (const sb of openBills) {
+        if (sb.serverId) seenServerIds.add(sb.serverId);
+        if (sb.no) seenOrderNos.add(sb.no);
+        const matchingOrder = orders.find(
+          (o) =>
+            (sb.serverId && o.serverId === sb.serverId) ||
+            (sb.no && o.number === sb.no),
+        );
+        const tableRow = sb.table ? tables.find((t) => t.no === sb.table) : undefined;
+        const merged = matchingOrder
+          ? openFromOrder(matchingOrder, {
+              ...sb,
+              key: sb.key,
+              posNumber: matchingOrder.number,
+              billRequested: tableRow?.status === "billing",
+              minutesOpen: tableRow?.mins ?? sb.minutesOpen,
+              sortAt: -(tableRow?.mins ?? sb.minutesOpen ?? 0),
+            })
+          : {
+              ...sb,
+              billRequested: tableRow?.status === "billing",
+            };
+        open.push(merged);
       }
-    }
-    // takeaway and delivery orders waiting on the terminal
-    for (const o of orders) {
-      if (o.type === "dine-in") continue;
-      open.push(openFromOrder(o, { sortAt: 0, minutesOpen: 0 }));
+      // Also surface local unsent POS orders not yet persisted on the server
+      for (const o of orders) {
+        if (o.serverId && seenServerIds.has(o.serverId)) continue;
+        if (!o.serverId && seenOrderNos.has(o.number)) continue;
+        open.push(
+          openFromOrder(o, {
+            key: o.type === "dine-in" && o.table ? `t-${o.table}` : `pos-${o.number}`,
+            sortAt: 0,
+            minutesOpen: 0,
+          }),
+        );
+      }
+    } else {
+      // Unauthenticated preview fallback before server data loads
+      for (const t of tables) {
+        if (t.status !== "occupied" && t.status !== "billing") continue;
+        const order = orders.find((o) => o.type === "dine-in" && o.table === t.no);
+        if (t.prepaid && !order) continue;
+        const tab = !usedTabs.has(t.no) ? OPEN_TABS[t.no] : undefined;
+        const common = { table: t.no, guests: t.guests, server: t.server, billRequested: t.status === "billing", minutesOpen: t.mins, sortAt: -t.mins, opened: "" };
+        if (order) {
+          open.push(openFromOrder(order, { ...common, key: `t-${t.no}` }));
+        } else {
+          const lines = tab?.lines ?? [];
+          open.push({
+            key: `t-${t.no}`,
+            serverId: tab?.no ? serverIdByBillNo[tab.no] : undefined,
+            no: tab?.no,
+            state: "open",
+            type: "dine-in",
+            lines,
+            discountPct: 0,
+            totals: billTotals(lines, "dine-in"),
+            payments: [],
+            refunds: [],
+            ...common,
+          });
+        }
+      }
+      for (const o of orders) {
+        if (o.type === "dine-in") continue;
+        open.push(openFromOrder(o, { sortAt: 0, minutesOpen: 0 }));
+      }
     }
 
     // items changed and discounts given on the Bills screen win over what the order was rung up with
@@ -473,7 +587,7 @@ export function useAllBills(): BillView[] {
       .sort((a, b) => b.sortAt - a.sortAt || (b.no ?? 0) - (a.no ?? 0));
     open.sort((a, b) => Number(b.billRequested) - Number(a.billRequested) || a.sortAt - b.sortAt);
     return [...open, ...done];
-  }, [closed, serverIdByBillNo, usedTabs, discounts, edits, tables, state.order, state.held]);
+  }, [closed, openBills, isServerBacked, serverIdByBillNo, usedTabs, discounts, edits, tables, state.order, state.held]);
 }
 
 /* ------------------------------------------------------------ actions that touch several stores */
@@ -481,41 +595,134 @@ export function useAllBills(): BillView[] {
 export function useBillActions() {
   const queryClient = useQueryClient();
   const session = useSession();
-  const { addClosed, refund, setDiscount, clearEdit, keepHistoryOnly, serverIdByBillNo } = useBills();
+  const { addClosed, openBills, refund, setDiscount, clearEdit, keepHistoryOnly, serverIdByBillNo } = useBills();
   const { state, dispatch } = usePos();
   const { items } = useMenu();
   const tables = useTables();
   const { recordSale } = useDashboard();
   const actorName = session?.member?.name ?? CASHIER;
 
-  /** Take payment for an open bill: it closes, the table goes to cleaning and the sale counts. */
-  const settle = (b: BillView, payments: BillPayment[]) => {
+  /** Apply or remove a discount on an open bill, persisting to SQLite with scoped manager approval when needed. */
+  const applyDiscount = async (b: BillView, value: number): Promise<boolean> => {
+    const cfg = getSettings();
+    const serverId = b.serverId ?? (b.no ? serverIdByBillNo[b.no] : undefined);
+    const isAuthed = Boolean(session && !session.locked);
+
+    if (isAuthed && serverId) {
+      let approvalToken: string | undefined;
+      const needsToken =
+        value > 0 &&
+        session?.member?.role !== "manager" &&
+        (!session?.perms?.includes("discounts") || value > cfg.discountMax);
+      if (needsToken) {
+        const approved = await askManagerToken({
+          title: `Approve a ${value}% discount`,
+          detail: `Bill #${b.no ?? ""} · above allowed limit`,
+          action: "discount",
+          entityId: serverId,
+          params: { discountPct: value },
+        });
+        if (!approved) return false;
+        approvalToken = approved.approvalToken;
+      }
+      try {
+        await apiPatch(
+          `/api/orders/${encodeURIComponent(serverId)}/discount`,
+          { discountPct: value },
+          { approvalToken },
+        );
+        setDiscount(b.key, null);
+        if (state.order.serverId === serverId) {
+          dispatch({ type: "discount", value, serverDiscountPct: value });
+        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["bills"] }),
+          queryClient.invalidateQueries({ queryKey: ["orders", "open"] }),
+        ]);
+        return true;
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Could not apply discount";
+        toast.error(msg);
+        return false;
+      }
+    }
+
+    if (
+      !(await approveIf(
+        value > cfg.discountMax,
+        `Approve a ${value}% discount`,
+        `Above the ${cfg.discountMax}% cashiers can give`,
+        "discount",
+      ))
+    ) {
+      return false;
+    }
+    setDiscount(b.key, value);
+    if (b.posNumber && state.order.number === b.posNumber) {
+      dispatch({ type: "discount", value });
+    }
+    return true;
+  };
+
+  /** Take payment for an open bill (supports multi-tender split payments). Awaits server before updating local state. */
+  const settle = async (b: BillView, payments: BillPayment[]): Promise<number | null> => {
     const no = b.no ?? b.posNumber ?? Math.floor(Date.now() / 1000) % 100000;
     const at = clockTime();
     const serverId = b.serverId ?? (b.no ? serverIdByBillNo[b.no] : undefined);
-    const primary = payments[0];
 
-    if (serverId && primary) {
-      const apiMethod = primary.method === "Coupon" ? "Cash" : primary.method;
-      void apiPost(
-        `/api/orders/${encodeURIComponent(serverId)}/pay`,
-        {
-          method: apiMethod,
-          tendered: primary.tendered,
-          discountPct: b.discountPct,
-        },
-        { idempotencyKey: newId() },
-      )
-        .then(() => {
-          void queryClient.invalidateQueries({ queryKey: ["bills"] });
-          void queryClient.invalidateQueries({ queryKey: ["tables"] });
-          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
-          void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
-        })
-        .catch((err) => {
-          const msg = err instanceof ApiClientError ? err.message : "Server payment failed";
-          toast.error(msg);
+    if (serverId && payments.length > 0) {
+      const cfg = getSettings();
+      const serverBill = openBills.find((x) => x.serverId === serverId);
+      const unpersistedDiscount = b.discountPct > 0 && b.discountPct !== (serverBill?.discountPct ?? 0);
+      const needsToken =
+        unpersistedDiscount &&
+        session?.member?.role !== "manager" &&
+        (!session?.perms?.includes("discounts") || b.discountPct > cfg.discountMax);
+      let approvalToken: string | undefined;
+      if (needsToken) {
+        const approved = await askManagerToken({
+          title: `Approve a ${b.discountPct}% discount`,
+          detail: `Bill #${no}`,
+          action: "discount",
+          entityId: serverId,
+          params: { discountPct: b.discountPct },
         });
+        if (!approved) return null;
+        approvalToken = approved.approvalToken;
+      }
+
+      const apiPayments = payments.map((p) => ({
+        method: p.method === "Coupon" ? "Cash" : p.method,
+        amount: Math.round(p.amount),
+        ...(p.tendered !== undefined ? { tendered: Math.round(p.tendered) } : {}),
+      }));
+      try {
+        const payBody =
+          apiPayments.length === 1
+            ? {
+                method: apiPayments[0].method,
+                ...(apiPayments[0].tendered !== undefined ? { tendered: apiPayments[0].tendered } : {}),
+                discountPct: b.discountPct,
+              }
+            : {
+                payments: apiPayments,
+                discountPct: b.discountPct,
+              };
+        await apiPost(
+          `/api/orders/${encodeURIComponent(serverId)}/pay`,
+          payBody,
+          { idempotencyKey: newId(), approvalToken },
+        );
+        void queryClient.invalidateQueries({ queryKey: ["bills"] });
+        void queryClient.invalidateQueries({ queryKey: ["tables"] });
+        void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+        void queryClient.invalidateQueries({ queryKey: ["reports", "overview"] });
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Server payment failed";
+        toast.error(msg);
+        return null;
+      }
     }
 
     addClosed(
@@ -543,44 +750,59 @@ export function useBillActions() {
     setDiscount(b.key, null);
     clearEdit(b.key);
     const main = payments[0]?.method ?? "Cash";
-    recordSale({ cashier: actorName, where: b.table ? `Table ${b.table}` : b.type === "takeaway" ? "Takeaway" : "Delivery", amount: b.totals.total, pay: main === "Foodpanda" ? "Online" : main, branch: "gulberg" });
+    const collected = payments.length ? payments.reduce((a, p) => a + p.amount, 0) : b.totals.total;
+    recordSale({ cashier: actorName, where: b.table ? `Table ${b.table}` : b.type === "takeaway" ? "Takeaway" : "Delivery", amount: collected, pay: main === "Foodpanda" ? "Online" : main, branch: "gulberg" });
     return no;
   };
 
-  /** Cancel an open bill before any payment. It is kept on record as voided. */
-  const voidOpen = (b: BillView, reason: string) => {
+  /** Cancel an open bill before any payment. Awaits server confirmation before clearing local state. */
+  const voidOpen = async (
+    b: BillView,
+    reason: string,
+    opts?: { skipServer?: boolean },
+  ): Promise<number | null> => {
+    const cfg = getSettings();
     const at = clockTime();
     const no = b.no ?? b.posNumber ?? Math.floor(Date.now() / 1000) % 100000;
     const serverId = b.serverId ?? (b.no ? serverIdByBillNo[b.no] : undefined);
 
-    if (serverId) {
-      void (async () => {
-        try {
-          let approvalToken: string | undefined;
-          if (!session?.perms?.includes("voids")) {
-            const approved = await askManagerToken({
-              title: `Void bill #${no}`,
-              detail: reason,
-              action: "void",
-              entityId: serverId,
-              maxAmount: b.totals.total,
-            });
-            if (!approved) return;
-            approvalToken = approved.approvalToken;
-          }
-          await apiPost(
-            `/api/bills/${encodeURIComponent(serverId)}/void`,
-            { reason },
-            { approvalToken },
-          );
-          await queryClient.invalidateQueries({ queryKey: ["bills"] });
-          await queryClient.invalidateQueries({ queryKey: ["tables"] });
-          await queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
-        } catch (err) {
-          const msg = err instanceof ApiClientError ? err.message : "Could not void bill";
-          toast.error(msg);
+    if (serverId && !opts?.skipServer) {
+      try {
+        let approvalToken: string | undefined;
+        const needsToken =
+          session?.member?.role !== "manager" &&
+          (!session?.perms?.includes("voids") || (cfg.pinVoids && b.totals.total > cfg.voidLimit));
+        if (needsToken) {
+          const maxAmount = Math.max(b.totals.total, billTotals(b.lines, b.type, 0).total);
+          const approved = await askManagerToken({
+            title: `Void bill #${no}`,
+            detail: reason,
+            action: "void",
+            entityId: serverId,
+            maxAmount,
+          });
+          if (!approved) return null;
+          approvalToken = approved.approvalToken;
         }
-      })();
+        await apiPost(
+          `/api/bills/${encodeURIComponent(serverId)}/void`,
+          { reason },
+          { approvalToken },
+        );
+        await queryClient.invalidateQueries({ queryKey: ["bills"] });
+        await queryClient.invalidateQueries({ queryKey: ["tables"] });
+        await queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Could not void bill";
+        toast.error(msg);
+        return null;
+      }
+    } else if (!serverId && !opts?.skipServer) {
+      const needsPin =
+        cfg.pinVoids && b.totals.total > cfg.voidLimit && session?.member?.role !== "manager";
+      if (!(await approveIf(needsPin, `Approve voiding bill #${no}`, reason, "void"))) {
+        return null;
+      }
     }
 
     addClosed(
@@ -674,7 +896,7 @@ export function useBillActions() {
     return true;
   };
 
-  return { settle, voidOpen, refund, setDiscount, openOnTerminal };
+  return { settle, voidOpen, refund, setDiscount, applyDiscount, openOnTerminal };
 }
 
 /** "7:42 PM" for a bill opened this many minutes ago. */
@@ -683,7 +905,7 @@ export function timeAgo(mins: number) {
 }
 
 /** A paid order from the POS terminal, written into today's bills. */
-export function closedFromOrder(o: Order, payments: BillPayment[]): ClosedBill {
+export function closedFromOrder(o: Order, payments: BillPayment[], cashierName = CASHIER): ClosedBill {
   const at = clockTime();
   return {
     no: o.number,
@@ -691,7 +913,7 @@ export function closedFromOrder(o: Order, payments: BillPayment[]): ClosedBill {
     table: o.table ?? undefined,
     customer: o.customer.name.trim() || undefined,
     guests: o.type === "dine-in" ? o.guests : undefined,
-    cashier: CASHIER,
+    cashier: cashierName,
     openedAt: at,
     closedAt: at,
     sortAt: nowMinutes(),

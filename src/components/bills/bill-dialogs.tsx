@@ -11,8 +11,7 @@ import { PRIMARY } from "@/components/tables/layout-editor";
 import { billTotals, paidAmount, refundedAmount, REFUND_REASONS, VOID_REASONS, type BillMethod } from "@/lib/bills-data";
 import type { Settings } from "@/lib/settings";
 import { billCode, useSettings } from "@/lib/use-settings";
-import { approveIf } from "@/components/manager-approval";
-import { rs } from "@/lib/format";
+import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useBillActions, type BillView } from "./bills-store";
 
@@ -89,18 +88,29 @@ export function SplitDialog({ bill, onClose, onDone }: { bill: BillView; onClose
   const { settle } = useBillActions();
   const s = useSettings();
   const options = settleMethods(s);
-  const due = bill.totals.total;
   const [n, setN] = useState(Math.min(Math.max(bill.guests ?? 2, 2), 8));
   const [methods, setMethods] = useState<BillMethod[]>(() => Array<BillMethod>(12).fill(options[0]));
+  const [submitting, setSubmitting] = useState(false);
+  const activeMethods = methods.slice(0, n);
+  const allReduced = activeMethods.every((m) => m === "Card" || m === "JazzCash" || m === "Easypaisa");
+  const payKind = allReduced ? (activeMethods[0] === "Card" ? "card" : "wallet") : "cash";
+  const due = billTotals(bill.lines, bill.type, bill.discountPct, payKind).total;
   const parts = shares(due, n);
   const setMethod = (i: number, m: BillMethod) => setMethods((l) => l.map((x, j) => (j === i ? m : x)));
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const no = settle(bill, parts.map((amount, i) => ({ method: methods[i], amount })));
-    const used = methods.slice(0, n).filter((m, i, a) => a.indexOf(m) === i).join(" + ");
-    toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} split ${n} ways · ${used}` });
-    onDone(no);
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const no = await settle(bill, parts.map((amount, i) => ({ method: methods[i], amount })));
+      if (no === null) return;
+      const used = methods.slice(0, n).filter((m, i, a) => a.indexOf(m) === i).join(" + ");
+      toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} split ${n} ways · ${used}` });
+      onDone(no);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -155,8 +165,8 @@ export function SplitDialog({ bill, onClose, onDone }: { bill: BillView; onClose
             <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" className={cn(PRIMARY, "h-10 px-5")}>
-              Take {n} payments · {rs(due)}
+            <Button type="submit" disabled={submitting} className={cn(PRIMARY, "h-10 px-5")}>
+              {submitting ? "Recording…" : `Take ${n} payments · ${rs(due)}`}
             </Button>
           </Foot>
         </form>
@@ -168,21 +178,28 @@ export function SplitDialog({ bill, onClose, onDone }: { bill: BillView; onClose
 /* ------------------------------------------------------------ discount */
 
 export function DiscountDialog({ bill, onClose }: { bill: BillView; onClose: () => void }) {
-  const { setDiscount } = useBillActions();
+  const { applyDiscount } = useBillActions();
   const s = useSettings();
   const presets = s.discountPresets.filter((p) => p > 0).slice(0, 8);
   const [pct, setPct] = useState(bill.discountPct ? String(bill.discountPct) : "");
-  const value = Math.min(Number(pct.replace(/[^\d]/g, "")) || 0, 100);
+  const [submitting, setSubmitting] = useState(false);
+  const value = Math.min(parseMoney(pct), 100);
   // Settings › Discounts: above this a manager has to approve with their PIN
   const needsManager = value > s.discountMax;
   const after = billTotals(bill.lines, bill.type, value);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!(await approveIf(needsManager, `Approve a ${value}% discount`, `${billTitle(bill)} · above the ${s.discountMax}% cashiers can give`))) return;
-    setDiscount(bill.key, value);
-    toast.success(value ? `${value}% discount applied` : "Discount removed", { description: `${billTitle(bill)} · now ${rs(after.total)}` });
-    onClose();
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const ok = await applyDiscount(bill, value);
+      if (!ok) return;
+      toast.success(value ? `${value}% discount applied` : "Discount removed", { description: `${billTitle(bill)} · now ${rs(after.total)}` });
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -228,8 +245,8 @@ export function DiscountDialog({ bill, onClose }: { bill: BillView; onClose: () 
             <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" className={cn(PRIMARY, "h-10 px-5")}>
-              {value ? `Apply ${value}%` : "Save"}
+            <Button type="submit" disabled={submitting} className={cn(PRIMARY, "h-10 px-5")}>
+              {submitting ? "Applying…" : value ? `Apply ${value}%` : "Save"}
             </Button>
           </Foot>
         </form>
@@ -242,14 +259,14 @@ export function DiscountDialog({ bill, onClose }: { bill: BillView; onClose: () 
 
 export function RefundDialog({ bill, onClose }: { bill: BillView; onClose: () => void }) {
   const { refund } = useBillActions();
-  const s = useSettings();
   const left = paidAmount(bill) - refundedAmount(bill);
   const [whole, setWhole] = useState(true);
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("");
   const [other, setOther] = useState("");
   const [tried, setTried] = useState(false);
-  const value = whole ? left : Number(amount.replace(/[^\d]/g, "")) || 0;
+  const [submitting, setSubmitting] = useState(false);
+  const value = whole ? left : parseMoney(amount);
   const why = reason === "Other" ? other.trim() : reason;
   const error = !value ? "Enter an amount" : value > left ? `You can refund up to ${rs(left)}` : !why ? "Choose a reason" : null;
   const back = bill.payments.map((p) => p.method).filter((m, i, a) => a.indexOf(m) === i).join(" and ");
@@ -257,12 +274,16 @@ export function RefundDialog({ bill, onClose }: { bill: BillView; onClose: () =>
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setTried(true);
-    if (error || !bill.no) return;
-    // Settings › Security › refunds need a manager
-    if (!(await approveIf(s.refundsNeedManager, `Approve a ${rs(value)} refund`, `${billTitle(bill)} · ${why}`))) return;
-    refund(bill.no, value, why);
-    toast.success(`${rs(value)} refunded`, { description: `${billTitle(bill)} · ${why}` });
-    onClose();
+    if (error || !bill.no || submitting) return;
+    setSubmitting(true);
+    try {
+      const ok = await refund(bill.no, value, why);
+      if (!ok) return;
+      toast.success(`${rs(value)} refunded`, { description: `${billTitle(bill)} · ${why}` });
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -291,7 +312,7 @@ export function RefundDialog({ bill, onClose }: { bill: BillView; onClose: () =>
             {!whole && (
               <div className="grid gap-2">
                 <Label htmlFor="refund-amount">Amount</Label>
-                <Input id="refund-amount" inputMode="numeric" autoFocus placeholder={String(Math.min(left, 500))} value={amount} onChange={(e) => setAmount(e.target.value)} className="h-11 rounded-2xl text-base font-semibold tabular-nums" />
+                <Input id="refund-amount" inputMode="decimal" autoFocus placeholder={String(Math.min(left, 500))} value={amount} onChange={(e) => setAmount(cleanMoneyInput(e.target.value))} className="h-11 rounded-2xl text-base font-semibold tabular-nums" />
               </div>
             )}
             <div className="grid gap-2">
@@ -305,8 +326,8 @@ export function RefundDialog({ bill, onClose }: { bill: BillView; onClose: () =>
             <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" className="h-10 rounded-full bg-[#dc2626] px-5 text-white hover:bg-[#c81e1e]">
-              Refund {value && value <= left ? rs(value) : ""}
+            <Button type="submit" disabled={submitting} className="h-10 rounded-full bg-[#dc2626] px-5 text-white hover:bg-[#c81e1e]">
+              {submitting ? "Refunding…" : `Refund ${value && value <= left ? rs(value) : ""}`}
             </Button>
           </Foot>
         </form>
@@ -324,15 +345,21 @@ export function VoidDialog({ bill, onClose, onDone }: { bill: BillView; onClose:
   const needsManager = s.pinVoids && bill.totals.total > s.voidLimit;
   const [reason, setReason] = useState("");
   const [tried, setTried] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setTried(true);
-    if (!reason) return;
-    if (!(await approveIf(needsManager, `Approve voiding ${billTitle(bill)}`, `${rs(bill.totals.total)} · ${reason}`))) return;
-    const no = voidOpen(bill, reason);
-    toast.success(`${billTitle({ no })} voided`, { description: reason });
-    onDone(no);
+    if (!reason || submitting) return;
+    setSubmitting(true);
+    try {
+      const no = await voidOpen(bill, reason);
+      if (no === null) return;
+      toast.success(`${billTitle({ no })} voided`, { description: reason });
+      onDone(no);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -350,8 +377,8 @@ export function VoidDialog({ bill, onClose, onDone }: { bill: BillView; onClose:
             <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" className="h-10 rounded-full bg-[#dc2626] px-5 text-white hover:bg-[#c81e1e]">
-              Void bill
+            <Button type="submit" disabled={submitting} className="h-10 rounded-full bg-[#dc2626] px-5 text-white hover:bg-[#c81e1e]">
+              {submitting ? "Voiding…" : "Void bill"}
             </Button>
           </Foot>
         </form>

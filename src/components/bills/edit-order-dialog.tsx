@@ -1,16 +1,22 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ChefHat, Minus, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { PRIMARY } from "@/components/tables/layout-editor";
+import { askManagerToken } from "@/components/manager-approval";
 import { useMenu } from "@/components/menu/menu-store";
 import { useKitchen } from "@/components/dashboard/kitchen-store";
+import { apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import { billTotals, REMOVE_REASONS, type BillChange, type BillLine } from "@/lib/bills-data";
+import { newId } from "@/lib/id";
 import { categories, type MenuItem } from "@/lib/menu-data";
 import type { KitchenItem, Station } from "@/lib/pos-data";
+import { useSession } from "@/lib/session";
+import { happyHourNow, useSettings } from "@/lib/use-settings";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { CASHIER, clockTime, useBills, type BillView } from "./bills-store";
@@ -21,6 +27,10 @@ import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 /** One row in the editor: a line already on the bill (`was` > 0) or one being added now (`was` = 0). */
 interface Draft {
   id: string;
+  serverLineId?: string;
+  menuItemId?: string;
+  variantId?: string;
+  modifierIds?: string[];
   name: string;
   detail?: string;
   unit: number;
@@ -36,13 +46,16 @@ const label = (d: Pick<Draft, "name" | "detail">) => (d.detail ? `${d.name} (${d
 /* ------------------------------------------------------------ options for one menu item */
 
 function ItemOptions({ item, onAdd, onBack }: { item: MenuItem; onAdd: (d: Omit<Draft, "id" | "was">) => void; onBack: () => void }) {
+  const s = useSettings();
   const [variant, setVariant] = useState(item.variants?.[0]?.id);
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [qty, setQty] = useState(1);
   const v = item.variants?.find((x) => x.id === variant);
   const groups = item.modifiers ?? [];
   const chosen = groups.flatMap((g) => g.options.filter((o) => picked[g.id]?.includes(o.id)));
-  const unit = (v?.price ?? item.price) + chosen.reduce((a, o) => a + o.price, 0);
+  const rawUnit = (v?.price ?? item.price) + chosen.reduce((a, o) => a + o.price, 0);
+  const hh = happyHourNow(s) && (s.happyOn === "all" || item.station === "Bar");
+  const unit = hh ? Math.round(rawUnit * (1 - s.happyPct / 100)) : rawUnit;
   const missing = groups.find((g) => g.required && !picked[g.id]?.length);
 
   const toggle = (gid: string, oid: string, single: boolean) =>
@@ -53,7 +66,19 @@ function ItemOptions({ item, onAdd, onBack }: { item: MenuItem; onAdd: (d: Omit<
 
   const add = () => {
     if (missing) return;
-    onAdd({ name: item.name, detail: [v?.label, ...chosen.map((o) => o.label)].filter(Boolean).join(" · ") || undefined, unit, qty, station: item.station });
+    onAdd({
+      menuItemId: item.id,
+      variantId: v?.id,
+      modifierIds: chosen.map((o) => o.id),
+      name: item.name,
+      detail:
+        [v?.label, ...chosen.map((o) => o.label), hh ? `Happy hour −${s.happyPct}%` : undefined]
+          .filter(Boolean)
+          .join(" · ") || undefined,
+      unit,
+      qty,
+      station: item.station,
+    });
   };
 
   return (
@@ -222,19 +247,33 @@ function MenuPicker({ onPick, onQuickAdd, counts }: { onPick: (i: MenuItem) => v
  * in the bill's history, so there is never a second receipt for the same table.
  */
 export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const s = useSettings();
   const { items } = useMenu();
-  const { saveEdit } = useBills();
+  const { saveEdit, serverIdByBillNo } = useBills();
   const { addTicket } = useKitchen();
   const stationOf = (name: string): Station => items.find((i) => i.name === name)?.station ?? "Kitchen";
 
   const [drafts, setDrafts] = useState<Draft[]>(() =>
-    bill.lines.map((l, i) => ({ id: `l${i}`, name: l.name, detail: l.detail, unit: l.unit, qty: l.qty, was: l.qty, round: l.round, station: stationOf(l.name) })),
+    bill.lines.map((l, i) => ({
+      id: `l${i}`,
+      serverLineId: l.serverLineId,
+      name: l.name,
+      detail: l.detail,
+      unit: l.unit,
+      qty: l.qty,
+      was: l.qty,
+      round: l.round,
+      station: stationOf(l.name),
+    })),
   );
   const [seq, setSeq] = useState(0);
   const [picking, setPicking] = useState<MenuItem | null>(null);
   const [reason, setReason] = useState("");
   const [pane, setPane] = useState<"menu" | "bill">("menu");
   const [tried, setTried] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const nextRound = bill.lines.length ? Math.max(...bill.lines.map((l) => l.round ?? 1)) + 1 : 1;
 
@@ -272,18 +311,96 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
   const needsReason = removedCount > 0 && !reason;
   const counts = drafts.reduce<Record<string, number>>((a, d) => ((a[d.name] = (a[d.name] ?? 0) + d.qty - d.was), a), {});
 
-  const save = () => {
+  const save = async () => {
     setTried(true);
-    if (!changed || needsReason || emptied) return;
+    if (!changed || needsReason || emptied || submitting) return;
+    const actorName = session?.member?.name ?? CASHIER;
     const at = clockTime();
     const change: BillChange = {
       at,
-      by: CASHIER,
+      by: actorName,
       round: addedCount ? nextRound : undefined,
       added: added.map((a) => ({ name: label(a), qty: a.qty })),
       removed: removed.map((r) => ({ name: label(r), qty: r.qty })),
       reason: removedCount ? reason : undefined,
     };
+
+    const serverId = bill.serverId ?? (bill.no ? serverIdByBillNo[bill.no] : undefined);
+    const isAuthed = Boolean(session && !session.locked);
+    if (isAuthed && serverId) {
+      setSubmitting(true);
+      try {
+        const reducedDrafts = drafts.filter((d) => d.was > 0 && d.qty < d.was && d.serverLineId);
+        // Phase 1: collect all required manager approval tokens before mutating any line
+        const tokenByLineId = new Map<string, string>();
+        for (const d of reducedDrafts) {
+          const voidQty = d.was - d.qty;
+          const lineAmount = voidQty * d.unit;
+          const needsToken =
+            session?.member?.role !== "manager" &&
+            (!session?.perms?.includes("voids") || (s.pinVoids && lineAmount > s.voidLimit));
+          if (needsToken) {
+            const approved = await askManagerToken({
+              title: `Approve removing ${voidQty}× ${d.name}`,
+              detail: `${billTitle(bill)} · ${reason}`,
+              action: "void",
+              entityId: serverId,
+              maxAmount: lineAmount,
+              params: { lineId: d.serverLineId!, voidQty },
+            });
+            if (!approved) return;
+            tokenByLineId.set(d.serverLineId!, approved.approvalToken);
+          }
+        }
+
+        // Phase 2: apply line reductions / voids
+        for (const d of reducedDrafts) {
+          await apiPatch(
+            `/api/orders/${encodeURIComponent(serverId)}/lines/${encodeURIComponent(d.serverLineId!)}`,
+            { qty: d.qty, reason },
+            { approvalToken: tokenByLineId.get(d.serverLineId!) },
+          );
+        }
+
+        // Phase 3: apply line increments + new lines in one round
+        const lineIncrements = drafts
+          .filter((d) => d.was > 0 && d.qty > d.was && d.serverLineId)
+          .map((d) => ({ lineId: d.serverLineId!, addQty: d.qty - d.was }));
+        const newApiLines = drafts
+          .filter((d) => d.was === 0 && d.qty > 0 && d.menuItemId)
+          .map((d) => ({
+            menuItemId: d.menuItemId!,
+            ...(d.variantId ? { variantId: d.variantId } : {}),
+            ...(d.modifierIds?.length ? { modifierIds: d.modifierIds } : {}),
+            qty: d.qty,
+          }));
+        if (lineIncrements.length > 0 || newApiLines.length > 0) {
+          await apiPost(
+            `/api/orders/${encodeURIComponent(serverId)}/send-round`,
+            { lines: newApiLines, lineIncrements },
+            { idempotencyKey: newId() },
+          );
+        }
+
+        // Keep change history only; lines and totals come from SQLite
+        saveEdit(bill.key, undefined, change);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["bills"] }),
+          queryClient.invalidateQueries({ queryKey: ["orders", "open"] }),
+          queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] }),
+        ]);
+
+        const parts = [addedCount && `${addedCount} item${addedCount === 1 ? "" : "s"} sent to the kitchen`, removedCount && `${removedCount} taken off`].filter(Boolean).join(" · ");
+        toast.success(`${billTitle(bill)} updated`, { description: `${parts} · now ${rs(after)}` });
+        onClose();
+      } catch (err) {
+        toast.error(err instanceof ApiClientError ? err.message : "Could not update bill");
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     saveEdit(bill.key, nextLines, change);
 
     // one kitchen ticket for the change: new items to cook, and anything to stop making
@@ -379,7 +496,22 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
             {picking ? (
               <ItemOptions key={picking.id} item={picking} onAdd={addDraft} onBack={() => setPicking(null)} />
             ) : (
-              <MenuPicker counts={counts} onPick={setPicking} onQuickAdd={(i) => addDraft({ name: i.name, unit: i.price, qty: 1, station: i.station })} />
+              <MenuPicker
+                counts={counts}
+                onPick={setPicking}
+                onQuickAdd={(i) => {
+                  const hh = happyHourNow(s) && (s.happyOn === "all" || i.station === "Bar");
+                  const unit = hh ? Math.round(i.price * (1 - s.happyPct / 100)) : i.price;
+                  addDraft({
+                    menuItemId: i.id,
+                    name: i.name,
+                    detail: hh ? `Happy hour −${s.happyPct}%` : undefined,
+                    unit,
+                    qty: 1,
+                    station: i.station,
+                  });
+                }}
+              />
             )}
           </div>
 
@@ -450,9 +582,9 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
             <Button type="button" variant="outline" className="h-10 flex-1 rounded-full px-5 sm:flex-none" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="button" className={cn(PRIMARY, "h-10 flex-1 px-5 sm:flex-none")} disabled={!changed || emptied || (tried && needsReason)} onClick={save}>
-              {addedCount ? <ChefHat /> : null}
-              {addedCount ? `Update bill & send ${addedCount} to kitchen` : "Update bill"}
+            <Button type="button" className={cn(PRIMARY, "h-10 flex-1 px-5 sm:flex-none")} disabled={!changed || emptied || submitting || (tried && needsReason)} onClick={() => void save()}>
+              {addedCount && !submitting ? <ChefHat /> : null}
+              {submitting ? "Updating…" : addedCount ? `Update bill & send ${addedCount} to kitchen` : "Update bill"}
             </Button>
           </div>
         </div>
