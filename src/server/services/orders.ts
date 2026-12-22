@@ -5,6 +5,7 @@ import { newId } from "@/lib/id";
 import type { DealPart, ModifierGroup, Variant } from "@/lib/menu-data";
 import type { KdsStation } from "@/lib/permissions";
 import { payKindForMethod, type OrderPaymentMethod } from "@/lib/pricing";
+import { isHappyHourActive } from "@/lib/settings";
 import type {
   CancelOrderInput,
   CreateOrderInput,
@@ -340,6 +341,9 @@ function resolveOrderLines(
 ): ResolvedOrderLine[] {
   const prefs = parseJsonObject(settingsRow.prefsJson);
   const openPriceAllowed = prefs.openPrice === true;
+  const happyActive = isHappyHourActive(prefs);
+  const happyPct = typeof prefs.happyPct === "number" ? prefs.happyPct : 0;
+  const happyOn = prefs.happyOn === "all" ? "all" : "drinks";
 
   const catalogIds = [
     ...new Set(
@@ -454,6 +458,11 @@ function resolveOrderLines(
       unitPrice += addOn.price;
       matchedAddOns.push(addOn);
       detailParts.push(addOn.label);
+    }
+
+    if (happyActive && happyPct > 0 && (happyOn === "all" || item.station === "Bar")) {
+      unitPrice = Math.round(unitPrice * (1 - happyPct / 100));
+      detailParts.push(`Happy hour −${happyPct}%`);
     }
 
     return {
@@ -1550,7 +1559,12 @@ export function payAndCloseOrderTx(
   }
 
   // 3. Exact UI tax freeze (`Card`/`JazzCash`/`Easypaisa` -> card tax; others -> cash tax)
-  const payKind = payKindForMethod(input.method);
+  const splitLegs = input.payments?.length ? input.payments : null;
+  const payKind = splitLegs
+    ? splitLegs.every((l) => payKindForMethod(l.method) !== "cash")
+      ? payKindForMethod(splitLegs[0]!.method)
+      : "cash"
+    : payKindForMethod(input.method!);
   const totals = computeServerOrderTotals(
     lines,
     order.serviceType,
@@ -1603,71 +1617,157 @@ export function payAndCloseOrderTx(
   let resolvedCustomerName = order.customerName;
 
   if (due > 0) {
-    if (input.method === "Cash" && input.tendered !== undefined && input.tendered < due) {
-      throw new ApiError(
-        400,
-        "INSUFFICIENT_TENDER",
-        `Cash tendered (Rs ${input.tendered}) is less than amount due (Rs ${due})`,
-        { tendered: input.tendered, due },
-      );
-    }
-
-    if (input.method === "Account") {
-      const targetCustomerId = input.customerId ?? order.customerId;
-      if (!targetCustomerId) {
+    if (splitLegs) {
+      const splitSum = splitLegs.reduce((acc, l) => acc + l.amount, 0);
+      if (splitSum !== due) {
         throw new ApiError(
           400,
-          "CUSTOMER_REQUIRED",
-          "Select a credit customer before settling an order on account",
+          "PAYMENT_TOTAL_MISMATCH",
+          `Split payments total Rs ${splitSum} does not match amount due Rs ${due}`,
+          { splitSum, due },
         );
       }
-      const customer = tx
-        .select()
-        .from(customers)
-        .where(and(eq(customers.id, targetCustomerId), eq(customers.homeBranchId, auth.branchId)))
-        .get();
-      if (!customer) {
-        throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${targetCustomerId}" not found`);
+
+      let pendingAccountCharge = 0;
+      const accountLegs = splitLegs.filter((l) => l.method === "Account");
+      let accountCustomer: typeof customers.$inferSelect | undefined;
+      if (accountLegs.length > 0) {
+        const targetCustomerId = input.customerId ?? order.customerId;
+        if (!targetCustomerId) {
+          throw new ApiError(
+            400,
+            "CUSTOMER_REQUIRED",
+            "Select a credit customer before settling an order on account",
+          );
+        }
+        accountCustomer = tx
+          .select()
+          .from(customers)
+          .where(and(eq(customers.id, targetCustomerId), eq(customers.homeBranchId, auth.branchId)))
+          .get();
+        if (!accountCustomer) {
+          throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${targetCustomerId}" not found`);
+        }
+        pendingAccountCharge = accountLegs.reduce((acc, l) => acc + l.amount, 0);
+        if (
+          accountCustomer.creditLimit <= 0 ||
+          accountCustomer.creditBalance + pendingAccountCharge > accountCustomer.creditLimit
+        ) {
+          throw new ApiError(
+            409,
+            "CREDIT_LIMIT_EXCEEDED",
+            `${accountCustomer.name} exceeds credit limit (balance Rs ${accountCustomer.creditBalance} + due Rs ${pendingAccountCharge} > limit Rs ${accountCustomer.creditLimit})`,
+            {
+              customerId: accountCustomer.id,
+              creditBalance: accountCustomer.creditBalance,
+              creditLimit: accountCustomer.creditLimit,
+              due: pendingAccountCharge,
+            },
+          );
+        }
+        tx.update(customers)
+          .set({ creditBalance: accountCustomer.creditBalance + pendingAccountCharge, updatedAt: now })
+          .where(eq(customers.id, accountCustomer.id))
+          .run();
+        resolvedCustomerId = accountCustomer.id;
+        if (!resolvedCustomerName) resolvedCustomerName = accountCustomer.name;
       }
-      if (customer.creditLimit <= 0 || customer.creditBalance + due > customer.creditLimit) {
+
+      for (const leg of splitLegs) {
+        if (leg.method === "Cash" && leg.tendered !== undefined && leg.tendered < leg.amount) {
+          throw new ApiError(
+            400,
+            "INSUFFICIENT_TENDER",
+            `Cash tendered (Rs ${leg.tendered}) is less than amount due (Rs ${leg.amount})`,
+            { tendered: leg.tendered, due: leg.amount },
+          );
+        }
+        const payId = newId();
+        tx.insert(orderPayments)
+          .values({
+            id: payId,
+            orderId,
+            branchId: auth.branchId,
+            shiftId: shift.id,
+            method: leg.method,
+            voucherCode: null,
+            amount: leg.amount,
+            tendered: leg.method === "Cash" ? (leg.tendered ?? leg.amount) : null,
+            referenceNo: leg.referenceNo ?? "",
+            createdAt: now,
+          })
+          .run();
+        insertedPayments.push(
+          tx.select().from(orderPayments).where(eq(orderPayments.id, payId)).get()!,
+        );
+      }
+    } else if (input.method) {
+      if (input.method === "Cash" && input.tendered !== undefined && input.tendered < due) {
         throw new ApiError(
-          409,
-          "CREDIT_LIMIT_EXCEEDED",
-          `${customer.name} exceeds credit limit (balance Rs ${customer.creditBalance} + due Rs ${due} > limit Rs ${customer.creditLimit})`,
-          {
-            customerId: customer.id,
-            creditBalance: customer.creditBalance,
-            creditLimit: customer.creditLimit,
-            due,
-          },
+          400,
+          "INSUFFICIENT_TENDER",
+          `Cash tendered (Rs ${input.tendered}) is less than amount due (Rs ${due})`,
+          { tendered: input.tendered, due },
         );
       }
 
-      tx.update(customers)
-        .set({ creditBalance: customer.creditBalance + due, updatedAt: now })
-        .where(eq(customers.id, customer.id))
+      if (input.method === "Account") {
+        const targetCustomerId = input.customerId ?? order.customerId;
+        if (!targetCustomerId) {
+          throw new ApiError(
+            400,
+            "CUSTOMER_REQUIRED",
+            "Select a credit customer before settling an order on account",
+          );
+        }
+        const customer = tx
+          .select()
+          .from(customers)
+          .where(and(eq(customers.id, targetCustomerId), eq(customers.homeBranchId, auth.branchId)))
+          .get();
+        if (!customer) {
+          throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${targetCustomerId}" not found`);
+        }
+        if (customer.creditLimit <= 0 || customer.creditBalance + due > customer.creditLimit) {
+          throw new ApiError(
+            409,
+            "CREDIT_LIMIT_EXCEEDED",
+            `${customer.name} exceeds credit limit (balance Rs ${customer.creditBalance} + due Rs ${due} > limit Rs ${customer.creditLimit})`,
+            {
+              customerId: customer.id,
+              creditBalance: customer.creditBalance,
+              creditLimit: customer.creditLimit,
+              due,
+            },
+          );
+        }
+
+        tx.update(customers)
+          .set({ creditBalance: customer.creditBalance + due, updatedAt: now })
+          .where(eq(customers.id, customer.id))
+          .run();
+
+        resolvedCustomerId = customer.id;
+        if (!resolvedCustomerName) resolvedCustomerName = customer.name;
+      }
+
+      const payId = newId();
+      tx.insert(orderPayments)
+        .values({
+          id: payId,
+          orderId,
+          branchId: auth.branchId,
+          shiftId: shift.id,
+          method: input.method,
+          voucherCode: null,
+          amount: due,
+          tendered: input.method === "Cash" ? (input.tendered ?? due) : null,
+          referenceNo: input.referenceNo ?? "",
+          createdAt: now,
+        })
         .run();
-
-      resolvedCustomerId = customer.id;
-      if (!resolvedCustomerName) resolvedCustomerName = customer.name;
+      insertedPayments.push(tx.select().from(orderPayments).where(eq(orderPayments.id, payId)).get()!);
     }
-
-    const payId = newId();
-    tx.insert(orderPayments)
-      .values({
-        id: payId,
-        orderId,
-        branchId: auth.branchId,
-        shiftId: shift.id,
-        method: input.method,
-        voucherCode: null,
-        amount: due,
-        tendered: input.method === "Cash" ? (input.tendered ?? due) : null,
-        referenceNo: input.referenceNo ?? "",
-        createdAt: now,
-      })
-      .run();
-    insertedPayments.push(tx.select().from(orderPayments).where(eq(orderPayments.id, payId)).get()!);
   }
 
   // 6. Freeze financials & close order

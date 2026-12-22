@@ -7,6 +7,8 @@ import type { ServiceType } from "./pos-data";
 export type BillMethod = "Cash" | "Card" | "JazzCash" | "Easypaisa" | "Bank" | "Account" | "Foodpanda" | "Coupon";
 
 export interface BillLine {
+  /** DB `order_lines.id` when backed by SQLite */
+  serverLineId?: string;
   name: string;
   /** size / options, e.g. "Full · Hot" */
   detail?: string;
@@ -76,10 +78,15 @@ export function billTotals(lines: BillLine[], type: ServiceType, discountPct = 0
   return priceOrder(lines, type, discountPct, { pay });
 }
 
-/** How a bill was paid, for the tax rate: card and wallet payments can carry a lower rate. */
+/** How a bill was paid, for the tax rate: card and wallet payments carry the lower rate only when every non-voucher leg is card/wallet. */
 export function payKindOf(b: Pick<ClosedBill, "payments">): PayKind {
-  const m = b.payments[0]?.method;
-  return m === "Card" ? "card" : m === "JazzCash" || m === "Easypaisa" ? "wallet" : "cash";
+  const nonVoucher = b.payments.filter((p) => p.method !== "Coupon");
+  if (!nonVoucher.length) return "cash";
+  const allReduced = nonVoucher.every(
+    (p) => p.method === "Card" || p.method === "JazzCash" || p.method === "Easypaisa",
+  );
+  if (!allReduced) return "cash";
+  return nonVoucher[0].method === "Card" ? "card" : "wallet";
 }
 
 export const paidAmount = (b: Pick<ClosedBill, "payments">) => b.payments.reduce((a, p) => a + p.amount, 0);

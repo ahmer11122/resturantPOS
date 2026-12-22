@@ -43,15 +43,8 @@ export const DISH_PHOTO: Record<string, string> = {
   "7up": "/images/drinks/7up.webp",
 };
 
-/** Running offers (% off), shown as the orange badge on a card and applied to the price. */
-export const DISH_DEAL: Record<string, number> = {
-  "chk-biryani": 12,
-  tikka: 10,
-  zinger: 15,
-  "mint-marg": 16,
-  "white-handi": 12,
-  shawarma: 10,
-};
+/** Running offers (% off). Empty so displayed prices always match server-charged prices; configure Happy Hour or Deals in Settings/Menu. */
+export const DISH_DEAL: Record<string, number> = {};
 
 export const dealPrice = (price: number, pct = 0) => (pct ? Math.round((price * (1 - pct / 100)) / 10) * 10 : price);
 

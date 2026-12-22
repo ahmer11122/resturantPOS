@@ -30,7 +30,12 @@ export const patchSettingsSchema = z.object({
   restaurantName: z.string().trim().min(1).max(120).optional(),
   legalName: z.string().trim().max(160).optional(),
   phone: z.string().trim().max(40).optional(),
-  email: z.string().trim().max(120).optional(),
+  email: z
+    .string()
+    .trim()
+    .max(120)
+    .refine((v) => v === "" || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), "Enter a valid email address")
+    .optional(),
   ntn: z.string().trim().max(40).optional(),
   praNo: z.string().trim().max(40).optional(),
   logoUrl: z.string().trim().max(500).optional(),

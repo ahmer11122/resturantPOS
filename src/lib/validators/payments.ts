@@ -21,16 +21,29 @@ export const creditRepayMethodSchema = z.enum([
   "Bank",
 ]);
 
-export const payOrderSchema = z.object({
+export const splitPaymentLegSchema = z.object({
   method: primaryPaymentMethodSchema,
+  amount: z.number().int().min(1).max(50_000_000),
   tendered: z.number().int().min(0).max(50_000_000).optional(),
   referenceNo: z.string().trim().max(80).optional().default(""),
-  voucherCode: z.string().trim().min(1).max(40).optional(),
-  promoCode: z.string().trim().min(1).max(40).optional(),
-  discountPct: z.number().finite().min(0).max(100).optional(),
-  tipAmount: z.number().int().min(0).max(5_000_000).optional().default(0),
-  customerId: z.string().trim().min(1).max(64).optional(),
 });
+
+export const payOrderSchema = z
+  .object({
+    method: primaryPaymentMethodSchema.optional(),
+    payments: z.array(splitPaymentLegSchema).min(1).max(12).optional(),
+    tendered: z.number().int().min(0).max(50_000_000).optional(),
+    referenceNo: z.string().trim().max(80).optional().default(""),
+    voucherCode: z.string().trim().min(1).max(40).optional(),
+    promoCode: z.string().trim().min(1).max(40).optional(),
+    discountPct: z.number().finite().min(0).max(100).optional(),
+    tipAmount: z.number().int().min(0).max(5_000_000).optional().default(0),
+    customerId: z.string().trim().min(1).max(64).optional(),
+  })
+  .refine((v) => Boolean(v.method) || Boolean(v.payments?.length), {
+    message: "Provide a payment method or split payments",
+    path: ["method"],
+  });
 
 export const validatePromoSchema = z.object({
   code: z.string().trim().min(1).max(40),
