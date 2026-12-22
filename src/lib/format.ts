@@ -1,5 +1,23 @@
 export const fmt = (n: number) => Math.round(n).toLocaleString("en-PK");
 
+/** Strips non-numeric chars while keeping digits and at most one decimal point (up to 2 decimal places). */
+export function cleanMoneyInput(raw: string, maxIntDigits = 9): string {
+  const stripped = raw.replace(/,/g, "").replace(/[^\d.]/g, "");
+  const dot = stripped.indexOf(".");
+  if (dot < 0) return stripped.slice(0, maxIntDigits);
+  const intPart = stripped.slice(0, dot).slice(0, maxIntDigits);
+  const decPart = stripped.slice(dot + 1).replace(/\./g, "").slice(0, 2);
+  return `${intPart}.${decPart}`;
+}
+
+/** Parses a decimal/comma-formatted PKR string and rounds deterministically to whole rupees (>= 0). */
+export function parseMoney(raw: string): number {
+  const cleaned = cleanMoneyInput(raw, 12);
+  if (!cleaned || cleaned === ".") return 0;
+  const n = Number.parseFloat(cleaned);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
 export const rs = (n: number) => `Rs ${fmt(n)}`;
 
 /** Bill-style amount with paisa, e.g. "Rs 1,099.00" (cart and receipts). */

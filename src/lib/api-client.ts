@@ -30,6 +30,8 @@ function buildHeaders(opts: ApiRequestOptions, isJson: boolean): HeadersInit {
   return headers;
 }
 
+const DEFAULT_TIMEOUT_MS = 15_000;
+
 async function request<T>(
   method: string,
   url: string,
@@ -39,32 +41,52 @@ async function request<T>(
   const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
   const hasBody = body !== undefined;
 
-  const res = await fetch(url, {
-    method,
-    credentials: "same-origin",
-    cache: "no-store",
-    signal: opts.signal,
-    headers: buildHeaders(opts, hasBody && !isFormData),
-    body: !hasBody ? undefined : isFormData ? body : JSON.stringify(body),
-  });
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(opts.signal?.reason);
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      controller.abort(opts.signal.reason);
+    } else {
+      opts.signal.addEventListener("abort", forwardAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Request timed out", "AbortError"));
+  }, DEFAULT_TIMEOUT_MS);
 
-  let payload: ApiEnvelope<T> | null = null;
   try {
-    payload = (await res.json()) as ApiEnvelope<T>;
-  } catch {
-    payload = null;
-  }
+    const res = await fetch(url, {
+      method,
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: buildHeaders(opts, hasBody && !isFormData),
+      body: !hasBody ? undefined : isFormData ? body : JSON.stringify(body),
+    });
 
-  if (!res.ok || !payload?.ok) {
-    throw new ApiClientError(
-      res.status,
-      payload?.error?.code ?? "REQUEST_FAILED",
-      payload?.error?.message ?? `Request failed (${res.status})`,
-      payload?.error?.details,
-    );
-  }
+    let payload: ApiEnvelope<T> | null = null;
+    try {
+      payload = (await res.json()) as ApiEnvelope<T>;
+    } catch {
+      payload = null;
+    }
 
-  return payload.data as T;
+    if (!res.ok || !payload?.ok) {
+      throw new ApiClientError(
+        res.status,
+        payload?.error?.code ?? "REQUEST_FAILED",
+        payload?.error?.message ?? `Request failed (${res.status})`,
+        payload?.error?.details,
+      );
+    }
+
+    return payload.data as T;
+  } finally {
+    clearTimeout(timer);
+    if (opts.signal) {
+      opts.signal.removeEventListener("abort", forwardAbort);
+    }
+  }
 }
 
 export const apiGet = <T>(url: string, opts?: ApiRequestOptions) => request<T>("GET", url, undefined, opts);

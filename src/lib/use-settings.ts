@@ -7,6 +7,7 @@ import { useSession } from "./session";
 import {
   DEFAULT_SETTINGS,
   getSettings,
+  isHappyHourActive,
   subscribeSettings,
   type OrderKind,
   type ServerSettingsSnapshot,
@@ -66,16 +67,9 @@ export function phoneText(p: string, s: Settings = getSettings()) {
   return `${digits.slice(0, 4)} •••• ${digits.slice(-3)}`;
 }
 
-const minutesOf = (hhmm: string) => {
-  const [h, m] = hhmm.split(":").map(Number);
-  return (h || 0) * 60 + (m || 0);
-};
-
 /** Is the happy hour from Settings › Discounts running at this moment? */
 export function happyHourNow(s: Settings = getSettings(), now = new Date()) {
-  if (!s.happyHour || s.happyPct <= 0) return false;
-  const t = now.getHours() * 60 + now.getMinutes(), a = minutesOf(s.happyFrom), b = minutesOf(s.happyTo);
-  return a <= b ? t >= a && t < b : t >= a || t < b;
+  return isHappyHourActive(s, now.getTime());
 }
 
 /** The printers that are switched on and print this kind of ticket. */

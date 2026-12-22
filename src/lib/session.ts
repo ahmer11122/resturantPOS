@@ -74,12 +74,30 @@ function toSession(payload: AuthMePayload["data"]): Session {
   };
 }
 
+const AUTH_TIMEOUT_MS = 8_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = AUTH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Request timed out", "AbortError"));
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Fetches the authoritative session from `GET /api/auth/me` (deduplicated across mounted hooks). */
 export async function refreshSession(): Promise<Session | null> {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
-      const res = await fetch("/api/auth/me", {
+      const res = await fetchWithTimeout("/api/auth/me", {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store",
@@ -144,7 +162,7 @@ export async function loginWithPin(input: {
   deviceLabel?: string;
 }): Promise<LoginResult> {
   try {
-    const res = await fetch("/api/auth/login", {
+    const res = await fetchWithTimeout("/api/auth/login", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },

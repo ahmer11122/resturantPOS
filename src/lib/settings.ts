@@ -198,7 +198,7 @@ export const DEFAULT_SETTINGS: Settings = {
   refundsNeedManager: true,
   drawerNeedsPin: true,
   notify: { late: ["app"], stock: ["app", "wa"], dayClose: ["email", "wa"], refunds: ["app"], reservations: ["app"] },
-  connected: { pra: true, foodpanda: true, jazzcash: true, easypaisa: false, whatsapp: true },
+  connected: { pra: false, foodpanda: true, jazzcash: true, easypaisa: false, whatsapp: true },
   autoBackup: true,
   backupTime: "02:00",
   keepDeleted: "90",
@@ -371,6 +371,35 @@ export interface ServerSettingsSnapshot {
 
 let activeServerBranchId: string | null = null;
 
+const HHMM_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Karachi",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/** Pure timezone-aware Happy Hour check shared by client preview and server pricing (Asia/Karachi). */
+export function isHappyHourActive(
+  cfg: { happyHour?: unknown; happyFrom?: unknown; happyTo?: unknown; happyPct?: unknown },
+  nowMs = Date.now(),
+): boolean {
+  const pct = typeof cfg.happyPct === "number" ? cfg.happyPct : 0;
+  if (cfg.happyHour !== true || pct <= 0) return false;
+  const from = typeof cfg.happyFrom === "string" ? cfg.happyFrom : "16:00";
+  const to = typeof cfg.happyTo === "string" ? cfg.happyTo : "18:00";
+  const toMin = (s: string) => {
+    const [h, m] = s.split(":").map(Number);
+    return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+  };
+  const parts = HHMM_FORMATTER.formatToParts(new Date(nowMs));
+  const hh = Number(parts.find((p) => p.type === "hour")?.value ?? 0) % 24;
+  const mm = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  const t = hh * 60 + mm;
+  const a = toMin(from);
+  const b = toMin(to);
+  return a <= b ? t >= a && t < b : t >= a || t < b;
+}
+
 function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): Settings {
   const rc = dto.receiptConfig ?? {};
   const sc = dto.securityConfig ?? {};
@@ -450,12 +479,59 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
     autoClockOut: typeof pf.autoClockOut === "string" ? pf.autoClockOut : base.autoClockOut,
     soldOut: pf.soldOut === "hide" || pf.soldOut === "grey" ? pf.soldOut : base.soldOut,
     notify: pf.notify && typeof pf.notify === "object" ? { ...base.notify, ...(pf.notify as Partial<Settings["notify"]>) } : base.notify,
+    happyHour: typeof pf.happyHour === "boolean" ? pf.happyHour : base.happyHour,
+    happyFrom: typeof pf.happyFrom === "string" ? pf.happyFrom : base.happyFrom,
+    happyTo: typeof pf.happyTo === "string" ? pf.happyTo : base.happyTo,
+    happyPct: typeof pf.happyPct === "number" ? pf.happyPct : base.happyPct,
+    happyOn: pf.happyOn === "drinks" || pf.happyOn === "all" ? pf.happyOn : base.happyOn,
+    timerStartsOn: pf.timerStartsOn === "cook" || pf.timerStartsOn === "arrive" ? pf.timerStartsOn : base.timerStartsOn,
+    kotAutoPrint: typeof pf.kotAutoPrint === "boolean" ? pf.kotAutoPrint : base.kotAutoPrint,
+    bumpTellsWaiter: typeof pf.bumpTellsWaiter === "boolean" ? pf.bumpTellsWaiter : base.bumpTellsWaiter,
+    autoFreeTable: typeof pf.autoFreeTable === "boolean" ? pf.autoFreeTable : base.autoFreeTable,
+    auto86: typeof pf.auto86 === "boolean" ? pf.auto86 : base.auto86,
+    trackStock: typeof pf.trackStock === "boolean" ? pf.trackStock : base.trackStock,
+    drawerKick: pf.drawerKick === "cash" || pf.drawerKick === "all" || pf.drawerKick === "never" ? pf.drawerKick : base.drawerKick,
+    quickCash: typeof pf.quickCash === "boolean" ? pf.quickCash : base.quickCash,
+    tips: typeof pf.tips === "boolean" ? pf.tips : base.tips,
+    splitBill: typeof pf.splitBill === "boolean" ? pf.splitBill : base.splitBill,
+    discountPresets: Array.isArray(pf.discountPresets) && pf.discountPresets.every((x) => typeof x === "number")
+      ? (pf.discountPresets as number[])
+      : base.discountPresets,
+    holdOrders: typeof pf.holdOrders === "boolean" ? pf.holdOrders : base.holdOrders,
+    minDelivery: typeof pf.minDelivery === "number" ? pf.minDelivery : base.minDelivery,
+    orderTypes: Array.isArray(pf.orderTypes)
+      ? (pf.orderTypes.filter((x): x is OrderKind => x === "dine" || x === "take" || x === "del"))
+      : base.orderTypes,
+    tableService: typeof pf.tableService === "boolean" ? pf.tableService : base.tableService,
+    guestsRequired: typeof pf.guestsRequired === "boolean" ? pf.guestsRequired : base.guestsRequired,
+    promoCodes: typeof pf.promoCodes === "boolean" ? pf.promoCodes : base.promoCodes,
+    autoBackup: typeof pf.autoBackup === "boolean" ? pf.autoBackup : base.autoBackup,
+    backupTime: typeof pf.backupTime === "string" ? pf.backupTime : base.backupTime,
   };
 }
 
-function toServerSettingsPatch(s: Settings) {
+const SECURITY_KEYS = [
+  "discountMax",
+  "pinVoids",
+  "voidLimit",
+  "refundsNeedManager",
+  "drawerNeedsPin",
+  "reprintNeedsPin",
+  "autoLock",
+  "pinLength",
+  "maskPhones",
+  "ownerTwoStep",
+] as const satisfies ReadonlyArray<keyof Settings>;
+
+function securityChanged(s: Settings, prev?: Settings): boolean {
+  if (!prev) return true;
+  return SECURITY_KEYS.some((k) => s[k] !== prev[k]);
+}
+
+function toServerSettingsPatch(s: Settings, prev?: Settings) {
+  const includeSecurity = securityChanged(s, prev);
   return {
-    restaurantName: s.name || "Spice Route",
+    restaurantName: s.name.trim(),
     legalName: s.legalName,
     phone: s.phone,
     email: s.email,
@@ -490,18 +566,22 @@ function toServerSettingsPatch(s: Settings) {
       footer: s.footer,
       footerLang: s.footerLang,
     },
-    securityConfig: {
-      maxCashierDiscountPct: s.discountMax,
-      pinVoids: s.pinVoids,
-      voidLimit: Math.round(s.voidLimit),
-      refundsNeedManager: s.refundsNeedManager,
-      drawerNeedsPin: s.drawerNeedsPin,
-      reprintNeedsPin: s.reprintNeedsPin,
-      idleLockMins: s.autoLock === "off" ? 0 : Number(s.autoLock),
-      pinLength: s.pinLength === "6" ? 6 : 4,
-      maskPhones: s.maskPhones,
-      ownerTwoStep: s.ownerTwoStep,
-    },
+    ...(includeSecurity
+      ? {
+          securityConfig: {
+            maxCashierDiscountPct: s.discountMax,
+            pinVoids: s.pinVoids,
+            voidLimit: Math.round(s.voidLimit),
+            refundsNeedManager: s.refundsNeedManager,
+            drawerNeedsPin: s.drawerNeedsPin,
+            reprintNeedsPin: s.reprintNeedsPin,
+            idleLockMins: s.autoLock === "off" ? 0 : Number(s.autoLock),
+            pinLength: s.pinLength === "6" ? 6 : 4,
+            maskPhones: s.maskPhones,
+            ownerTwoStep: s.ownerTwoStep,
+          },
+        }
+      : {}),
     prefs: {
       openPrice: s.openPrice,
       orderPrefix: s.orderPrefix,
@@ -516,6 +596,30 @@ function toServerSettingsPatch(s: Settings) {
       autoClockOut: s.autoClockOut,
       soldOut: s.soldOut,
       notify: s.notify,
+      happyHour: s.happyHour,
+      happyFrom: s.happyFrom,
+      happyTo: s.happyTo,
+      happyPct: s.happyPct,
+      happyOn: s.happyOn,
+      timerStartsOn: s.timerStartsOn,
+      kotAutoPrint: s.kotAutoPrint,
+      bumpTellsWaiter: s.bumpTellsWaiter,
+      autoFreeTable: s.autoFreeTable,
+      auto86: s.auto86,
+      trackStock: s.trackStock,
+      drawerKick: s.drawerKick,
+      quickCash: s.quickCash,
+      tips: s.tips,
+      splitBill: s.splitBill,
+      discountPresets: s.discountPresets,
+      holdOrders: s.holdOrders,
+      minDelivery: s.minDelivery,
+      orderTypes: s.orderTypes,
+      tableService: s.tableService,
+      guestsRequired: s.guestsRequired,
+      promoCodes: s.promoCodes,
+      autoBackup: s.autoBackup,
+      backupTime: s.backupTime,
     },
   };
 }
@@ -532,8 +636,42 @@ export function hydrateSettingsFromServer(dto: ServerSettingsSnapshot) {
   notify();
 }
 
+/** Persists settings to the server first and updates local state only after the server accepts. */
+export async function saveSettingsAsync(
+  s: Settings,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  try {
+    const dto = await apiPatch<ServerSettingsSnapshot>("/api/settings", toServerSettingsPatch(s, current ?? undefined));
+    activeServerBranchId = dto.branchId;
+    if (activeServerBranchId && activeServerBranchId in s.branches) {
+      const b = s.branches[activeServerBranchId as BranchId];
+      await apiPatch(`/api/branches/${activeServerBranchId}`, {
+        address: b.address,
+        phone: b.phone,
+        opensAt: b.opens,
+        closesAt: b.closes,
+        isOpen: b.open,
+      });
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "Could not save settings",
+    };
+  }
+
+  try {
+    localStorage.setItem(KEY, JSON.stringify(s));
+  } catch {}
+  current = s;
+  applyCharges(s);
+  notify();
+  return { ok: true };
+}
+
 /** Save locally immediately and persist to `PATCH /api/settings` (+ active branch if present). */
 export function saveSettings(s: Settings) {
+  const prev = current;
   try {
     localStorage.setItem(KEY, JSON.stringify(s));
   } catch {}
@@ -542,7 +680,7 @@ export function saveSettings(s: Settings) {
   notify();
 
   if (typeof window !== "undefined") {
-    void apiPatch<ServerSettingsSnapshot>("/api/settings", toServerSettingsPatch(s))
+    void apiPatch<ServerSettingsSnapshot>("/api/settings", toServerSettingsPatch(s, prev ?? undefined))
       .then((dto) => {
         activeServerBranchId = dto.branchId;
       })

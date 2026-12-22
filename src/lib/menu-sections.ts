@@ -8,6 +8,7 @@ import { apiDelete, apiPost } from "./api-client";
 import { COST_RATIO, categories, type BuiltInCategoryId, type CategoryId, type MenuItem } from "./menu-data";
 import { onStorageKey, readJson, writeJson } from "./persist";
 import { FOOD_TYPES, FOOD_TYPE_FOR, PRICING_FOR, templateById, type FoodType, type SizeTemplate } from "./size-templates";
+import { toast } from "./toast";
 
 export type Station = MenuItem["station"];
 
@@ -132,13 +133,15 @@ export interface ServerMenuSectionSnapshot {
   isCustom: boolean;
 }
 
+const pendingCustom = new Map<string, MenuSection>();
+
 /** Hydrates sections and their persisted sort order from `GET /api/menu`. */
 export function hydrateSectionsFromServer(sections: ServerMenuSectionSnapshot[]) {
   if (!sections.length) return;
   loaded = true;
   const sorted = [...sections].sort((a, b) => a.sortOrder - b.sortOrder);
   order = sorted.map((s) => s.id);
-  custom = sorted
+  const serverCustom: MenuSection[] = sorted
     .filter((s) => s.isCustom)
     .map((s) => ({
       id: s.id,
@@ -152,6 +155,16 @@ export function hydrateSectionsFromServer(sections: ServerMenuSectionSnapshot[])
       note: s.note || undefined,
       custom: true,
     }));
+  const serverIds = new Set(serverCustom.map((s) => s.id));
+  for (const [id, pending] of pendingCustom) {
+    if (serverIds.has(id)) {
+      pendingCustom.delete(id);
+    } else {
+      serverCustom.push(pending);
+      order.push(id);
+    }
+  }
+  custom = serverCustom;
   writeJson(ORDER_KEY, order);
   emit();
 }
@@ -163,6 +176,7 @@ export function addSection(s: Omit<MenuSection, "id" | "custom">): MenuSection {
   let id = base;
   for (let n = 2; all.some((x) => x.id === id); n++) id = `${base}-${n}`;
   const section: MenuSection = { ...s, label: s.label.trim().replace(/\s+/g, " "), id, custom: true };
+  pendingCustom.set(section.id, section);
   custom = [...custom, section];
   emit();
   if (typeof window !== "undefined") {
@@ -177,7 +191,18 @@ export function addSection(s: Omit<MenuSection, "id" | "custom">): MenuSection {
       costRatio: section.costRatio,
       note: section.note ?? "",
       isCustom: true,
-    }).catch(() => {});
+    })
+      .then(() => {
+        pendingCustom.delete(section.id);
+      })
+      .catch((err) => {
+        pendingCustom.delete(section.id);
+        custom = custom.filter((x) => x.id !== section.id);
+        emit();
+        toast.error("Category not saved", {
+          description: err instanceof Error ? err.message : "Check permissions and try again.",
+        });
+      });
   }
   return section;
 }
