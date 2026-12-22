@@ -42,7 +42,18 @@ export function LoginGate() {
     };
   }, [open]);
 
-  if (session === undefined) return <div aria-hidden className="fixed inset-0 z-[100] bg-[#1f150f]" />;
+  if (session === undefined) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed inset-0 z-[100] flex flex-col items-center justify-center gap-3 bg-[#1f150f] text-white"
+      >
+        <span className="size-8 animate-spin rounded-full border-2 border-white/20 border-t-[#e2541b]" />
+        <p className="text-[14px] font-medium text-white/80">Connecting to POS server…</p>
+      </div>
+    );
+  }
   if (!open) return null;
 
   return (

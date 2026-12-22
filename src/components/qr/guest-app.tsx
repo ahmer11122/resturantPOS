@@ -73,12 +73,23 @@ async function guestFetch<T>(
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   if (opts.idempotencyKey) headers["Idempotency-Key"] = opts.idempotencyKey;
 
-  const res = await fetch(url, {
-    method: opts.method ?? "GET",
-    cache: "no-store",
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Request timed out", "AbortError"));
+  }, 10_000);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: opts.method ?? "GET",
+      cache: "no-store",
+      signal: controller.signal,
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
   let payload: ApiEnvelope<T> | null = null;
   try {
@@ -101,9 +112,10 @@ const pickKey = (p: QrPick) => [p.itemId, p.variantId ?? "", [...p.modifierIds].
 
 function Photo({ item, photos, className }: { item: MenuItem; photos?: Record<string, string>; className?: string }) {
   const src = photos?.[item.id] || DISH_PHOTO[item.id];
-  return src ? (
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  return src && failedSrc !== src ? (
     // eslint-disable-next-line @next/next/no-img-element
-    <img src={src} alt="" loading="lazy" className={cn("object-cover", className)} />
+    <img src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} className={cn("object-cover", className)} />
   ) : (
     <span className={cn("grid place-items-center bg-[#f4efe9] text-[30px]", className)} aria-hidden>
       {item.emoji}
@@ -299,6 +311,7 @@ export function GuestApp() {
   const [tokenValid, setTokenValid] = useState(false);
   const [tokenRevoked, setTokenRevoked] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [coverFailed, setCoverFailed] = useState(false);
 
   const [saved, setSaved] = useState<Saved>(() => {
     if (typeof window === "undefined") return {};
@@ -678,7 +691,7 @@ export function GuestApp() {
           {/* cover photo, then the restaurant card over its lower edge */}
           <div className="relative h-[200px] overflow-hidden bg-[#2b1d16]">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={COVER} alt="" className="size-full object-cover" />
+            {!coverFailed && <img src={COVER} alt="" onError={() => setCoverFailed(true)} className="size-full object-cover" />}
             <div className="absolute inset-0 bg-[#1c1410]/30" />
             <button
               type="button"

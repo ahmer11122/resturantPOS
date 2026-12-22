@@ -284,7 +284,9 @@ export function QrMenuScreen() {
               <div className="mx-auto mt-5 w-fit rounded-2xl border bg-white p-4">
                 {link ? <QrCode value={link} size={220} title={`QR code for ${link}`} /> : <div className="size-[220px] animate-pulse rounded-lg bg-muted" />}
               </div>
-              <p className="mt-4 break-all text-[12.5px] text-muted-foreground">{link || "Finding this device's address…"}</p>
+              <p className="mt-4 break-all text-[12.5px] text-muted-foreground">
+                {link || (status === "offline" ? "Could not reach POS server to build QR link" : "Finding this device's address…")}
+              </p>
 
               <button
                 type="button"

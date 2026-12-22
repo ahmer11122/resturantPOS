@@ -35,9 +35,15 @@ interface RosterMember {
 }
 
 function Avatar({ name, photoUrl, className }: { name: string; photoUrl?: string; className: string }) {
-  return photoUrl ? (
+  const [brokenSrc, setBrokenSrc] = useState<string | null>(null);
+  return photoUrl && brokenSrc !== photoUrl ? (
     // eslint-disable-next-line @next/next/no-img-element
-    <img src={photoUrl} alt="" className={cn("shrink-0 rounded-full object-cover", className)} />
+    <img
+      src={photoUrl}
+      alt=""
+      onError={() => setBrokenSrc(photoUrl)}
+      className={cn("shrink-0 rounded-full object-cover", className)}
+    />
   ) : (
     <span className={cn("grid shrink-0 place-items-center rounded-full bg-white/15 font-semibold", className)}>
       {initials(name)}
@@ -109,6 +115,8 @@ export function LoginScreen({
 
   const [roster, setRoster] = useState<RosterMember[]>([]);
   const [rosterLoading, setRosterLoading] = useState(true);
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  const [roomFailed, setRoomFailed] = useState(false);
   const [maxPinLength, setMaxPinLength] = useState(4);
   const [pickedId, setPickedId] = useState<string | null>(remembered ?? null);
   const [explicitSelection, setExplicitSelection] = useState(false);
@@ -119,27 +127,75 @@ export function LoginScreen({
   const [query, setQuery] = useState("");
   const dots = useRef<HTMLDivElement>(null);
 
+  const loadRoster = useCallback(async () => {
+    setRosterLoading(true);
+    setRosterError(null);
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException("Request timed out", "AbortError"));
+    }, 8_000);
+    try {
+      const res = await fetch("/api/auth/staff-list", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        ok: boolean;
+        data?: { staff: RosterMember[]; maxPinLength?: number };
+      };
+      if (json.ok && json.data) {
+        setRoster(json.data.staff.filter((m) => m.hasPin));
+        setMaxPinLength(Math.max(4, json.data.maxPinLength ?? 4));
+      } else {
+        setRosterError("Could not load staff list. Check your LAN connection.");
+      }
+    } catch {
+      setRosterError("Cannot reach the POS server. Check your LAN connection.");
+    } finally {
+      clearTimeout(timer);
+      setRosterLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    let active = true;
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException("Request timed out", "AbortError"));
+    }, 8_000);
     (async () => {
       try {
-        const res = await fetch("/api/auth/staff-list", { cache: "no-store" });
+        const res = await fetch("/api/auth/staff-list", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = (await res.json()) as {
           ok: boolean;
           data?: { staff: RosterMember[]; maxPinLength?: number };
         };
-        if (active && json.ok && json.data) {
-          setRoster(json.data.staff.filter((m) => m.hasPin));
-          setMaxPinLength(Math.max(4, json.data.maxPinLength ?? 4));
+        if (!cancelled) {
+          if (json.ok && json.data) {
+            setRoster(json.data.staff.filter((m) => m.hasPin));
+            setMaxPinLength(Math.max(4, json.data.maxPinLength ?? 4));
+          } else {
+            setRosterError("Could not load staff list. Check your LAN connection.");
+          }
         }
       } catch {
-        if (active) setError("Cannot reach the POS server. Check your LAN connection.");
+        if (!cancelled) {
+          setRosterError("Cannot reach the POS server. Check your LAN connection.");
+        }
       } finally {
-        if (active) setRosterLoading(false);
+        clearTimeout(timer);
+        if (!cancelled) setRosterLoading(false);
       }
     })();
     return () => {
-      active = false;
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
     };
   }, []);
 
@@ -293,12 +349,15 @@ export function LoginScreen({
       aria-label={`Sign in to ${s.name}`}
       className="fixed inset-0 z-[100] overflow-hidden bg-[#1f150f] font-sans text-white"
     >
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
-        src={ROOM}
-        alt=""
-        className="absolute inset-0 size-full object-cover object-[55%_50%] saturate-[.78]"
-      />
+      {!roomFailed && (
+        /* eslint-disable-next-line @next/next/no-img-element */
+        <img
+          src={ROOM}
+          alt=""
+          onError={() => setRoomFailed(true)}
+          className="absolute inset-0 size-full object-cover object-[55%_50%] saturate-[.78]"
+        />
+      )}
       <div className="absolute inset-0 bg-[#120c08]/60 lg:bg-transparent lg:bg-[linear-gradient(to_right,rgba(18,12,8,0.9)_0%,rgba(18,12,8,0.82)_40%,rgba(18,12,8,0.25)_66%,rgba(18,12,8,0.12)_100%)]" />
 
       <div className="relative flex h-full">
@@ -377,7 +436,19 @@ export function LoginScreen({
                 ))}
               </section>
             ))}
-            {!rosterLoading && groups.length === 0 && (
+            {!rosterLoading && rosterError && (
+              <div className="px-2 py-4 text-[14px] text-white/80">
+                <p>{rosterError}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadRoster()}
+                  className="mt-3 rounded-full border border-white/25 bg-white/10 px-4 py-1.5 text-[13px] font-medium text-white hover:bg-white/20"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {!rosterLoading && !rosterError && groups.length === 0 && (
               <p className="px-2 py-4 text-[14px] text-white/60">
                 {q ? <>Nobody with access matches &ldquo;{query.trim()}&rdquo;.</> : "No active staff with a PIN yet."}
               </p>
@@ -437,18 +508,29 @@ export function LoginScreen({
               ))}
             </div>
             <p
-              role={error ? "alert" : undefined}
+              role={error || rosterError ? "alert" : undefined}
               className={cn(
                 "mt-2 min-h-4 text-center text-[13px] leading-4",
-                error
+                error || rosterError
                   ? "text-[#dc2626] dark:text-[#f87171]"
                   : info
                     ? "text-[#57534e] dark:text-muted-foreground"
                     : "text-transparent",
               )}
             >
-              {error ?? info ?? "."}
+              {error ?? rosterError ?? info ?? "."}
             </p>
+            {rosterError && !rosterLoading && (
+              <div className="mt-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => void loadRoster()}
+                  className="rounded-full border border-[#d6d3d1] px-3.5 py-1 text-[12.5px] font-medium text-[#1c1917] hover:bg-[#f4f2ef] dark:border-white/20 dark:text-white dark:hover:bg-white/10"
+                >
+                  Retry loading staff
+                </button>
+              </div>
+            )}
 
             <div className="mx-auto mt-3 grid w-fit grid-cols-3 gap-x-5 gap-y-3 [@media(max-height:820px)]:mt-2 [@media(max-height:820px)]:gap-y-2.5">
               {KEYS.map((k) => {
