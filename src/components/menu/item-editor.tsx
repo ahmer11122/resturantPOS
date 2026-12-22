@@ -23,6 +23,7 @@ import {
 import { useMenu } from "./menu-store";
 import { costRatioOf, getSections } from "@/lib/menu-sections";
 import { DISH_EMOJIS, STATIONS, type CategoryId, type MenuItem, type Variant } from "@/lib/menu-data";
+import { cleanMoneyInput, parseMoney } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 
@@ -30,7 +31,44 @@ export function blankItem(category: CategoryId = "curries"): MenuItem {
   return { id: "", name: "", category, emoji: "🍛", price: 0, station: "Kitchen" };
 }
 
-const num = (v: string) => Number(v.replace(/[^\d]/g, "")) || 0;
+function MoneyInput({
+  id,
+  value,
+  onChange,
+  className,
+  "aria-label": ariaLabel,
+}: {
+  id?: string;
+  value: number;
+  onChange: (n: number) => void;
+  className?: string;
+  "aria-label"?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState("");
+  return (
+    <Input
+      id={id}
+      value={focused ? draft : value || ""}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(value ? String(value) : "");
+      }}
+      onChange={(e) => {
+        const cleaned = cleanMoneyInput(e.target.value);
+        setDraft(cleaned);
+        onChange(parseMoney(cleaned));
+      }}
+      onBlur={() => {
+        onChange(parseMoney(draft));
+        setFocused(false);
+      }}
+      inputMode="decimal"
+      className={className}
+      aria-label={ariaLabel}
+    />
+  );
+}
 
 export function ItemEditor({ item, onDone, onClose }: { item: MenuItem; onDone: (id: string | null) => void; onClose: () => void }) {
   const { save, remove } = useMenu();
@@ -150,7 +188,7 @@ export function ItemEditor({ item, onDone, onClose }: { item: MenuItem; onDone: 
           {variants.length === 0 ? (
             <div className="relative">
               <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground">Rs</span>
-              <Input value={d.price || ""} onChange={(e) => set("price", num(e.target.value))} inputMode="numeric" className="h-10 rounded-xl pl-9 tabular-nums" aria-label="Price" />
+              <MoneyInput value={d.price} onChange={(v) => set("price", v)} className="h-10 rounded-xl pl-9 tabular-nums" aria-label="Price" />
             </div>
           ) : (
             <div className="space-y-2">
@@ -165,10 +203,9 @@ export function ItemEditor({ item, onDone, onClose }: { item: MenuItem; onDone: 
                   />
                   <div className="relative">
                     <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground">Rs</span>
-                    <Input
-                      value={v.price || ""}
-                      onChange={(e) => setVariants((l) => l.map((x, j) => (j === i ? { ...x, price: num(e.target.value) } : x)))}
-                      inputMode="numeric"
+                    <MoneyInput
+                      value={v.price}
+                      onChange={(n) => setVariants((l) => l.map((x, j) => (j === i ? { ...x, price: n } : x)))}
                       className="h-10 rounded-xl pl-9 tabular-nums"
                       aria-label={`Size ${i + 1} price`}
                     />
@@ -205,14 +242,13 @@ export function ItemEditor({ item, onDone, onClose }: { item: MenuItem; onDone: 
             <Label htmlFor="it-cost">Food cost {variants.length ? `(${variants[0]?.label || "first size"})` : ""}</Label>
             <div className="relative">
               <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground">Rs</span>
-              <Input
+              <MoneyInput
                 id="it-cost"
-                value={cost || ""}
-                onChange={(e) => {
+                value={cost}
+                onChange={(n) => {
                   setCostTouched(true);
-                  set("cost", num(e.target.value));
+                  set("cost", n);
                 }}
-                inputMode="numeric"
                 className="h-10 rounded-xl bg-background pl-9 tabular-nums"
               />
             </div>

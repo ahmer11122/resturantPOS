@@ -9,7 +9,7 @@ import { DishImage } from "@/components/terminal/dish-image";
 import { getCustomPhoto, imageFileToDataUrl, setCustomPhoto } from "@/lib/custom-photos";
 import { dealSummary, dealWorth, ensureDealsSection, partName, resolveParts } from "@/lib/deals";
 import { DISH_PHOTO } from "@/lib/dish-media";
-import { fmt } from "@/lib/format";
+import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import type { CategoryId, DealPart, MenuItem } from "@/lib/menu-data";
 import { sectionLabel, useSections } from "@/lib/menu-sections";
 import { toast } from "@/lib/toast";
@@ -17,7 +17,6 @@ import { cn } from "@/lib/utils";
 import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 
 const uid = () => Math.random().toString(36).slice(2, 8);
-const digits = (v: string) => Number(v.replace(/[^\d]/g, "")) || 0;
 const sameSlot = (a: DealPart, itemId: string, variantId?: string) => a.itemId === itemId && (a.variantId ?? "") === (variantId ?? "");
 
 /**
@@ -32,6 +31,8 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
   const [name, setName] = useState(editing?.name ?? "");
   const [parts, setParts] = useState<DealPart[]>(editing?.deal ?? []);
   const [price, setPrice] = useState(editing?.price ?? 0);
+  const [priceFocused, setPriceFocused] = useState(false);
+  const [priceDraft, setPriceDraft] = useState("");
   const [photo, setPhoto] = useState<string | null>(() => (editing ? (getCustomPhoto(editing.id) ?? null) : null));
   const [query, setQuery] = useState("");
   const [cat, setCat] = useState<CategoryId | "all" | "popular">("all");
@@ -334,9 +335,21 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
                       <span className="pl-3.5 text-[13px] text-[#a8a29e]">Rs</span>
                       <input
                         id="deal-price"
-                        inputMode="numeric"
-                        value={price ? fmt(price) : ""}
-                        onChange={(e) => setPrice(digits(e.target.value))}
+                        inputMode="decimal"
+                        value={priceFocused ? priceDraft : price ? fmt(price) : ""}
+                        onFocus={() => {
+                          setPriceFocused(true);
+                          setPriceDraft(price ? String(price) : "");
+                        }}
+                        onChange={(e) => {
+                          const cleaned = cleanMoneyInput(e.target.value);
+                          setPriceDraft(cleaned);
+                          setPrice(parseMoney(cleaned));
+                        }}
+                        onBlur={() => {
+                          setPrice(parseMoney(priceDraft));
+                          setPriceFocused(false);
+                        }}
                         placeholder={worth ? fmt(Math.round((worth * 0.85) / 10) * 10 - 1) : "0"}
                         className="h-full min-w-0 flex-1 bg-transparent pr-3.5 pl-1.5 text-right text-[16px] font-semibold tabular-nums outline-none placeholder:font-normal placeholder:text-[#c4c0bc]"
                       />

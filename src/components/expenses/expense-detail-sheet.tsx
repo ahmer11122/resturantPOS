@@ -3,7 +3,7 @@
 import { useRef, useState } from "react";
 import { Camera, Check, FileCheck2, Trash2, X } from "lucide-react";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { rs } from "@/lib/format";
+import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
 import { BRANCH_NAME, catOf, clock, dueWords, owedOf, paidOf, PAY, type Expense, type PayId } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
 import { CatIcon, OUTLINE, PayTag, Person, PRIMARY } from "./expense-bits";
@@ -24,11 +24,12 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
   const [confirm, setConfirm] = useState(false);
   // a payment towards what is owed: empty means all of it
   const [give, setGive] = useState("");
+  const [giveFocused, setGiveFocused] = useState(false);
   const [from, setFrom] = useState<PayId>("bank");
   const owed = owedOf(e);
   const paid = paidOf(e);
   const credit = e.payments !== undefined;
-  const typed = Number(give.replace(/[^\d]/g, "")) || 0;
+  const typed = parseMoney(give);
   const amount = give.trim() ? typed : owed;
   const bad = amount <= 0 || amount > owed;
   const when = e.dueBy && owed ? dueWords(e.dueBy, now) : null;
@@ -110,11 +111,13 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
                       <span className="text-[13px] font-medium text-muted-foreground">Rs</span>
                       <input
                         id="pay-amount"
-                        inputMode="numeric"
+                        inputMode="decimal"
                         autoComplete="off"
                         placeholder={owed.toLocaleString("en-PK")}
-                        value={typed ? typed.toLocaleString("en-PK") : give.replace(/[^\d]/g, "")}
-                        onChange={(ev) => setGive(ev.target.value)}
+                        value={giveFocused ? give : typed ? typed.toLocaleString("en-PK") : ""}
+                        onFocus={() => setGiveFocused(true)}
+                        onBlur={() => setGiveFocused(false)}
+                        onChange={(ev) => setGive(cleanMoneyInput(ev.target.value, 9))}
                         className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold tabular-nums outline-none placeholder:text-[#c9c1b9]"
                       />
                     </div>

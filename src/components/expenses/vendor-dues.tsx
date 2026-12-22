@@ -6,7 +6,7 @@ import { Check, ChevronDown, ChevronRight, HandCoins } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
-import { rs } from "@/lib/format";
+import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
 import { dateLabel, daysUntil, dueWords, owedOf, paidOf, PAY, type Expense, type PayId } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
 import { useExpenses } from "./expenses-store";
@@ -116,8 +116,9 @@ export function VendorDuesCard({ groups, now, viewAllHref }: { groups: VendorDue
 /** A vendor with a balance: closed it is one line, open it lists the bills and takes a payment. */
 function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: number; open: boolean; onToggle: () => void; onPay: (g: VendorDue, amount: number, from: PayId) => void }) {
   const [give, setGive] = useState("");
+  const [giveFocused, setGiveFocused] = useState(false);
   const [from, setFrom] = useState<PayId>("bank");
-  const typed = Number(give.replace(/[^\d]/g, "")) || 0;
+  const typed = parseMoney(give);
   const amount = give.trim() ? typed : g.owed;
   const bad = amount <= 0 || amount > g.owed;
   const paidShare = g.bought ? ((g.bought - g.owed) / g.bought) * 100 : 0;
@@ -185,11 +186,13 @@ function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: numbe
                   <span className="text-[13px] font-medium text-muted-foreground">Rs</span>
                   <input
                     id={`pay-${g.vendor}`}
-                    inputMode="numeric"
+                    inputMode="decimal"
                     autoComplete="off"
                     placeholder={g.owed.toLocaleString("en-PK")}
-                    value={typed ? typed.toLocaleString("en-PK") : give.replace(/[^\d]/g, "")}
-                    onChange={(ev) => setGive(ev.target.value)}
+                    value={giveFocused ? give : typed ? typed.toLocaleString("en-PK") : ""}
+                    onFocus={() => setGiveFocused(true)}
+                    onBlur={() => setGiveFocused(false)}
+                    onChange={(ev) => setGive(cleanMoneyInput(ev.target.value, 9))}
                     className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold tabular-nums outline-none placeholder:text-[#c9c1b9]"
                   />
                 </div>

@@ -1,7 +1,8 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Check, ChevronDown } from "lucide-react";
+import { cleanMoneyInput, parseMoney } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /*
@@ -94,17 +95,29 @@ export function Segmented<T extends string>({ value, options, onChange, label }:
 
 /** A whole-number field with a unit before ("Rs") or after ("min"). */
 export function NumField({ value, onChange, unit, before, w = "w-[92px]", max, label, id }: { value: number; onChange: (n: number) => void; unit?: string; before?: string; w?: string; max?: number; label: string; id?: string }) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState("");
+  const clamp = (n: number) => (max !== undefined ? Math.min(max, n) : n);
   return (
     <span className={cn("flex h-[38px] items-center gap-1.5 px-3.5", FIELD, w)}>
       {before && <span className="text-[12px] font-medium text-[#a8a29e]">{before}</span>}
       <input
         id={id}
         aria-label={label}
-        inputMode="numeric"
-        value={value.toLocaleString("en-PK")}
+        inputMode="decimal"
+        value={focused ? draft : value.toLocaleString("en-PK")}
+        onFocus={() => {
+          setFocused(true);
+          setDraft(String(value));
+        }}
         onChange={(e) => {
-          const n = Number(e.target.value.replace(/[^\d]/g, "") || 0);
-          onChange(max !== undefined ? Math.min(max, n) : n);
+          const cleaned = cleanMoneyInput(e.target.value, 9);
+          setDraft(cleaned);
+          onChange(clamp(parseMoney(cleaned)));
+        }}
+        onBlur={() => {
+          onChange(clamp(parseMoney(draft)));
+          setFocused(false);
         }}
         className="w-full min-w-0 bg-transparent text-right text-[13.5px] font-semibold tabular-nums outline-none"
       />

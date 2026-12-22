@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { ApiClientError } from "@/lib/api-client";
+import { cleanMoneyInput, parseMoney } from "@/lib/format";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -198,7 +199,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
       role,
       title: title.trim() || d.title,
       station: station.trim() || d.station,
-      rate: Number(rate) > 0 ? Math.round(Number(rate)) : d.rate,
+      rate: parseMoney(rate) > 0 ? parseMoney(rate) : d.rate,
       photo,
     };
     const today = member?.shift?.start ?? Date.now();
@@ -237,7 +238,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
   const rateText = (n: number) => `Rs ${n} / hr`;
   const facts: { label: string; value: string; fallback?: string; bar: string }[] = [
     { label: "Role", value: roleName, bar: "w-16" },
-    { label: "Rate", value: Number(rate) > 0 ? rateText(Number(rate)) : "", fallback: d && rateText(d.rate), bar: "w-20" },
+    { label: "Rate", value: parseMoney(rate) > 0 ? rateText(parseMoney(rate)) : "", fallback: d && rateText(d.rate), bar: "w-20" },
     { label: "Shift today", value: shift === null ? "" : shift === "off" ? "Day off" : SHIFT_NAME[shift], bar: "w-14" },
     { label: "Hours", value: working === false ? "—" : working && start && end ? `${hour12(start)} – ${hour12(end)}` : "", bar: "w-24" },
     { label: "Mobile", value: phone.trim(), bar: "w-[88px]" },
@@ -381,7 +382,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
                     <Label htmlFor="sm-rate">Hourly rate</Label>
                     <div className="relative">
                       <span className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[13.5px] text-[#a8a29e]">Rs</span>
-                      <Input id="sm-rate" inputMode="numeric" value={rate} onChange={(e) => setRate(e.target.value.replace(/\D/g, ""))} placeholder={String(d?.rate ?? 400)} className={cn(FIELD, "pr-16 pl-10")} />
+                      <Input id="sm-rate" inputMode="decimal" value={rate} onChange={(e) => setRate(cleanMoneyInput(e.target.value))} placeholder={String(d?.rate ?? 400)} className={cn(FIELD, "pr-16 pl-10")} />
                       <span className="pointer-events-none absolute top-1/2 right-3.5 -translate-y-1/2 text-[13px] text-[#a8a29e]">/ hour</span>
                     </div>
                   </div>

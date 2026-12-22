@@ -24,7 +24,7 @@ import { PhotoEditor, type PhotoEdit } from "@/components/items/photo-editor";
 import { SectionCover } from "@/components/section-cover";
 import { getCustomPhoto, imageFileToDataUrl, setCustomPhoto } from "@/lib/custom-photos";
 import { DISH_PHOTO } from "@/lib/dish-media";
-import { fmt } from "@/lib/format";
+import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { ProductCard } from "@/components/terminal/product-list";
 import { suggestPrice, templateById, type SizeTemplate } from "@/lib/size-templates";
@@ -60,12 +60,14 @@ const SPICE_GROUP: ModifierGroup = {
   ],
 };
 
-const digits = (v: string) => Number(v.replace(/[^\d]/g, "")) || 0;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 /* ---------------------------------------------------------------- small parts */
 
 function Money({ id, value, onChange, invalid, placeholder = "0", size = "md", label }: { id?: string; value: number; onChange: (n: number) => void; invalid?: boolean; placeholder?: string; size?: "md" | "lg"; label?: string }) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState("");
+  const shown = focused ? draft : value ? fmt(value) : "";
   return (
     <div
       className={cn(
@@ -78,9 +80,21 @@ function Money({ id, value, onChange, invalid, placeholder = "0", size = "md", l
       <input
         id={id}
         aria-label={label}
-        inputMode="numeric"
-        value={value ? fmt(value) : ""}
-        onChange={(e) => onChange(digits(e.target.value))}
+        inputMode="decimal"
+        value={shown}
+        onFocus={() => {
+          setFocused(true);
+          setDraft(value ? String(value) : "");
+        }}
+        onChange={(e) => {
+          const cleaned = cleanMoneyInput(e.target.value);
+          setDraft(cleaned);
+          onChange(parseMoney(cleaned));
+        }}
+        onBlur={() => {
+          onChange(parseMoney(draft));
+          setFocused(false);
+        }}
         placeholder={placeholder}
         className={cn("h-full min-w-0 flex-1 bg-transparent px-2 font-semibold tabular-nums outline-none placeholder:font-normal placeholder:text-[#d6d3d1]", size === "lg" ? "text-[22px] tracking-tight" : "text-[14.5px]")}
       />

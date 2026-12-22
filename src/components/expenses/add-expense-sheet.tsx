@@ -5,7 +5,7 @@ import { CalendarDays, Camera, Check, ChevronDown, ChevronRight, Info, MapPin, N
 import { toast } from "@/lib/toast";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { rs, rupeesInWords } from "@/lib/format";
+import { cleanMoneyInput, parseMoney, rs, rupeesInWords } from "@/lib/format";
 import { BRANCH_NAME, CATEGORIES, catOf, isCash, PAY, type CatId, type Expense, type ExpenseBranch, type PayId } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
 import { useExpenses } from "./expenses-store";
@@ -149,10 +149,18 @@ function ModeSwitch({ part, onChange, className }: { part: boolean; onChange: (p
  * how much (middle), to who was paid (right), then what it was for.
  * Mount it only while open, so it always starts empty.
  */
+function resolveExpenseAt(day: string, existingAt?: number): number {
+  const now = Date.now();
+  if (existingAt !== undefined && day === isoDay(existingAt)) return existingAt;
+  return day === isoDay(now) ? now : new Date(`${day}T12:00`).getTime();
+}
+
 export function AddExpenseSheet({ defaultBranch, onClose, onSaved, editing }: { defaultBranch: ExpenseBranch; onClose: () => void; onSaved: (id: string) => void; /** opens the form filled in, and saving rewrites this expense */ editing?: Expense }) {
   const { add, update, vendors, expenses } = useExpenses();
   const ed = editing;
   const [amount, setAmount] = useState(ed ? String(ed.amount) : "");
+  const [amountFocused, setAmountFocused] = useState(false);
+  const [paidFocused, setPaidFocused] = useState(false);
   const [cat, setCat] = useState<CatId | null>(ed?.cat ?? null);
   const [what, setWhat] = useState(ed?.what ?? "");
   const [vendor, setVendor] = useState(ed && ed.vendor !== "Not given" ? ed.vendor : "");
@@ -177,8 +185,8 @@ export function AddExpenseSheet({ defaultBranch, onClose, onSaved, editing }: { 
   const fileRef = useRef<HTMLInputElement>(null);
   const vendorRef = useRef<HTMLInputElement>(null);
 
-  const value = Number(amount.replace(/[^\d]/g, "")) || 0;
-  const shown = value ? value.toLocaleString("en-PK") : "";
+  const value = parseMoney(amount);
+  const shown = amountFocused ? amount : value ? value.toLocaleString("en-PK") : "";
   const who = vendor.trim();
   // suggestions: the vendors this category is usually bought from, else the most used ones
   const picks = useMemo(() => {
@@ -195,7 +203,7 @@ export function AddExpenseSheet({ defaultBranch, onClose, onSaved, editing }: { 
   }, [who, expenses, vendors, monthStart]);
 
   // what is paid now and what is left; the whole amount is paid unless it is part paid
-  const paidVal = part ? Number(paidNow.replace(/[^\d]/g, "")) || 0 : value;
+  const paidVal = part ? parseMoney(paidNow) : value;
   const owing = Math.max(0, value - paidVal);
   const nothingPaid = part && paidVal === 0;
   const missing = { amount: !value, cat: !cat, vendor: part && !who, paid: part && value > 0 && paidVal >= value };
@@ -216,8 +224,7 @@ export function AddExpenseSheet({ defaultBranch, onClose, onSaved, editing }: { 
   const save = () => {
     setTried(true);
     if (missing.amount || missing.cat || missing.vendor || missing.paid || !cat) return;
-    const today = isoDay(Date.now());
-    const at = ed && day === isoDay(ed.at) ? ed.at : day === today ? Date.now() : new Date(`${day}T12:00`).getTime();
+    const at = resolveExpenseAt(day, ed?.at);
     const dueBy = part && dueDay ? new Date(`${dueDay}T12:00`).getTime() : undefined;
     const fields = { at, amount: value, cat, what: what.trim() || catOf(cat).name, vendor: who || "Not given", branch, pay, note: note.trim() || undefined, receiptUrl: photo?.url, ...(part ? { paid: paidVal, dueBy } : {}) };
     if (ed) {
@@ -310,12 +317,14 @@ export function AddExpenseSheet({ defaultBranch, onClose, onSaved, editing }: { 
                   <input
                     id="exp-amount"
                     autoFocus
-                    inputMode="numeric"
+                    inputMode="decimal"
                     autoComplete="off"
                     placeholder="0"
                     aria-invalid={tried && missing.amount}
                     value={shown}
-                    onChange={(ev) => setAmount(ev.target.value.replace(/[^\d]/g, "").slice(0, 9))}
+                    onFocus={() => setAmountFocused(true)}
+                    onBlur={() => setAmountFocused(false)}
+                    onChange={(ev) => setAmount(cleanMoneyInput(ev.target.value, 9))}
                     style={{ width: `${Math.max(1, shown.length) * 0.6}em` }}
                     className={cn(
                       "max-w-full min-w-0 bg-transparent leading-none font-semibold tracking-[-0.045em] tabular-nums caret-[#ea580c] outline-none placeholder:text-[#d6cfc8] dark:placeholder:text-white/20",
@@ -340,12 +349,14 @@ export function AddExpenseSheet({ defaultBranch, onClose, onSaved, editing }: { 
                           <span className="text-[11.5px] text-[#a8a29e]">Rs</span>
                           <input
                             id="exp-paid"
-                            inputMode="numeric"
+                            inputMode="decimal"
                             autoComplete="off"
                             placeholder="0"
                             aria-invalid={tried && missing.paid}
-                            value={paidVal ? paidVal.toLocaleString("en-PK") : paidNow.replace(/[^\d]/g, "")}
-                            onChange={(ev) => setPaidNow(ev.target.value)}
+                            value={paidFocused ? paidNow : paidVal ? paidVal.toLocaleString("en-PK") : ""}
+                            onFocus={() => setPaidFocused(true)}
+                            onBlur={() => setPaidFocused(false)}
+                            onChange={(ev) => setPaidNow(cleanMoneyInput(ev.target.value, 9))}
                             className="min-w-0 flex-1 bg-transparent text-right text-[13.5px] font-semibold text-[#067647] tabular-nums outline-none placeholder:text-[#d6cfc8] dark:text-[#4ade80] dark:placeholder:text-white/25"
                           />
                         </div>
