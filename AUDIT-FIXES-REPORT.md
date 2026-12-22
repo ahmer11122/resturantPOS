@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-22
 **Source Audit:** [spice-route-pos-all-issues.md](file:///home/ahmer/Downloads/Restaurant-POS-main/spice-route-pos-all-issues.md)
-**Scope:** 53 modified source files + 1 new regression test file ([tests/audit-fixes.test.ts](file:///home/ahmer/Downloads/Restaurant-POS-main/tests/audit-fixes.test.ts))
-**Verification:** `typecheck` (0 errors) · `lint` (0 errors, 0 warnings) · `test` (13/13 files, 69/69 tests passed) · `build` (Next.js 16.4.6 Turbopack, 69/69 static pages)
+**Scope:** 54 modified source files + 1 new regression test file ([tests/audit-fixes.test.ts](file:///home/ahmer/Downloads/Restaurant-POS-main/tests/audit-fixes.test.ts))
+**Verification:** `typecheck` (0 errors) · `lint` (0 errors, 0 warnings) · `test` (13/13 files, 69/69 tests passed, `61.86s`) · `build` (Next.js 16.4.6 Turbopack, `17.3s`, 69/69 static pages)
 
 ---
 
@@ -207,18 +207,18 @@
 |---|---|---|
 | [src/components/login/login-gate.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/login/login-gate.tsx) | `+13` | Blank wall ki jagah `role="status" aria-live="polite"` spinner + `"Connecting to POS server…"`. |
 | [src/components/login/login-screen.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/login/login-screen.tsx) | `+122` | 8s roster fetch timeout, `rosterError` + retry buttons, `onError` avatar/room fallbacks, `eslint-disable-next-line` placed directly on `<img>`. |
-| [src/components/pos/pos-store.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/pos/pos-store.tsx) | `+169` | `FIRST_ORDER_NO = 1053`, `/api/orders/open` rehydration (`hydrateOpen`), `syncMapRef` (`registerSync` / `awaitSync`). |
-| [src/components/pos/use-order-actions.ts](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/pos/use-order-actions.ts) | `+48` | `localKey` + `orderId` ticket tracking, `removeLocalTicket`, `registerSync`, `send-round` line ID binding, active cashier name. |
-| [src/components/terminal/payment-modal.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/payment-modal.tsx) | `+64` | `awaitSync` before pay, round-2 unsent lines `/send-round` fix, fake PRA QR removed, `cleanMoneyInput`/`parseMoney`, honest split-bill label. |
+| [src/components/pos/pos-store.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/pos/pos-store.tsx) | `+188` | `FIRST_ORDER_NO = 1053`, `/api/orders/open` rehydration (`hydrateOpen`), `syncMapRef` (`registerSync` / `awaitSync`), plus `draftId`, `serverDiscountPct`, and `discountApproval` fields. |
+| [src/components/pos/use-order-actions.ts](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/pos/use-order-actions.ts) | `+102` | `localKey` + `orderId` ticket tracking, `removeLocalTicket`, `registerSync`, `send-round` line ID binding, `draftId` create + pending discount persistence via `PATCH /api/orders/:id/discount`, active cashier name. |
+| [src/components/terminal/payment-modal.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/payment-modal.tsx) | `+140` | `awaitSync` before pay, retry-safe `markSent` + `bindServer` right after `/api/orders` or `/send-round`, scoped `X-Approval-Token` on `/pay`, fake PRA QR removed, `cleanMoneyInput`/`parseMoney`, honest split-bill label. |
 | [src/components/dashboard/kitchen-store.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/dashboard/kitchen-store.tsx) | `+32` | `localKey`/`orderId` dedupe, `removeLocalTicket`, exposed `isLoading`, `isError`, `refetch`. |
 | [src/components/kitchen/kds-screen.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/kitchen/kds-screen.tsx) | `+55` | Fake `%` deltas removed (`c.hint`), empty state distinguishes loading / error+Retry / idle. |
-| [src/components/bills/bills-store.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/bills-store.tsx) | `+283` | `openBills` & `isServerBacked`, fake `CLOSED_TODAY`/`OPEN_TABS` fallback removed, async `settle` (single-method direct or split array) & `voidOpen`, actual collected sum in `recordSale`, active cashier name. |
+| [src/components/bills/bills-store.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/bills-store.tsx) | `+480` | `openBills` & `isServerBacked`, `serverLineId` mapping, fake `CLOSED_TODAY`/`OPEN_TABS` fallback removed, `applyDiscount`, async `settle` (with discount approval token), single-prompt `voidOpen` (`skipServer`), async `Promise<boolean>` `refund`, actual collected sum in `recordSale`, active cashier name. |
 | [src/components/bills/bill-detail.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/bill-detail.tsx) | `+42` | Async `PayPanel` + `submitting`, `cleanMoneyInput`/`parseMoney`, `payKind`-aware `due`, dynamic `t.taxPct` label + reduced-tax hint. |
-| [src/components/bills/bill-dialogs.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/bill-dialogs.tsx) | `+81` | Async `SplitDialog`, `DiscountDialog` (`applyDiscount`), `RefundDialog` (awaits server `refund`), and `VoidDialog` (single PIN prompt via `voidOpen`); `payKind`-aware `due` in `SplitDialog`, `cleanMoneyInput`/`parseMoney` in `DiscountDialog`/`RefundDialog`. |
-| [src/components/bills/edit-order-dialog.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/edit-order-dialog.tsx) | `+144` | Server-backed line reductions (`PATCH /api/orders/:id/lines/:lineId` with pre-collected void tokens) + additions (`POST /api/orders/:id/send-round`), Happy Hour pricing parity, history-only local edit. |
-| [src/components/terminal/cart-panel.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/cart-panel.tsx) | `+66` | `giveDiscount` persists via `PATCH /api/orders/:id/discount` with scoped approval token or stores `draftId`-bound approval token for unsent drafts. |
-| [src/components/terminal/manual-item-dialog.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/manual-item-dialog.tsx) | `+3 / -3` | Switched to `inputMode="decimal"`, `cleanMoneyInput`, and `parseMoney`. |
-| [src/components/terminal/cancel-order-dialog.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/cancel-order-dialog.tsx) | `+7 / -3` | Awaits `voidOpen` (with `skipServer` when `/cancel` already ran) and awaits `refund` before closing. |
+| [src/components/bills/bill-dialogs.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/bill-dialogs.tsx) | `+99` | Async `SplitDialog`, `DiscountDialog` (`applyDiscount`), `RefundDialog` (awaits server `refund`), and `VoidDialog` (single PIN prompt via `voidOpen`); `payKind`-aware `due` in `SplitDialog`, `cleanMoneyInput`/`parseMoney` in `DiscountDialog`/`RefundDialog`. |
+| [src/components/bills/edit-order-dialog.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/bills/edit-order-dialog.tsx) | `+154` | Server-backed line reductions (`PATCH /api/orders/:id/lines/:lineId` with pre-collected void tokens) + additions (`POST /api/orders/:id/send-round`), Happy Hour pricing parity, history-only local edit. |
+| [src/components/terminal/cart-panel.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/cart-panel.tsx) | `+69` | `giveDiscount` persists via `PATCH /api/orders/:id/discount` with scoped approval token or stores `draftId`-bound approval token for unsent drafts. |
+| [src/components/terminal/manual-item-dialog.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/manual-item-dialog.tsx) | `+6` | Switched to `inputMode="decimal"`, `cleanMoneyInput`, and `parseMoney`. |
+| [src/components/terminal/cancel-order-dialog.tsx](file:///home/ahmer/Downloads/Restaurant-POS-main/src/components/terminal/cancel-order-dialog.tsx) | `+10` | Awaits `voidOpen` (with `skipServer` when `/cancel` already ran) and awaits `refund` before closing. |
 
 ### UI Components — Money Inputs, Settings, Overview, Reports, Expenses, QR & Staff
 | File | Diff | Kya Change Hua |
@@ -249,7 +249,7 @@
 ### New Regression Test Suite
 | File | Diff | Kya Cover Karta Hai (11 Tests) |
 |---|---|---|
-| [tests/audit-fixes.test.ts](file:///home/ahmer/Downloads/Restaurant-POS-main/tests/audit-fixes.test.ts) | `+760` | (1) `parseMoney`/`cleanMoneyInput`, (2) duplicate PIN `409 PIN_IN_USE` on create/mgr-reset/self-change, (3) global PIN-only `429` across rotating IPs without blocking `memberId` login, (4) settings email/name/`securityConfig` gates, (5) anonymous health redaction, (6) manager `{ all: true }` logout revocation, (7) empty `DISH_DEAL` + deterministic server Happy Hour, (8) atomic multi-tender split pay + `400 PAYMENT_TOTAL_MISMATCH`, (9) payroll open-punch exclusion & distinct `businessDate` `daysWorked`, (10) cashier `>20%` discount with manager approval token via `PATCH /discount` and pre-assigned `draftId` direct `/pay`, (11) open-bill edit via line void + `send-round` settled cleanly by multi-tender split pay. |
+| [tests/audit-fixes.test.ts](file:///home/ahmer/Downloads/Restaurant-POS-main/tests/audit-fixes.test.ts) | `+774` | (1) `parseMoney`/`cleanMoneyInput`, (2) duplicate PIN `409 PIN_IN_USE` on create/mgr-reset/self-change, (3) global PIN-only `429` across rotating IPs without blocking `memberId` login, (4) settings email/name/`securityConfig` gates, (5) anonymous health redaction, (6) manager `{ all: true }` logout revocation, (7) empty `DISH_DEAL` + deterministic server Happy Hour, (8) atomic multi-tender split pay + `400 PAYMENT_TOTAL_MISMATCH`, (9) payroll open-punch exclusion & distinct `businessDate` `daysWorked`, (10) cashier `>20%` discount with manager approval token via `PATCH /discount` and pre-assigned `draftId` direct `/pay`, (11) open-bill edit via line void + `send-round` settled cleanly by multi-tender split pay. |
 
 ---
 
@@ -268,5 +268,24 @@ Command: `npm run typecheck && npm run lint && npm test && npm run build`
 
 - **`tsc --noEmit`:** `0` errors
 - **`eslint src`:** `0` errors, `0` warnings
-- **`vitest run`:** **13/13 test files passed · 69/69 tests passed** (58 existing + 11 new in `tests/audit-fixes.test.ts`)
-- **`next build`:** Next.js `16.4.6` (Turbopack) compiled in `12.5s`, TypeScript passed, `69/69` static pages generated cleanly
+- **`vitest run`:** **13/13 test files passed · 69/69 tests passed** (58 existing + 11 new in `tests/audit-fixes.test.ts`, `61.86s`)
+- **`next build`:** Next.js `16.4.6` (Turbopack) compiled in `17.3s`, TypeScript passed, `69/69` static pages generated cleanly
+
+---
+
+## 7. Git Commits (`main`, local — not yet pushed)
+
+| Commit | Message |
+|---|---|
+| `b93cbf5` | `fix(auth,security): harden PIN uniqueness, rate limiting, logout-all, and health redaction` |
+| `bb87a8f` | `fix(db): resolve SQLite path from project root and log startup DB status` |
+| `6f20e95` | `fix(orders,pricing): add server happy hour, atomic split-tender pay, and payment validators` |
+| `21a2061` | `fix(lib): add money helpers, fetch timeouts, settings sync, and pending categories` |
+| `47ee75c` | `fix(login,qr): add connection timeouts, retry UI, and image fallbacks` |
+| `20fbc19` | `fix(pos,kitchen): rehydrate open orders, dedupe KOTs, and make payment/discount sync safe` |
+| `cf45974` | `fix(bills): sync server open bills, tax rates, line edits, refunds, and single PIN approvals` |
+| `cd898d4` | `fix(ui): parse decimal money inputs across items, menu, expenses, staff, and settings` |
+| `009e0fd` | `fix(settings,overview,reports): wire real backup/logout-all and remove demo fallbacks` |
+| `55919b4` | `test(audit): add regression suite for all audit and review fixes` |
+| `2f3d6e5` | `docs(audit): add issue audit and complete fixes report` |
+| `d84f891` | `chore(agents): add project UI/design skill collections and update AGENTS.md` |
