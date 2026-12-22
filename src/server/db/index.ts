@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { migrate as drizzleMigrate } from "drizzle-orm/better-sqlite3/migrator";
@@ -22,14 +23,34 @@ declare global {
   var __posDb: PosDbHandle | undefined;
 }
 
+function resolveProjectRoot(): string {
+  try {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 10; i++) {
+      if (
+        fs.existsSync(/*turbopackIgnore: true*/ path.join(dir, "package.json")) &&
+        fs.existsSync(/*turbopackIgnore: true*/ path.join(dir, "drizzle"))
+      ) {
+        return dir;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // Fallback to process.cwd() if import.meta.url cannot be converted to a path
+  }
+  return process.cwd();
+}
+
 export function getDbPath(): string {
   return process.env.DB_PATH
     ? path.resolve(process.env.DB_PATH)
-    : path.resolve(process.cwd(), "data", "pos.db");
+    : path.resolve(resolveProjectRoot(), "data", "pos.db");
 }
 
 export function getMigrationsFolder(): string {
-  return path.resolve(process.cwd(), "drizzle");
+  return path.resolve(resolveProjectRoot(), "drizzle");
 }
 
 /** Applies the 6 mandatory SQLite PRAGMAs on every connection. */
@@ -99,11 +120,20 @@ export function runMigrations(
 }
 
 function openPosHandle(dbPath: string): PosDbHandle {
+  const existed = fs.existsSync(/*turbopackIgnore: true*/ dbPath);
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const sqlite = new Database(dbPath);
   applyPragmas(sqlite);
   const db = drizzle(sqlite, { schema });
   runMigrations(db, sqlite);
+  if (dbPath !== ":memory:" && !process.env.VITEST) {
+    console.info(`[pos-db] SQLite database: ${dbPath}`);
+    if (!existed) {
+      console.warn(
+        `[pos-db] WARNING: Created a new empty SQLite database at ${dbPath}. Set DB_PATH in production to pin your database location.`,
+      );
+    }
+  }
   return { db, sqlite, dbPath };
 }
 
