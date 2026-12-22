@@ -42,6 +42,7 @@ next-env.d.ts
 
 # local tooling
 .claude/
+.agents/
 
 # design previews (local only, not part of the app)
 /src/app/design-preview/
