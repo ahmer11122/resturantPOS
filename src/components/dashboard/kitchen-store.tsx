@@ -60,6 +60,7 @@ interface ServerKitchenBoardDto {
 
 interface StoredTicket {
   id: string;
+  localKey?: string;
   serverId?: string;
   ticketNo?: string;
   kind?: "kot" | "void_kot";
@@ -100,6 +101,8 @@ export interface NewTicket {
   status?: TicketStatus;
   handed?: boolean;
   id: string;
+  localKey?: string;
+  orderId?: string;
   source: string;
   type: ServiceType;
   items: KitchenItem[];
@@ -128,11 +131,15 @@ interface KitchenState {
   /** Settings › Kitchen: a ticket is late after this many seconds, and turns amber after warnSec */
   lateSec: number;
   warnSec: number;
+  isLoading: boolean;
+  isError: boolean;
+  refetch: () => void;
   advance: (id: string) => void;
   recall: (id: string) => void;
   undoBump: (id?: string) => Promise<boolean>;
   reprintTicket: (id: string) => Promise<void>;
   addTicket: (t: NewTicket) => void;
+  removeLocalTicket: (localKey: string) => void;
   /** move a ticket to a later stage because another screen did (never backwards) */
   syncStatus: (id: string, status: TicketStatus | "handed" | "served") => void;
   /** the kitchen's "Serve": a cooked dine-in ticket leaves the kitchen board and goes to the waiter; other tickets are served and cleared */
@@ -326,8 +333,15 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
   const activeList = useMemo(() => {
     if (!serverMapped) return localList;
     const serverNos = new Set(serverMapped.active.map((t) => t.ticketNo ?? t.id));
-    // Drop optimistic local entries once the server board reflects the same ticket number
-    const pendingLocal = localList.filter((t) => !serverNos.has(t.ticketNo ?? t.id));
+    const serverOrderIds = new Set(
+      serverMapped.active.map((t) => t.orderId).filter((x): x is string => Boolean(x)),
+    );
+    // Drop optimistic local entries once the server board reflects the same ticket number or orderId
+    const pendingLocal = localList.filter(
+      (t) =>
+        !serverNos.has(t.ticketNo ?? t.id) &&
+        !(t.orderId && serverOrderIds.has(t.orderId)),
+    );
     return [...serverMapped.active, ...pendingLocal];
   }, [serverMapped, localList]);
 
@@ -341,12 +355,14 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     const at = secsRef.current;
     const status = t.status ?? "new";
     setLocalList((l) =>
-      l.some((x) => x.id === t.id)
+      l.some((x) => (t.localKey && x.localKey === t.localKey) || x.id === t.id)
         ? l
         : [
             ...l,
             {
               ...t,
+              localKey: t.localKey,
+              orderId: t.orderId,
               ticketNo: t.id,
               kind: t.kind ?? (/-x\d+$/.test(t.id) ? "void_kot" : "kot"),
               items: t.items.map((i) => ({ ...i, done: status === "ready" })),
@@ -359,6 +375,10 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
           ],
     );
     setLastArrival({ id: t.id, at });
+  }, []);
+
+  const removeLocalTicket = useCallback((localKey: string) => {
+    setLocalList((l) => l.filter((x) => x.localKey !== localKey));
   }, []);
 
   const syncStatus = useCallback(
@@ -708,11 +728,17 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     now: secs,
     lateSec,
     warnSec,
+    isLoading: canReadKitchen && boardQuery.isLoading,
+    isError: canReadKitchen && boardQuery.isError,
+    refetch: () => {
+      void boardQuery.refetch();
+    },
     advance,
     recall,
     undoBump,
     reprintTicket,
     addTicket,
+    removeLocalTicket,
     syncStatus,
     handOver,
     cancelOrder,

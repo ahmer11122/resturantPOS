@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Bike,
@@ -44,7 +45,9 @@ import { PaymentModal } from "./payment-modal";
 import { useTables } from "@/components/tables/tables-store";
 import { useMenu } from "@/components/menu/menu-store";
 import { KIND_OF, orderCode, useSettings } from "@/lib/use-settings";
-import { approveIf } from "@/components/manager-approval";
+import { approveIf, askManagerToken } from "@/components/manager-approval";
+import { apiPatch, ApiClientError } from "@/lib/api-client";
+import { useSession } from "@/lib/session";
 import { rs2 } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { DishImage } from "./dish-image";
@@ -101,11 +104,13 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
     btn.scrollIntoView({ block: "nearest", behavior: "smooth" });
     btn.animate([{ boxShadow: "0 0 0 0 rgba(232,89,12,0.45)" }, { boxShadow: "0 0 0 8px rgba(232,89,12,0)" }], { duration: 900, iterations: 2, easing: "ease-out" });
   }, [flash]);
-  const { state, dispatch, totals } = usePos();
+  const { state, dispatch, totals, awaitSync } = usePos();
   const { sendToKitchen, sendAndKeepOpen, hold, cancelSent } = useOrderActions();
   const { tables, areas } = useTables();
   const { items: menu } = useMenu();
   const s = useSettings();
+  const session = useSession();
+  const queryClient = useQueryClient();
   const order = state.order;
   const code = orderCode(order.number, s);
   // Settings › Orders: only the order types that are switched on
@@ -114,7 +119,65 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
   const presets = [0, ...[...s.discountPresets].sort((a, b) => a - b)];
   // Settings › Staff & permissions: above the cashier's limit a manager approves the discount
   const giveDiscount = async (d: number) => {
-    if (await approveIf(d > s.discountMax, `${d}% discount on ${code}`, `Cashiers can give up to ${s.discountMax}% on their own.`)) dispatch({ type: "discount", value: d });
+    const isAuthed = Boolean(session && !session.locked);
+    if (!isAuthed) {
+      if (await approveIf(d > s.discountMax, `${d}% discount on ${code}`, `Cashiers can give up to ${s.discountMax}% on their own.`)) {
+        dispatch({ type: "discount", value: d });
+      }
+      return;
+    }
+
+    const needsApproval =
+      d > 0 &&
+      session?.member?.role !== "manager" &&
+      (!session?.perms?.includes("discounts") || d > s.discountMax);
+    const detail = !session?.perms?.includes("discounts")
+      ? "Your role needs a manager's PIN to apply discounts."
+      : `Cashiers can give up to ${s.discountMax}% on their own.`;
+
+    const serverId = order.serverId ?? (await awaitSync(order.number)) ?? undefined;
+    if (serverId) {
+      let approvalToken: string | undefined;
+      if (needsApproval) {
+        const approved = await askManagerToken({
+          title: `${d}% discount on ${code}`,
+          detail,
+          action: "discount",
+          entityId: serverId,
+          params: { discountPct: d },
+        });
+        if (!approved) return;
+        approvalToken = approved.approvalToken;
+      }
+      try {
+        await apiPatch(
+          `/api/orders/${encodeURIComponent(serverId)}/discount`,
+          { discountPct: d },
+          { approvalToken },
+        );
+        dispatch({ type: "discount", value: d, serverDiscountPct: d });
+        void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        void queryClient.invalidateQueries({ queryKey: ["bills"] });
+      } catch (err) {
+        toast.error(err instanceof ApiClientError ? err.message : "Could not apply discount");
+      }
+      return;
+    }
+
+    // Unsent local draft: bind approval token to `order.draftId` so `/api/orders` + `/pay` match `entityId`
+    let approval: { pct: number; token: string; expiresAt: number } | undefined;
+    if (needsApproval) {
+      const approved = await askManagerToken({
+        title: `${d}% discount on ${code}`,
+        detail,
+        action: "discount",
+        entityId: order.draftId,
+        params: { discountPct: d },
+      });
+      if (!approved) return;
+      approval = { pct: d, token: approved.approvalToken, expiresAt: approved.expiresAt };
+    }
+    dispatch({ type: "discount", value: d, approval });
   };
   const [paying, setPaying] = useState(false);
   const [cancelling, setCancelling] = useState(false);

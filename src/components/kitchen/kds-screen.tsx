@@ -10,7 +10,7 @@ import { TicketMeta } from "./new-ticket-toast";
 import { RAIL } from "./kot-paper";
 import type { Station, TicketStatus } from "@/lib/pos-data";
 import { cn } from "@/lib/utils";
-import { STAT_BODY, STAT_CARD, STAT_FOOT, STAT_GRID, STAT_LABEL, STAT_VALUE, STAT_TONE, STAT_CARD_BUTTON, STAT_CARD_ON } from "@/components/stat-card-style";
+import { STAT_BODY, STAT_CARD, STAT_FOOT, STAT_GRID, STAT_LABEL, STAT_VALUE, STAT_CARD_BUTTON, STAT_CARD_ON } from "@/components/stat-card-style";
 import { playTicketSound } from "@/lib/sound";
 import { getSettings } from "@/lib/settings";
 import { ScreenHeading } from "@/components/screen-heading";
@@ -34,11 +34,11 @@ const STATION_NOTE: Record<Station | "All", string> = {
 
 type View = "all" | TicketStatus;
 
-const CATEGORIES: { status: View; change: number; label: string; short: string; photo: string; hint: string; dot: string; empty: string }[] = [
-  { status: "all", change: 12.4, label: "All orders", short: "All orders", photo: "/images/kitchen/all.webp", hint: "everything on the rail", dot: "bg-[#78716c]", empty: "No open orders right now" },
-  { status: "new", change: 6.0, label: "New", short: "New", photo: "/images/kitchen/new-clean.webp?v=3", hint: "waiting to start", dot: "bg-[#2563eb]", empty: "No new tickets" },
-  { status: "preparing", change: 9.1, label: "Cooking", short: "Cooking", photo: "/images/overview/preparing.webp", hint: "on the fire", dot: "bg-[#d97706]", empty: "Nothing on the fire" },
-  { status: "ready", change: 4.2, label: "Serve", short: "Serve", photo: "/images/overview/ready.webp", hint: "at the pass", dot: "bg-[#16a34a]", empty: "Nothing waiting to go out" },
+const CATEGORIES: { status: View; label: string; short: string; photo: string; hint: string; dot: string; empty: string }[] = [
+  { status: "all", label: "All orders", short: "All orders", photo: "/images/kitchen/all.webp", hint: "everything on the rail", dot: "bg-[#78716c]", empty: "No open orders right now" },
+  { status: "new", label: "New", short: "New", photo: "/images/kitchen/new-clean.webp?v=3", hint: "waiting to start", dot: "bg-[#2563eb]", empty: "No new tickets" },
+  { status: "preparing", label: "Cooking", short: "Cooking", photo: "/images/overview/preparing.webp", hint: "on the fire", dot: "bg-[#d97706]", empty: "Nothing on the fire" },
+  { status: "ready", label: "Serve", short: "Serve", photo: "/images/overview/ready.webp", hint: "at the pass", dot: "bg-[#16a34a]", empty: "Nothing waiting to go out" },
 ];
 
 /** Receipts are never shrunk past this, so they stay readable from across the pass. */
@@ -56,6 +56,9 @@ export function KdsScreen() {
     lastBumped,
     lastArrival,
     now,
+    isLoading,
+    isError,
+    refetch,
     advance,
     handOver,
     undoBump,
@@ -186,10 +189,7 @@ export function KdsScreen() {
                         <span className="sm:hidden">{c.short}</span>
                         <span className="hidden sm:inline">{c.label}</span>
                       </span>
-                      <span className={cn(STAT_FOOT, c.change >= 0 ? STAT_TONE.good : STAT_TONE.bad)}>
-                        {c.change >= 0 ? "+" : "−"}
-                        {Math.abs(c.change).toFixed(1)}%
-                      </span>
+                      <span className={cn(STAT_FOOT, "text-[#78716c] dark:text-white/55")}>{c.hint}</span>
                     </span>
                   </>
                 ) : c.status === "preparing" ? (
@@ -203,29 +203,23 @@ export function KdsScreen() {
                       draggable={false}
                       className="pointer-events-none absolute inset-y-0 right-0 h-full w-[52%] origin-[85%_90%] scale-[1.14] object-cover object-[35%_75%] select-none sm:w-[58%] [mask-image:linear-gradient(to_right,transparent_0%,rgba(0,0,0,0.2)_14%,rgba(0,0,0,0.75)_32%,black_46%)]"
                     />
-                    {/* same text as the other cards: number, label, then the change on the bottom line */}
+                    {/* same text as the other cards: number, label, then the stage hint */}
                     <span className={STAT_BODY}>
                       <span className={STAT_VALUE}>{String(n).padStart(2, "0")}</span>
                       <span className={STAT_LABEL}>{c.label}</span>
-                      <span className={cn(STAT_FOOT, c.change >= 0 ? STAT_TONE.good : STAT_TONE.bad)}>
-                        {c.change >= 0 ? "+" : "−"}
-                        {Math.abs(c.change).toFixed(1)}%
-                      </span>
+                      <span className={cn(STAT_FOOT, "text-[#78716c] dark:text-white/55")}>{c.hint}</span>
                     </span>
                   </>
                 ) : (
                 <>
-                {/* number + label read as one group; the change sits on the bottom padding line (same as the Overview cards) */}
+                {/* number + label read as one group; the stage hint sits on the bottom padding line */}
                 <span className={STAT_BODY}>
                   <span className={STAT_VALUE}>{String(n).padStart(2, "0")}</span>
                   <span className={STAT_LABEL}>
                     <span className="sm:hidden">{c.short}</span>
                     <span className="hidden sm:inline">{c.label}</span>
                   </span>
-                  <span className={cn(STAT_FOOT, c.change >= 0 ? STAT_TONE.good : STAT_TONE.bad)}>
-                    {c.change >= 0 ? "+" : "−"}
-                    {Math.abs(c.change).toFixed(1)}%
-                  </span>
+                  <span className={cn(STAT_FOOT, "text-[#78716c] dark:text-white/55")}>{c.hint}</span>
                 </span>
                 {/* eslint-disable-next-line @next/next/no-img-element -- fixed local artwork, sized by the card */}
                 <img
@@ -348,7 +342,26 @@ export function KdsScreen() {
             </AnimatePresence>
             </div>
           </div>
-          {shown.length === 0 && <p className="absolute inset-x-0 top-24 text-center text-sm text-muted-foreground">{CATEGORIES.find((c) => c.status === view)?.empty}</p>}
+          {shown.length === 0 && (
+            <div className="absolute inset-x-0 top-24 flex flex-col items-center gap-2 text-center text-sm text-muted-foreground">
+              {isLoading ? (
+                <p>Loading kitchen tickets…</p>
+              ) : isError ? (
+                <>
+                  <p className="font-medium text-destructive">Could not connect to kitchen server</p>
+                  <button
+                    type="button"
+                    onClick={refetch}
+                    className="rounded-full border bg-white px-4 py-1.5 text-[13px] font-medium text-foreground hover:bg-muted dark:bg-card"
+                  >
+                    Retry
+                  </button>
+                </>
+              ) : (
+                <p>{CATEGORIES.find((c) => c.status === view)?.empty}</p>
+              )}
+            </div>
+          )}
 
           {/* page through the rail */}
           {(["prev", "next"] as const).map((side) => (

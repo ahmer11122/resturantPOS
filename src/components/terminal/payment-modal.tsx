@@ -8,10 +8,11 @@ import { Banknote, BookUser, CreditCard, Info, Landmark, Minus, Plus, Printer, S
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { computeTotals, payWhenOf, usePos, type Order, type Totals } from "@/components/pos/pos-store";
 import { orderLabel, toApiLinePayload, useOrderActions, type PayMethod } from "@/components/pos/use-order-actions";
+import { askManagerToken } from "@/components/manager-approval";
 import { useMenu } from "@/components/menu/menu-store";
 import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
 import { GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
-import { fmt } from "@/lib/format";
+import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import { newId } from "@/lib/id";
 import type { PayKind } from "@/lib/pricing";
 import { useSession } from "@/lib/session";
@@ -149,28 +150,6 @@ function OrderSlip({ order, totals, voucher, tip, tipPct }: { order: Order; tota
 
 /* ---------------------------------------------------------------- receipt */
 
-/** A small QR-like stamp for the PRA invoice number (decorative: the real one comes from PRA's server). */
-function qrCells(seed: string) {
-  let h = [...seed].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
-  return Array.from({ length: 121 }, () => {
-    h = (h * 1103515245 + 12345) >>> 0;
-    return (h >> 16) & 1;
-  });
-}
-
-function InvoiceQr({ seed }: { seed: string }) {
-  const cells = qrCells(seed);
-  const finder = (x: number, y: number) => (x < 3 && y < 3) || (x > 7 && y < 3) || (x < 3 && y > 7);
-  return (
-    <svg viewBox="0 0 11 11" className="mx-auto size-16" shapeRendering="crispEdges" aria-label="PRA invoice QR code">
-      {cells.map((on, i) => {
-        const x = i % 11, y = Math.floor(i / 11);
-        return (finder(x, y) ? !(x % 10 === 1 && y % 10 === 1) && !(x === 9 && y === 1) : on) ? <rect key={i} x={x} y={y} width={1} height={1} fill="currentColor" /> : null;
-      })}
-    </svg>
-  );
-}
-
 const URDU_THANKS = "تشریف آوری کا شکریہ! دوبارہ ضرور آئیں";
 
 /** The receipt as Settings › Billing & receipt lays it out: name, address, tax numbers, lines, QR and footer — drawn as the printed paper slip. */
@@ -247,11 +226,10 @@ function Receipt({ paid }: { paid: Paid }) {
           {paid.rest && paid.rest.tendered > paid.rest.amount + paid.tip && <Line label="Change" value={fmt(paid.rest.tendered - paid.rest.amount - paid.tip)} />}
         </div>
 
-        {s.showQr && s.connected.pra && (
+        {s.showQr && (
           <div className={cn(rule, "mt-3 pt-3 text-center")}>
-            <InvoiceQr seed={`${s.praNo}-${order.number}`} />
-            <p className="mt-1 text-[10.5px] text-[#5e554d]">
-              {s.authority} invoice {s.praNo}-{order.number}
+            <p className="text-[10.5px] text-[#5e554d]">
+              Local receipt · {s.authority} e-invoicing not connected
             </p>
           </div>
         )}
@@ -312,7 +290,7 @@ function Line({ label, value, strong }: { label: string; value: string; strong?:
 /* ---------------------------------------------------------------- method panels */
 
 function CashPanel({ due, tendered, setTendered, onEnter, quick }: { due: number; tendered: string; setTendered: (v: string) => void; onEnter: () => void; quick: boolean }) {
-  const cash = Number(tendered.replace(/[^\d]/g, "")) || 0;
+  const cash = parseMoney(tendered);
   const short = cash > 0 && cash < due;
   return (
     <div className="space-y-3">
@@ -322,9 +300,9 @@ function CashPanel({ due, tendered, setTendered, onEnter, quick }: { due: number
           <span className="text-[13px] text-muted-foreground">Rs</span>
           <input
             autoFocus
-            inputMode="numeric"
+            inputMode="decimal"
             value={tendered}
-            onChange={(e) => setTendered(e.target.value.replace(/[^\d]/g, ""))}
+            onChange={(e) => setTendered(cleanMoneyInput(e.target.value))}
             onKeyDown={(e) => e.key === "Enter" && onEnter()}
             placeholder={fmt(due)}
             className="h-full min-w-0 flex-1 bg-transparent text-[18px] font-semibold tabular-nums outline-none placeholder:font-normal placeholder:text-[#c9bfb5]"
@@ -408,7 +386,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const session = useSession();
   const isAuthed = Boolean(session && !session.locked);
   const { items: menu } = useMenu();
-  const { dispatch } = usePos();
+  const { dispatch, awaitSync } = usePos();
   const { order, completePayment } = useOrderActions();
   const s = useSettings();
   const shiftQuery = useQuery({
@@ -457,7 +435,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   // which way the money (if any is left) is collected
   const via: Method | null = due === 0 ? null : payingBy;
   const tip = s.tips && (via === "card" || via === "wallet") ? Math.round((due * tipPct) / 100) : 0;
-  const cash = Number(tendered) || 0;
+  const cash = parseMoney(tendered);
   const matchedCustomer =
     creditCustomers.find((c) => c.id === selectedCustomerId) ??
     creditCustomers.find(
@@ -572,12 +550,15 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     if (isAuthed) {
       setSubmitting(true);
       try {
-        let serverOrderId = order.serverId;
+        const syncedId = await awaitSync(order.number);
+        let serverOrderId = order.serverId ?? syncedId ?? undefined;
         if (!serverOrderId) {
-          const created = await apiPost<{ order: { id: string; billNo: number } }>(
+          const created = await apiPost<{
+            order: { id: string; billNo: number; lines?: Array<{ id: string }> };
+          }>(
             "/api/orders",
             {
-              id: newId(),
+              id: order.draftId ?? newId(),
               serviceType: order.type,
               payWhen: payWhenOf(order),
               tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
@@ -594,6 +575,85 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           serverOrderId = created.order.id;
           paidServerOrderId = serverOrderId;
           finalOrder = { ...order, serverId: serverOrderId, number: created.order.billNo };
+          dispatch({ type: "markSent" });
+          dispatch({
+            type: "bindServer",
+            localNumber: order.number,
+            serverId: created.order.id,
+            billNo: created.order.billNo,
+            serverDiscountPct: 0,
+            lineIds: order.lines
+              .map((l, idx) => ({ key: l.key, serverLineId: created.order.lines?.[idx]?.id ?? "" }))
+              .filter((x) => x.serverLineId),
+          });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+        } else {
+          const unsentLines = order.lines.filter((l) => l.qty > l.sentQty);
+          if (unsentLines.length > 0) {
+            const lineIncrements = unsentLines
+              .filter((l) => l.serverLineId)
+              .map((l) => ({ lineId: l.serverLineId!, addQty: l.qty - l.sentQty }));
+            const newUnsentLines = unsentLines.filter((l) => !l.serverLineId);
+            const newLines = newUnsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
+            const roundRes = await apiPost<{
+              order?: { id: string; billNo: number; lines: Array<{ id: string }> };
+            }>(
+              `/api/orders/${encodeURIComponent(serverOrderId)}/send-round`,
+              { lines: newLines, lineIncrements },
+              { idempotencyKey: newId() },
+            );
+            dispatch({ type: "markSent" });
+            if (roundRes.order?.lines && newUnsentLines.length > 0) {
+              const tail = roundRes.order.lines.slice(-newUnsentLines.length);
+              dispatch({
+                type: "bindServer",
+                localNumber: order.number,
+                serverId: roundRes.order.id,
+                billNo: roundRes.order.billNo,
+                lineIds: newUnsentLines
+                  .map((l, idx) => ({ key: l.key, serverLineId: tail[idx]?.id ?? "" }))
+                  .filter((x) => x.serverLineId),
+              });
+            }
+            void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+            void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          }
+          paidServerOrderId = serverOrderId;
+        }
+
+        const effectiveDiscountPct = promo ? undefined : order.discountPct;
+        const needsDiscountToken =
+          effectiveDiscountPct !== undefined &&
+          effectiveDiscountPct > 0 &&
+          order.serverDiscountPct !== effectiveDiscountPct &&
+          session?.member?.role !== "manager" &&
+          (!session?.perms?.includes("discounts") || effectiveDiscountPct > s.discountMax);
+
+        let payApprovalToken: string | undefined;
+        if (needsDiscountToken) {
+          if (
+            order.discountApproval &&
+            order.discountApproval.pct === effectiveDiscountPct &&
+            order.discountApproval.expiresAt > Date.now() + 2_000
+          ) {
+            payApprovalToken = order.discountApproval.token;
+            dispatch({ type: "discount", value: order.discountPct, approval: undefined });
+          } else {
+            const approved = await askManagerToken({
+              title: `Approve ${effectiveDiscountPct}% discount`,
+              detail: orderLabel(order),
+              action: "discount",
+              entityId: serverOrderId,
+              params: { discountPct: effectiveDiscountPct },
+            });
+            if (!approved) {
+              setSubmitting(false);
+              return;
+            }
+            payApprovalToken = approved.approvalToken;
+          }
         }
 
         const payRes = await apiPost<{
@@ -619,11 +679,11 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             referenceNo: via === "card" ? [brand, approval].filter(Boolean).join(" ") : "",
             voucherCode: voucher?.code,
             promoCode: promo ?? undefined,
-            discountPct: promo ? undefined : order.discountPct,
+            discountPct: effectiveDiscountPct,
             tipAmount: tip,
             customerId: via === "account" ? matchedCustomer?.id : undefined,
           },
-          { idempotencyKey: newId() },
+          { idempotencyKey: newId(), approvalToken: payApprovalToken },
         );
 
         payPrintWarnings = payRes.printWarnings ?? [];
@@ -646,7 +706,9 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
         void queryClient.invalidateQueries({ queryKey: ["bills"] });
         void queryClient.invalidateQueries({ queryKey: ["tables"] });
         void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
         void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+        void queryClient.invalidateQueries({ queryKey: ["reports", "overview"] });
         void queryClient.invalidateQueries({ queryKey: ["customers", "credit"] });
       } catch (err) {
         const msg = err instanceof ApiClientError ? err.message : "Could not complete payment";
@@ -1011,8 +1073,8 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           <div className="shrink-0 space-y-2 px-7 pt-1 pb-5">
             {/* Settings › Billing › split the bill equally */}
             {canSplit && splitOpen && (
-              <div className="flex items-center gap-2 rounded-lg border border-[#e7e1da] px-3 py-2 text-[13px] dark:border-white/10">
-                <span className="text-muted-foreground">Split equally between</span>
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#e7e1da] px-3 py-2 text-[13px] dark:border-white/10">
+                <span className="text-muted-foreground">Per-person share (split methods in Bills)</span>
                 <span className="ml-auto flex items-center gap-1.5">
                   <button type="button" aria-label="Fewer people" onClick={() => setSplit((n) => Math.max(1, n - 1))} className="grid size-7 place-items-center rounded-md border border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10">
                     <Minus className="size-3.5" />

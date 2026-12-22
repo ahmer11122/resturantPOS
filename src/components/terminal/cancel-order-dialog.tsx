@@ -221,14 +221,18 @@ export function CancelOrderDialog({ order: file, onClose }: { order: ActiveOrder
     }
 
     cancelOrder(file.id);
-    if (file.open) voidOpen(file.open, `Order cancelled: ${why}`);
-    else if (file.posNumber) {
+    if (file.open) {
+      await voidOpen(file.open, `Order cancelled: ${why}`, { skipServer: Boolean(file.serverOrderId) });
+    } else if (file.posNumber) {
       // no bill to void (nothing seated or sent yet): clear the order off the terminal
       dispatch({ type: "close", number: file.posNumber });
       if (file.table && sentCount) tables.settle(file.table);
     }
     if (file.paid) {
-      if (refunding) refund(file.paid.no, file.refundable, `Order cancelled: ${why}`);
+      if (refunding) {
+        const ok = await refund(file.paid.no, file.refundable, `Order cancelled: ${why}`);
+        if (!ok) return;
+      }
       if (file.table) tables.settle(file.table);
     }
     toast.success(`Order ${file.code ?? file.id} cancelled`, {

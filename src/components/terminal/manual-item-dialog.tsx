@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { usePos } from "@/components/pos/pos-store";
-import { fmt } from "@/lib/format";
+import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import { STATIONS, type MenuItem } from "@/lib/menu-data";
 import { useSettings } from "@/lib/use-settings";
 import { Stepper } from "./product-list";
@@ -22,7 +22,7 @@ function ManualItemDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
   const [price, setPrice] = useState("");
   const [qty, setQty] = useState(1);
   const [station, setStation] = useState<MenuItem["station"]>("Kitchen");
-  const amount = Number(price);
+  const amount = parseMoney(price);
   const valid = settings.openPrice && name.trim().length > 1 && amount > 0;
 
   const submit = (e: React.FormEvent) => {
@@ -69,7 +69,7 @@ function ManualItemDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
           <div className="grid grid-cols-[1fr_auto] items-end gap-3">
             <div className="grid gap-2">
               <Label htmlFor="manual-price">Price (Rs)</Label>
-              <Input id="manual-price" inputMode="numeric" value={price} onChange={(e) => setPrice(e.target.value.replace(/[^\d.]/g, ""))} placeholder="0" className="h-11 rounded-xl tabular-nums" />
+              <Input id="manual-price" inputMode="decimal" value={price} onChange={(e) => setPrice(cleanMoneyInput(e.target.value))} placeholder="0" className="h-11 rounded-xl tabular-nums" />
             </div>
             <div className="flex h-11 items-center rounded-xl border px-3">
               <Stepper value={qty} onChange={setQty} />

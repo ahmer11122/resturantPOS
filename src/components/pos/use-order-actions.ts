@@ -15,9 +15,11 @@ import { useKitchen } from "@/components/dashboard/kitchen-store";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import type { KitchenItem, Station } from "@/lib/pos-data";
 import { useTables } from "@/components/tables/tables-store";
+import { askManagerToken } from "@/components/manager-approval";
 import { CASHIER, clockTime, closedFromOrder, mergeChanges, useBills } from "@/components/bills/bills-store";
 import { useMenu } from "@/components/menu/menu-store";
 import { resolveParts } from "@/lib/deals";
+import { useSession } from "@/lib/session";
 import { getSettings, type Settings } from "@/lib/settings";
 import { KIND_LABEL, KIND_OF, orderCode, printersFor, timeText } from "@/lib/use-settings";
 import { computeTotals } from "./pos-store";
@@ -103,13 +105,15 @@ export function toApiLinePayload(line: CartLine, qty: number, menu: ReturnType<t
 
 export function useOrderActions() {
   const queryClient = useQueryClient();
-  const { state, dispatch, totals } = usePos();
-  const { addTicket } = useKitchen();
+  const session = useSession();
+  const { state, dispatch, totals, registerSync } = usePos();
+  const { addTicket, removeLocalTicket } = useKitchen();
   const { recordSale } = useDashboard();
   const tables = useTables();
   const { addClosed, edits, clearEdit } = useBills();
   const { items: menu } = useMenu();
   const order = state.order;
+  const cashierName = session?.member?.name ?? CASHIER;
 
   /** Sends only the items not yet in the kitchen. Returns false if nothing was sent. */
   const sendToKitchen = (opts: { silent?: boolean; skipServerSync?: boolean } = {}) => {
@@ -141,7 +145,9 @@ export function useOrderActions() {
     }
     const id = `#${order.number}${order.kots ? `-${order.kots + 1}` : ""}`;
     const source = order.type === "dine-in" ? `Dine-in · ${order.table}` : orderLabel(order);
-    addTicket({ id, source, type: order.type, items });
+    const localKey = newId();
+    const clientOrderId = order.serverId ?? order.draftId ?? newId();
+    addTicket({ id, localKey, orderId: clientOrderId, source, type: order.type, items });
     dispatch({ type: "markSent" });
     // first kitchen ticket for a table seats it on the floor plan
     if (order.type === "dine-in" && order.table) tables.occupyFromOrder(order.table, order.guests);
@@ -192,7 +198,6 @@ export function useOrderActions() {
     };
 
     if (!order.serverId) {
-      const clientOrderId = newId();
       const payloadLines = unsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
       const createPayload = {
         id: clientOrderId,
@@ -207,6 +212,8 @@ export function useOrderActions() {
         lines: payloadLines,
       };
       const queueLabel = `${orderLabel(order)} · ${items.reduce((a, i) => a + i.qty, 0)} items`;
+      const pendingDiscountPct = order.discountPct;
+      const pendingApproval = order.discountApproval;
 
       const queueCreateOffline = () => {
         dispatch({
@@ -235,17 +242,67 @@ export function useOrderActions() {
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         queueCreateOffline();
       } else {
-        void apiPost<{
+        const createReq = apiPost<{
           order: { id: string; billNo: number; lines: Array<{ id: string }> };
           tickets: Array<{ id: string; ticketNo: string }>;
           printWarnings?: string[];
         }>("/api/orders", createPayload, { idempotencyKey: idemKey })
-          .then((res) => {
+          .then(async (res) => {
+            removeLocalTicket(localKey);
+            let persistedDiscountPct = 0;
+            if (pendingDiscountPct > 0) {
+              const maxCap = getSettings().discountMax;
+              const needsApproval = Boolean(
+                session &&
+                  !session.locked &&
+                  session.member?.role !== "manager" &&
+                  (!session.perms?.includes("discounts") || pendingDiscountPct > maxCap),
+              );
+              let approvalToken: string | undefined;
+              if (needsApproval) {
+                if (
+                  pendingApproval &&
+                  pendingApproval.pct === pendingDiscountPct &&
+                  pendingApproval.expiresAt > Date.now() + 2_000
+                ) {
+                  approvalToken = pendingApproval.token;
+                } else {
+                  const approved = await askManagerToken({
+                    title: `Approve ${pendingDiscountPct}% discount`,
+                    detail: `Order #${res.order.billNo}`,
+                    action: "discount",
+                    entityId: res.order.id,
+                    params: { discountPct: pendingDiscountPct },
+                  });
+                  approvalToken = approved?.approvalToken;
+                }
+              }
+              if (!needsApproval || approvalToken) {
+                try {
+                  await apiPatch(
+                    `/api/orders/${encodeURIComponent(res.order.id)}/discount`,
+                    { discountPct: pendingDiscountPct },
+                    { approvalToken },
+                  );
+                  persistedDiscountPct = pendingDiscountPct;
+                } catch (err) {
+                  const msg = err instanceof ApiClientError ? err.message : "Could not save discount";
+                  toast.error("Discount not saved on server", { description: msg });
+                  dispatch({ type: "discount", value: 0, serverDiscountPct: 0 });
+                }
+              } else {
+                toast.error("Discount not saved on server", {
+                  description: "Manager approval is required for this discount.",
+                });
+                dispatch({ type: "discount", value: 0, serverDiscountPct: 0 });
+              }
+            }
             dispatch({
               type: "bindServer",
               localNumber,
               serverId: res.order.id,
               billNo: res.order.billNo,
+              serverDiscountPct: persistedDiscountPct,
               lineIds: unsentLines
                 .map((l, idx) => ({ key: l.key, serverLineId: res.order.lines[idx]?.id ?? "" }))
                 .filter((x) => x.serverLineId),
@@ -254,24 +311,27 @@ export function useOrderActions() {
             void queryClient.invalidateQueries({ queryKey: ["tables"] });
             void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
             void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+            return res.order.id;
           })
           .catch((err) => {
             if (isLikelyNetworkError(err)) {
               queueCreateOffline();
             } else {
+              removeLocalTicket(localKey);
               const msg = err instanceof ApiClientError ? err.message : "Could not send order to server";
               toast.error("Order not saved on server", { description: msg });
             }
+            return null;
           });
+        registerSync(localNumber, createReq);
       }
     } else {
       const serverOrderId = order.serverId;
       const lineIncrements = unsentLines
         .filter((l) => l.serverLineId)
         .map((l) => ({ lineId: l.serverLineId!, addQty: l.qty - l.sentQty }));
-      const newLines = unsentLines
-        .filter((l) => !l.serverLineId)
-        .map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
+      const newUnsentLines = unsentLines.filter((l) => !l.serverLineId);
+      const newLines = newUnsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
       const roundPayload = { lines: newLines, lineIncrements };
       const queueLabel = `Add round · ${orderLabel(order)} (${items.reduce((a, i) => a + i.qty, 0)} items)`;
 
@@ -295,26 +355,44 @@ export function useOrderActions() {
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         queueRoundOffline();
       } else {
-        void apiPost<{
+        const roundReq = apiPost<{
+          order?: { id: string; billNo: number; lines: Array<{ id: string }> };
           tickets: Array<{ id: string; ticketNo: string }>;
           printWarnings?: string[];
         }>(`/api/orders/${encodeURIComponent(serverOrderId)}/send-round`, roundPayload, {
           idempotencyKey: idemKey,
         })
           .then((res) => {
+            removeLocalTicket(localKey);
+            if (res.order?.lines && newUnsentLines.length > 0) {
+              const tail = res.order.lines.slice(-newUnsentLines.length);
+              dispatch({
+                type: "bindServer",
+                localNumber,
+                serverId: res.order.id,
+                billNo: res.order.billNo,
+                lineIds: newUnsentLines
+                  .map((l, idx) => ({ key: l.key, serverLineId: tail[idx]?.id ?? "" }))
+                  .filter((x) => x.serverLineId),
+              });
+            }
             handlePrintWarnings(res.tickets ?? [], res.printWarnings);
             void queryClient.invalidateQueries({ queryKey: ["tables"] });
             void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
             void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+            return serverOrderId;
           })
           .catch((err) => {
             if (isLikelyNetworkError(err)) {
               queueRoundOffline();
             } else {
+              removeLocalTicket(localKey);
               const msg = err instanceof ApiClientError ? err.message : "Could not send round to server";
               toast.error("Kitchen round not saved on server", { description: msg });
             }
+            return null;
           });
+        registerSync(localNumber, roundReq);
       }
     }
     }
@@ -368,12 +446,12 @@ export function useOrderActions() {
     const pay: PayKind = method === "Card" ? "card" : method === "JazzCash" || method === "Easypaisa" ? "wallet" : "cash";
     const charged = amount ?? computeTotals(order, { pay }).total;
     addClosed(
-      { ...closedFromOrder(order, [{ method, amount: charged }]), prepaid: early, changes: mergeChanges(edits[key]?.changes, order.changes) },
+      { ...closedFromOrder(order, [{ method, amount: charged }], cashierName), prepaid: early, changes: mergeChanges(edits[key]?.changes, order.changes) },
       order.type === "dine-in" ? (order.table ?? undefined) : undefined,
     );
     clearEdit(key);
     recordSale({
-      cashier: "Ali",
+      cashier: cashierName,
       where: order.type === "dine-in" ? `Table ${order.table}` : order.type === "takeaway" ? "Takeaway" : "Delivery",
       amount: charged,
       pay: method === "Easypaisa" ? "JazzCash" : method,
