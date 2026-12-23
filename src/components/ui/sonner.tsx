@@ -22,7 +22,7 @@ export function ToastBadge({ tone, children }: { tone: Tone; children: React.Rea
   const t = TONES[tone]
   return (
     // one clean circle with a soft ring of its own colour: nothing spills past the toast's edge
-    <span className={`relative grid size-12 shrink-0 place-items-center rounded-full ring-[5px] ${t.ring} ${t.dot} animate-in zoom-in-50 spin-in-[-30deg] duration-300`}>
+    <span className={`relative grid size-12 shrink-0 place-items-center rounded-full ring-[5px] ${t.ring} ${t.dot} animate-in fade-in-0 zoom-in-95 duration-200 ease-[var(--ease-out)]`}>
       {children}
     </span>
   )
@@ -50,6 +50,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
       offset={{ top: 88 }}
       mobileOffset={{ top: 76, left: 16, right: 16 }}
       gap={10}
+      visibleToasts={3}
       duration={TOAST_DURATION_MS}
       closeButton
       icons={{
@@ -75,18 +76,18 @@ const Toaster = ({ ...props }: ToasterProps) => {
           toast:
             "cn-toast group/toast " +
             // time bar: full width at the start, empties over the toast's life, holds still while the mouse is on it
-            "after:!pointer-events-none after:!absolute after:!inset-x-0 after:!bottom-0 after:!top-auto after:!h-[3px] after:!origin-left after:!bg-foreground/25 after:!content-[''] after:![animation:toast-timer_5s_linear_forwards] hover:after:![animation-play-state:paused] " +
+            "after:!pointer-events-none after:!absolute after:!inset-x-0 after:!bottom-0 after:!top-auto after:!h-[3px] after:!origin-left after:!bg-foreground/25 after:!content-[''] after:![animation:toast-timer_5s_linear_forwards] hover:after:![animation-play-state:paused] motion-reduce:after:!animate-none " +
             "data-[type=success]:after:!bg-brand data-[type=error]:after:!bg-destructive data-[type=warning]:after:!bg-amber-500 " +
-            "!items-center !gap-3.5 !overflow-hidden !rounded-[22px] !border-0 !bg-card !py-3.5 !pr-14 !pl-4!shadow-[0_18px_40px_-16px_rgba(28,25,23,0.35),0_0_0_1px_rgba(28,25,23,0.06)] dark:!shadow-[0_18px_40px_-16px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.08)]",
+            "!items-center !gap-3.5 !overflow-hidden !rounded-[22px] !border-0 !bg-card !py-3.5 !pr-14 !pl-4 !shadow-[0_18px_40px_-16px_rgba(28,25,23,0.35),0_0_0_1px_rgba(28,25,23,0.06)] dark:!shadow-[0_18px_40px_-16px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.08)]",
           icon: "!m-0 !size-12 !shrink-0 !justify-center",
           content: "relative !gap-1 min-w-0",
           title: `!text-[16px] !leading-tight !font-semibold !tracking-[-0.02em] !text-foreground ${EYEBROW}`,
           description: "!text-[12.5px] !leading-snug !text-muted-foreground",
           closeButton:
             // sits on the toast's vertical centre line, level with the icon circle
-            "!top-1/2 !right-3 !left-auto !size-7 ![transform:translateY(-50%)] !rounded-full !border-0 !bg-muted !text-muted-foreground transition-colors hover:!bg-foreground hover:!text-background",
-          actionButton: "!ml-auto !h-8 !rounded-full !bg-foreground !px-3.5 !text-[12.5px] !font-semibold !text-background",
-          cancelButton: "!ml-auto !h-8 !rounded-full !px-3 !text-[12.5px] !font-medium",
+            "!top-1/2 !right-3 !left-auto !size-7 ![transform:translateY(-50%)] !rounded-full !border-0 !bg-muted !text-muted-foreground transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:!bg-foreground hover:!text-background active:![transform:translateY(-50%)_scale(0.95)]",
+          actionButton: "!ml-auto !h-8 !rounded-full !bg-foreground !px-3.5 !text-[12.5px] !font-semibold !text-background transition-[transform,opacity] duration-150 ease-[var(--ease-out)] active:!scale-[0.97]",
+          cancelButton: "!ml-auto !h-8 !rounded-full !px-3 !text-[12.5px] !font-medium transition-[transform,background-color] duration-150 ease-[var(--ease-out)] active:!scale-[0.97]",
         },
       }}
       {...props}
