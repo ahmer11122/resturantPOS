@@ -1,16 +1,22 @@
 "use client";
 
 import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { ApiClientError } from "@/lib/api-client";
+import { apiDelete, apiGet, ApiClientError } from "@/lib/api-client";
+import { useSession } from "@/lib/session";
 import {
+  AlertCircle,
   Ban,
   BadgePercent,
   Banknote,
+  CalendarOff,
   ChartNoAxesColumn,
   ClipboardList,
+  Clock,
   Coffee,
+  HandCoins,
   Info,
   KeyRound,
   Lock,
@@ -18,6 +24,7 @@ import {
   LogOut,
   Phone,
   Play,
+  RefreshCw,
   Undo2,
   UserCheck,
   UserX,
@@ -63,6 +70,33 @@ import { EmpId, shiftName, shiftText, StatusPill } from "./staff-bits";
 import { PhotoPicker } from "./photo-picker";
 import { DARK_BTN, OUTLINE_BTN } from "./button-styles";
 import { MemberDialog } from "./member-dialog";
+import { PunchEditDialog } from "./punch-edit-dialog";
+import { IssueAdvanceDialog, MarkLeaveDialog } from "./advances-leave-dialogs";
+
+interface LeaveSummary {
+  id: string;
+  kind: "annual" | "sick" | "casual" | "unpaid";
+  isPaid: boolean;
+  fromDate: string;
+  toDate: string;
+  days: number;
+  reason: string;
+  status: "approved" | "cancelled";
+}
+
+interface AdvanceSummary {
+  id: string;
+  amount: number;
+  repaidAmount: number;
+  remainingAmount: number;
+  payMethod: string;
+  reason: string;
+  status: "open" | "repaid" | "cancelled";
+  businessDate: string;
+}
+
+const COMPACT_ACTION =
+  "inline-flex h-9 items-center justify-center gap-1.5 rounded-full border border-[#e7e2dd] bg-white px-3 text-[12.5px] font-semibold text-foreground transition-[background-color,border-color,color,transform] duration-150 ease-[var(--ease-out)] hover:border-[#d6cfc8] hover:bg-[#faf8f5] active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45 dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]";
 
 export type Perf =
   | { kind: "sales"; sales: number; orders: number }
@@ -94,7 +128,33 @@ const SECTION = "text-[11.5px] font-semibold tracking-[0.07em] text-[#a8a29e] up
 const BOX = "rounded-2xl border border-[#ece8e4] dark:border-white/[0.08]";
 /* ---------------------------------------------------------------- overview */
 
-function Overview({ m, status, now, perf, tables }: { m: Member; status: MemberStatus; now: number; perf: Perf; tables: { no: string; billing: boolean }[] }) {
+function Overview({
+  m,
+  status,
+  now,
+  perf,
+  tables,
+  canManageStaff,
+  isManager,
+  openAdvanceBalance,
+  advancesLoading,
+  onMarkLeave,
+  onIssueAdvance,
+  onFixPunch,
+}: {
+  m: Member;
+  status: MemberStatus;
+  now: number;
+  perf: Perf;
+  tables: { no: string; billing: boolean }[];
+  canManageStaff: boolean;
+  isManager: boolean;
+  openAdvanceBalance: number | null;
+  advancesLoading: boolean;
+  onMarkLeave: () => void;
+  onIssueAdvance: () => void;
+  onFixPunch: () => void;
+}) {
   const { clockIn, startBreak, endBreak, clockOut } = useStaff();
   const [punching, setPunching] = useState(false);
   const worked = workedToday(m, now);
@@ -236,6 +296,40 @@ function Overview({ m, status, now, perf, tables }: { m: Member; status: MemberS
               </button>
             </>
           )}
+        </div>
+      )}
+
+      {(canManageStaff || isManager) && (
+        <div className="space-y-2.5 border-t border-[#f4f1ee] pt-4 dark:border-white/[0.06]">
+          <div className="flex items-center justify-between gap-2">
+            <p className={SECTION}>HR actions</p>
+            {(canManageStaff || isManager) && openAdvanceBalance !== null && openAdvanceBalance > 0 && (
+              <span className="inline-flex h-5 items-center rounded-full bg-[#fff7e6] px-2 text-[11px] font-semibold text-[#b45309] tabular-nums dark:bg-[#d97706]/15 dark:text-[#fbbf24]">
+                Open advance {rs(openAdvanceBalance)}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {canManageStaff && m.active && (
+              <button type="button" onClick={onMarkLeave} className={COMPACT_ACTION}>
+                <CalendarOff className="size-3.5 text-[#a8a29e]" /> Mark leave
+              </button>
+            )}
+            {isManager && m.active && (
+              <button type="button" onClick={onIssueAdvance} className={COMPACT_ACTION}>
+                <HandCoins className="size-3.5 text-[#a8a29e]" />
+                Issue advance
+                {advancesLoading ? "" : openAdvanceBalance && openAdvanceBalance > 0 ? (
+                  <span className="text-muted-foreground tabular-nums">· {rs(openAdvanceBalance)}</span>
+                ) : null}
+              </button>
+            )}
+            {isManager && (
+              <button type="button" onClick={onFixPunch} className={COMPACT_ACTION}>
+                <Clock className="size-3.5 text-[#a8a29e]" /> Fix punch
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -452,33 +546,170 @@ const dayName = (now: number, ago: number) => {
   return ago === 0 ? "Today" : d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric" });
 };
 
-function Timecards({ m, now }: { m: Member; now: number }) {
+function Timecards({
+  m,
+  now,
+  canManageStaff,
+  isManager,
+  leaves,
+  leavesLoading,
+  leavesError,
+  onRetryLeaves,
+  onMarkLeave,
+  onFixPunch,
+}: {
+  m: Member;
+  now: number;
+  canManageStaff: boolean;
+  isManager: boolean;
+  leaves: LeaveSummary[];
+  leavesLoading: boolean;
+  leavesError: boolean;
+  onRetryLeaves: () => void;
+  onMarkLeave: () => void;
+  onFixPunch: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const today = workedToday(m, now);
   const rows = [
     { ago: 0, span: m.in ? `${clock(m.in)} – ${m.out ? clock(m.out) : "now"}` : m.shift ? "Not in yet" : "Day off", mins: today, live: !!m.in && !m.out },
     ...[...m.past].sort((a, b) => a.ago - b.ago).map((d) => ({ ago: d.ago, span: d.in !== undefined && d.out !== undefined ? `${minClock(d.in)} – ${minClock(d.out)}` : "Day off", mins: pastMins(d), live: false })),
   ];
   const total = rows.reduce((a, r) => a + r.mins, 0);
+
+  const cancelLeave = async (leaveId: string) => {
+    if (cancellingId) return;
+    setCancellingId(leaveId);
+    try {
+      await apiDelete(`/api/staff/leaves/${encodeURIComponent(leaveId)}`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["staff-leaves"] }),
+        queryClient.invalidateQueries({ queryKey: ["staff-roster"] }),
+        queryClient.invalidateQueries({ queryKey: ["staff"] }),
+      ]);
+      toast.success("Leave cancelled");
+    } catch (err) {
+      toast.error("Could not cancel leave", {
+        description: err instanceof ApiClientError ? err.message : "Please try again.",
+      });
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
   return (
-    <div>
-      <div className={cn(BOX, "divide-y divide-[#f4f1ee] dark:divide-white/[0.06]")}>
-        {rows.map((r) => (
-          <div key={r.ago} className="flex items-center gap-3 px-4 py-3 text-[13.5px]">
-            <span className="w-16 shrink-0 font-semibold">{dayName(now, r.ago)}</span>
-            <span className={cn("min-w-0 flex-1 truncate tabular-nums", r.mins ? "text-foreground/85" : "text-muted-foreground")}>{r.span}</span>
-            <span className={cn("font-semibold tabular-nums", r.live && "text-[#15803d] dark:text-[#4ade80]")}>{r.mins ? hm(r.mins) : "—"}</span>
-          </div>
-        ))}
+    <div className="space-y-4">
+      <div>
+        <div className={cn(BOX, "divide-y divide-[#f4f1ee] dark:divide-white/[0.06]")}>
+          {rows.map((r) => (
+            <div key={r.ago} className="flex items-center gap-3 px-4 py-3 text-[13.5px]">
+              <span className="w-16 shrink-0 font-semibold">{dayName(now, r.ago)}</span>
+              <span className={cn("min-w-0 flex-1 truncate tabular-nums", r.mins ? "text-foreground/85" : "text-muted-foreground")}>{r.span}</span>
+              <span className={cn("font-semibold tabular-nums", r.live && "text-[#15803d] dark:text-[#4ade80]")}>{r.mins ? hm(r.mins) : "—"}</span>
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 flex justify-between px-1 text-[13px] text-muted-foreground">
+          <span>Week so far</span>
+          <span className="font-semibold text-foreground tabular-nums">{hm(total)}</span>
+        </div>
       </div>
-      <div className="mt-3 flex justify-between px-1 text-[13px] text-muted-foreground">
-        <span>Week so far, 30 min break off each day</span>
-        <span className="font-semibold text-foreground tabular-nums">{hm(total)}</span>
+
+      {(isManager || (canManageStaff && m.active)) && (
+        <div className="flex flex-wrap gap-2">
+          {isManager && (
+            <button type="button" onClick={onFixPunch} className={COMPACT_ACTION}>
+              <Clock className="size-3.5 text-[#a8a29e]" /> Fix punch
+            </button>
+          )}
+          {canManageStaff && m.active && (
+            <button type="button" onClick={onMarkLeave} className={COMPACT_ACTION}>
+              <CalendarOff className="size-3.5 text-[#a8a29e]" /> Mark leave
+            </button>
+          )}
+        </div>
+      )}
+
+      <div>
+        <p className={SECTION}>Leave history</p>
+        {leavesLoading ? (
+          <p className="mt-2 text-[12.5px] text-muted-foreground">Loading leaves…</p>
+        ) : leavesError ? (
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-[#fecaca] bg-[#fff5f5] px-3 py-2 text-[12px] text-[#b91c1c] dark:border-[#dc2626]/30 dark:bg-[#dc2626]/10 dark:text-[#f87171]">
+            <span className="flex items-center gap-1.5">
+              <AlertCircle className="size-3.5" /> Could not load leaves
+            </span>
+            <button type="button" onClick={onRetryLeaves} className="inline-flex items-center gap-1 font-semibold underline">
+              <RefreshCw className="size-3" /> Retry
+            </button>
+          </div>
+        ) : leaves.length === 0 ? (
+          <p className="mt-2 text-[12.5px] text-muted-foreground">No leave records yet.</p>
+        ) : (
+          <div className={cn(BOX, "mt-2 divide-y divide-[#f4f1ee] dark:divide-white/[0.06]")}>
+            {leaves.slice(0, 6).map((lv) => (
+              <div key={lv.id} className="flex items-center gap-2 px-3.5 py-2.5 text-[12.5px]">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold capitalize">
+                    {lv.kind} · {lv.days}d{" "}
+                    <span className="font-normal text-muted-foreground">
+                      ({lv.isPaid ? "paid" : "unpaid"})
+                    </span>
+                  </p>
+                  <p className="truncate text-[11.5px] text-muted-foreground tabular-nums">
+                    {lv.fromDate}{lv.toDate !== lv.fromDate ? ` – ${lv.toDate}` : ""}
+                    {lv.reason ? ` · ${lv.reason}` : ""}
+                  </p>
+                </div>
+                {lv.status === "cancelled" ? (
+                  <span className="rounded-full bg-[#f5f4f2] px-2 py-0.5 text-[11px] font-medium text-muted-foreground dark:bg-white/[0.06]">
+                    Cancelled
+                  </span>
+                ) : canManageStaff ? (
+                  <button
+                    type="button"
+                    disabled={cancellingId === lv.id}
+                    onClick={() => void cancelLeave(lv.id)}
+                    className="rounded-full border border-[#fecaca] px-2.5 py-1 text-[11px] font-semibold text-[#b91c1c] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fff0f0] active:scale-[0.97] disabled:opacity-45 dark:border-[#dc2626]/30 dark:text-[#f87171] dark:hover:bg-[#dc2626]/15"
+                  >
+                    {cancellingId === lv.id ? "Cancelling…" : "Cancel"}
+                  </button>
+                ) : (
+                  <span className="rounded-full bg-[#eef4ff] px-2 py-0.5 text-[11px] font-semibold text-[#1d4ed8] dark:bg-[#2563eb]/15 dark:text-[#93c5fd]">
+                    Approved
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-function Pay({ m, now }: { m: Member; now: number }) {
+function Pay({
+  m,
+  now,
+  isManager,
+  advances,
+  openAdvanceBalance,
+  advancesLoading,
+  advancesError,
+  onRetryAdvances,
+  onIssueAdvance,
+}: {
+  m: Member;
+  now: number;
+  isManager: boolean;
+  advances: AdvanceSummary[];
+  openAdvanceBalance: number | null;
+  advancesLoading: boolean;
+  advancesError: boolean;
+  onRetryAdvances: () => void;
+  onIssueAdvance: () => void;
+}) {
   const week = m.past.reduce((a, d) => a + pastMins(d), 0) + workedToday(m, now);
   const regular = Math.min(week, WEEK_LIMIT_MIN);
   const over = Math.max(0, week - WEEK_LIMIT_MIN);
@@ -488,21 +719,79 @@ function Pay({ m, now }: { m: Member; now: number }) {
     ["Overtime at 1.5×", hours(over), rs((over / 60) * m.rate * 1.5)],
   ];
   return (
-    <div>
-      <div className={cn(BOX, "divide-y divide-[#f4f1ee] dark:divide-white/[0.06]")}>
-        {lines.map(([k, h, v]) => (
-          <div key={k} className="flex items-center gap-3 px-4 py-3 text-[13.5px]">
-            <span className="text-muted-foreground">{k}</span>
-            <span className="ml-auto text-muted-foreground tabular-nums">{h}</span>
-            <span className="w-24 text-right font-semibold tabular-nums">{v}</span>
+    <div className="space-y-4">
+      <div>
+        <div className={cn(BOX, "divide-y divide-[#f4f1ee] dark:divide-white/[0.06]")}>
+          {lines.map(([k, h, v]) => (
+            <div key={k} className="flex items-center gap-3 px-4 py-3 text-[13.5px]">
+              <span className="text-muted-foreground">{k}</span>
+              <span className="ml-auto text-muted-foreground tabular-nums">{h}</span>
+              <span className="w-24 text-right font-semibold tabular-nums">{v}</span>
+            </div>
+          ))}
+          <div className="flex items-center px-4 py-3.5 text-[14px]">
+            <span className="font-semibold">This week so far</span>
+            <span className="ml-auto text-[17px] font-semibold tracking-[-0.02em] tabular-nums">{rs((regular / 60) * m.rate + (over / 60) * m.rate * 1.5)}</span>
           </div>
-        ))}
-        <div className="flex items-center px-4 py-3.5 text-[14px]">
-          <span className="font-semibold">This week so far</span>
-          <span className="ml-auto text-[17px] font-semibold tracking-[-0.02em] tabular-nums">{rs((regular / 60) * m.rate + (over / 60) * m.rate * 1.5)}</span>
         </div>
+        <p className="mt-2.5 px-1 text-[12.5px] text-muted-foreground">Before tips and advance deductions. Create a pay run to issue payslips.</p>
       </div>
-      <p className="mt-3 px-1 text-[12.5px] text-muted-foreground">Before tips and deductions. Paid out at day close on Sunday.</p>
+
+      <div>
+        <div className="flex items-center justify-between gap-2">
+          <p className={SECTION}>Salary advances</p>
+          {isManager && m.active && (
+            <button type="button" onClick={onIssueAdvance} className={COMPACT_ACTION}>
+              <HandCoins className="size-3.5 text-[#a8a29e]" /> Issue advance
+            </button>
+          )}
+        </div>
+        <div className={cn(BOX, "mt-2 px-4 py-3 text-[13.5px]")}>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Open balance</span>
+            <span className="font-semibold tabular-nums">
+              {advancesLoading ? "…" : advancesError ? "—" : rs(openAdvanceBalance ?? 0)}
+            </span>
+          </div>
+        </div>
+
+        {advancesError ? (
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-[#fecaca] bg-[#fff5f5] px-3 py-2 text-[12px] text-[#b91c1c] dark:border-[#dc2626]/30 dark:bg-[#dc2626]/10 dark:text-[#f87171]">
+            <span className="flex items-center gap-1.5">
+              <AlertCircle className="size-3.5" /> Could not load advances
+            </span>
+            <button type="button" onClick={onRetryAdvances} className="inline-flex items-center gap-1 font-semibold underline">
+              <RefreshCw className="size-3" /> Retry
+            </button>
+          </div>
+        ) : advances.length > 0 ? (
+          <div className={cn(BOX, "mt-2 divide-y divide-[#f4f1ee] dark:divide-white/[0.06]")}>
+            {advances.slice(0, 6).map((adv) => (
+              <div key={adv.id} className="flex items-center gap-2 px-3.5 py-2.5 text-[12.5px]">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold tabular-nums">{rs(adv.amount)}</p>
+                  <p className="truncate text-[11.5px] text-muted-foreground tabular-nums">
+                    {adv.businessDate} · {adv.payMethod}
+                    {adv.reason ? ` · ${adv.reason}` : ""}
+                  </p>
+                </div>
+                <span
+                  className={cn(
+                    "rounded-full px-2 py-0.5 text-[11px] font-semibold capitalize tabular-nums",
+                    adv.status === "open"
+                      ? "bg-[#fff7e6] text-[#b45309] dark:bg-[#d97706]/15 dark:text-[#fbbf24]"
+                      : "bg-[#ecfbf1] text-[#15803d] dark:bg-[#16a34a]/15 dark:text-[#4ade80]",
+                  )}
+                >
+                  {adv.status === "open" ? `${rs(adv.remainingAmount)} left` : adv.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : !advancesLoading ? (
+          <p className="mt-2 px-1 text-[12.5px] text-muted-foreground">No salary advances recorded.</p>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -530,7 +819,35 @@ export function MemberPanel({
 }) {
   const [tab, setTab] = useState<Tab>("overview");
   const [editing, setEditing] = useState(false);
-  const { roleOf } = useStaff();
+  const [leaving, setLeaving] = useState(false);
+  const [advancing, setAdvancing] = useState(false);
+  const [fixingPunch, setFixingPunch] = useState(false);
+  const { roleOf, canManageStaff } = useStaff();
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
+  const canViewOps = canManageStaff || session?.memberId === m.id;
+
+  const leavesQuery = useQuery({
+    queryKey: ["staff-leaves", m.id],
+    queryFn: () =>
+      apiGet<{ leaves: LeaveSummary[] }>(
+        `/api/staff/leaves?memberId=${encodeURIComponent(m.id)}`,
+      ),
+    enabled: canViewOps,
+    staleTime: 20_000,
+  });
+
+  const advancesQuery = useQuery({
+    queryKey: ["staff-advances", m.id],
+    queryFn: () =>
+      apiGet<{ advances: AdvanceSummary[]; openBalanceTotal: number }>(
+        `/api/staff/advances?memberId=${encodeURIComponent(m.id)}`,
+      ),
+    enabled: canViewOps,
+    staleTime: 20_000,
+  });
+
+  const openAdvanceBalance = advancesQuery.data ? advancesQuery.data.openBalanceTotal : null;
   return (
     <div className="flex h-full flex-col">
       <div className="px-5 pt-5 sm:px-6 sm:pt-6">
@@ -585,10 +902,50 @@ export function MemberPanel({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-5 sm:px-6 sm:pb-6">
-        {tab === "overview" && <Overview m={m} status={status} now={now} perf={perf} tables={tables} />}
+        {tab === "overview" && (
+          <Overview
+            m={m}
+            status={status}
+            now={now}
+            perf={perf}
+            tables={tables}
+            canManageStaff={canManageStaff}
+            isManager={isManager}
+            openAdvanceBalance={openAdvanceBalance}
+            advancesLoading={advancesQuery.isLoading}
+            onMarkLeave={() => setLeaving(true)}
+            onIssueAdvance={() => setAdvancing(true)}
+            onFixPunch={() => setFixingPunch(true)}
+          />
+        )}
         {tab === "access" && <Access key={`${m.id}-${m.role}-${m.extra.join()}-${m.revoked.join()}`} m={m} />}
-        {tab === "timecards" && <Timecards m={m} now={now} />}
-        {tab === "pay" && <Pay m={m} now={now} />}
+        {tab === "timecards" && (
+          <Timecards
+            m={m}
+            now={now}
+            canManageStaff={canManageStaff}
+            isManager={isManager}
+            leaves={leavesQuery.data?.leaves ?? []}
+            leavesLoading={leavesQuery.isLoading}
+            leavesError={leavesQuery.isError}
+            onRetryLeaves={() => void leavesQuery.refetch()}
+            onMarkLeave={() => setLeaving(true)}
+            onFixPunch={() => setFixingPunch(true)}
+          />
+        )}
+        {tab === "pay" && (
+          <Pay
+            m={m}
+            now={now}
+            isManager={isManager}
+            advances={advancesQuery.data?.advances ?? []}
+            openAdvanceBalance={openAdvanceBalance}
+            advancesLoading={advancesQuery.isLoading}
+            advancesError={advancesQuery.isError}
+            onRetryAdvances={() => void advancesQuery.refetch()}
+            onIssueAdvance={() => setAdvancing(true)}
+          />
+        )}
       </div>
       {!m.active && (
         <p className="flex items-center gap-2 border-t px-6 py-3 text-[12.5px] text-muted-foreground">
@@ -596,6 +953,15 @@ export function MemberPanel({
         </p>
       )}
       {editing && <MemberDialog member={m} onClose={() => setEditing(false)} />}
+      {leaving && <MarkLeaveDialog member={m} onClose={() => setLeaving(false)} />}
+      {advancing && (
+        <IssueAdvanceDialog
+          member={m}
+          openBalance={openAdvanceBalance ?? 0}
+          onClose={() => setAdvancing(false)}
+        />
+      )}
+      {fixingPunch && <PunchEditDialog member={m} onClose={() => setFixingPunch(false)} />}
     </div>
   );
 }

@@ -2,12 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "@/lib/toast";
-import { ChevronDown, Download, FileSpreadsheet, FileText, Pencil, Search, Trash2, UserPlus, UsersRound, X } from "lucide-react";
+import { Banknote, CalendarDays, ChevronDown, Download, FileSpreadsheet, FileText, Pencil, Search, Trash2, UserPlus, UsersRound, X } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMediaQuery } from "@/hooks/use-mobile";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
+import { useSession } from "@/lib/session";
 import { useTables } from "@/components/tables/tables-store";
 import { useAllBills } from "@/components/bills/bills-store";
 import { paidAmount, refundedAmount } from "@/lib/bills-data";
@@ -34,6 +35,10 @@ import { StaffStatCards, type StaffStat, type StatId } from "./staff-stat-cards"
 import { countFilters, FilterMenu, NO_FILTERS, passes, type Filters } from "./staff-filters";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
 import { ScreenHeading } from "@/components/screen-heading";
+import { RosterTab } from "./roster-tab";
+import { PayRunTab } from "./pay-run-tab";
+
+type StaffView = "team" | "roster" | "pay-runs";
 
 
 /** Wide enough for the table and the member column side by side; below this the member opens in a drawer. */
@@ -76,9 +81,12 @@ const TD = "px-4 text-center text-[14px] leading-5 whitespace-nowrap";
 export function StaffScreen() {
   const { now: clockNow, branch } = useDashboard();
   const { members, roles, canManageStaff } = useStaff();
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
   const { tables } = useTables();
   const bills = useAllBills();
   const sideBySide = useMediaQuery(SIDE_BY_SIDE);
+  const [view, setView] = useState<StaffView>("team");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<string | null>(null);
@@ -94,6 +102,7 @@ export function StaffScreen() {
     if (!focus) return;
     clearStaffFocus();
     /* eslint-disable react-hooks/set-state-in-effect */
+    setView("team");
     setQuery("");
     setFilters(NO_FILTERS);
     setSelected(focus);
@@ -304,6 +313,43 @@ export function StaffScreen() {
           </div>
         ) : (
           <>
+            <div className="mb-4 inline-flex items-center gap-1 rounded-full border border-[#ece8e4] bg-[#faf8f5] p-1 dark:border-white/[0.08] dark:bg-white/[0.03]" role="tablist" aria-label="Staff views">
+              {([
+                { id: "team" as const, label: "Team", icon: UsersRound, show: true },
+                { id: "roster" as const, label: "Roster", icon: CalendarDays, show: true },
+                { id: "pay-runs" as const, label: "Pay Run", icon: Banknote, show: canManageStaff },
+              ] as const)
+                .filter((t) => t.show)
+                .map((t) => {
+                  const Icon = t.icon;
+                  const activeTab = view === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab}
+                      onClick={() => setView(t.id)}
+                      className={cn(
+                        "inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold transition-[background-color,color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
+                        activeTab
+                          ? "bg-white text-foreground shadow-[0_1px_3px_rgba(28,25,23,0.12),0_0_0_1px_rgba(28,25,23,0.04)] dark:bg-white/12 dark:text-white"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="size-4" />
+                      {t.label}
+                    </button>
+                  );
+                })}
+            </div>
+
+            {view === "roster" ? (
+              <RosterTab canManageStaff={canManageStaff} />
+            ) : view === "pay-runs" && canManageStaff ? (
+              <PayRunTab isManager={isManager} />
+            ) : (
+            <>
             <div>
               <StaffStatCards stats={stats} selected={pickedStat} onSelect={pickStat} />
             </div>
@@ -494,6 +540,8 @@ export function StaffScreen() {
               <p className="mt-3 px-1 text-[13px] text-muted-foreground tabular-nums">
                 Showing {shown.length} of {filters.status.includes("inactive") ? rows.length : active.length} members
               </p>
+            )}
+            </>
             )}
           </>
         )}
