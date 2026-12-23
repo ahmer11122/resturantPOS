@@ -517,7 +517,7 @@ describe("SLICE-11 Live SQL Reports (40 IDs preserved, 20 live), RBAC & Slim Ove
     expect(ov.data.today.orderCount).toBe(1);
     expect(ov.data.today.taxAmount).toBe(paid1.taxAmount);
     expect(ov.data.history30d.length).toBe(30);
-    expect(ov.data.series.day.points.length).toBe(18);
+    expect(ov.data.series.day.points.length).toBe(24);
     expect(ov.data.series.week.points.length).toBe(7);
     expect(ov.data.series.month.points.length).toBe(30);
     expect(ov.data.topDishes.today[0]?.id).toBe("chk-karahi");
