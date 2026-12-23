@@ -17,6 +17,7 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { useMenu } from "@/components/menu/menu-store";
+import { RecipeEditor } from "@/components/menu/recipe-editor";
 import { type CategoryId, type MenuItem, type ModifierGroup, type Variant } from "@/lib/menu-data";
 import { emojiOf, pricingOf, stationOf, useSections, type MenuSection } from "@/lib/menu-sections";
 import { NewCategoryDialog } from "@/components/items/new-category-dialog";
@@ -799,6 +800,28 @@ export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => vo
                     <Plus className="size-4" /> Add an add-on
                   </button>
                 </div>
+              </Section>
+
+              {/* recipe & COGS */}
+              <Section
+                title="Recipe & COGS"
+                hint="Link stock ingredients to compute live dish cost and automatically deduct inventory on sale."
+              >
+                {editing ? (
+                  <RecipeEditor
+                    menuItemId={editing.id}
+                    sellingPrice={Number.isFinite(basePrice) ? basePrice : 0}
+                    currentCost={cost}
+                    variants={cleanSizes
+                      .filter((v) => v.id && v.label.trim())
+                      .map((v) => ({ id: v.id, label: v.label, price: v.price }))}
+                    onApplyCost={(nextCost) => setCost(nextCost)}
+                  />
+                ) : (
+                  <div className="rounded-2xl border border-dashed border-[#d6d3d1] bg-[#fafaf9] px-5 py-4 text-[13.5px] text-[#78716c] dark:border-white/15 dark:bg-white/[0.02] dark:text-white/55">
+                    Save this dish first to link recipe ingredients, view live COGS, and calculate exact margin.
+                  </div>
+                )}
               </Section>
 
               {/* the one Save button, at the foot of the form on the right */}

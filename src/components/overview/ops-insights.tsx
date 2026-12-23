@@ -2,82 +2,19 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
-import { ArrowDownRight, ArrowUpRight, Bike, House, Store, TrendingUp, UtensilsCrossed } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, TrendingUp, UtensilsCrossed } from "lucide-react";
 import { useMenu } from "@/components/menu/menu-store";
 import { DishImage } from "@/components/terminal/dish-image";
 import { useOverviewReport, type OverviewSeries } from "@/hooks/use-reports-query";
-import { initials, type SalesRange, type TopRange } from "@/lib/overview-data";
-import { fmt, mmss, rs } from "@/lib/format";
+import { fmt, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { ROUTE, START_AT, along, toPath } from "./overview-cards";
-import { PANEL, useOrderFlow } from "./order-pipeline";
-import { TrackingStreets } from "./street-map";
+import { PANEL } from "./order-pipeline";
 import { SegmentedControl } from "./segmented-control";
 
+export type SalesRange = "day" | "week" | "month";
+export type TopRange = "today" | "week" | "month";
+
 const MUTED = "text-[#78716c] dark:text-white/55";
-
-/* ---------------------------------------------------------------- on the road */
-
-export function OnTheRoad() {
-  const { counts, road } = useOrderFlow();
-  const lead = road[0];
-  if (!lead) return null;
-  const left = lead.leftSec;
-  const { point, done } = along(START_AT + (1 - START_AT) * (1 - left / lead.etaSec));
-  const [sx, sy] = ROUTE[0];
-  const [ex, ey] = ROUTE[ROUTE.length - 1];
-  const riders = new Set(road.map((r) => r.rider)).size;
-
-  return (
-    <section className={cn(PANEL, "flex flex-col gap-3 px-[18px] py-4")} aria-label="Deliveries on the road">
-      <div className="flex items-center gap-2">
-        <h2 className="text-[15px] font-semibold tracking-[-0.01em]">On the road</h2>
-        <span className={cn("text-[12.5px]", MUTED)}>
-          {counts.out} orders · {riders} riders
-        </span>
-      </div>
-
-      <div className="relative min-h-[132px] flex-1 overflow-hidden rounded-[14px] border border-[#ebe7e3] dark:border-white/[0.07]">
-        <svg viewBox="0 0 640 260" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 size-full" role="img" aria-label={`${lead.rider} is about ${Math.ceil(left / 60)} minutes from ${lead.customer}`}>
-          <TrackingStreets />
-          <path d={toPath(ROUTE)} fill="none" stroke="#ea580c" strokeOpacity="0.45" strokeWidth="4" strokeDasharray="1 9" strokeLinecap="round" strokeLinejoin="round" />
-          <path d={toPath(done)} fill="none" stroke="#ea580c" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
-          <g transform={`translate(${sx} ${sy})`}>
-            <circle r="17" className="fill-white dark:fill-[#2c2622]" />
-            <circle r="13" fill="#1c1917" />
-            <Store x="-7" y="-7" width="14" height="14" color="white" strokeWidth={2.2} />
-          </g>
-          <g transform={`translate(${ex} ${ey})`}>
-            <circle r="17" fill="#ea580c" />
-            <circle r="13" className="fill-white dark:fill-[#2c2622]" />
-            <House x="-7" y="-7" width="14" height="14" color="#ea580c" strokeWidth={2.2} />
-          </g>
-          <g style={{ transform: `translate(${point[0].toFixed(1)}px, ${point[1].toFixed(1)}px)`, transition: "transform 1s linear" }}>
-            <circle r="19" className="fill-white dark:fill-[#2c2622]" />
-            <circle r="15" fill="#ea580c" />
-            <Bike x="-8" y="-8" width="16" height="16" color="white" strokeWidth={2.2} />
-          </g>
-        </svg>
-      </div>
-
-      <div className="flex items-center gap-2.5">
-        <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[#ea580c] text-[11.5px] font-semibold text-white">{initials(lead.rider)}</span>
-        <span className="min-w-0 leading-tight">
-          <span className="block truncate text-[13px] font-semibold">
-            {lead.rider} · {lead.id}
-          </span>
-          <span className={cn("block truncate text-[11.5px]", MUTED)}>
-            {lead.platform} · {lead.area}
-          </span>
-        </span>
-        <span className="ml-auto text-right leading-tight">
-          <b className="block text-[17px] font-semibold tracking-[-0.02em] tabular-nums">{mmss(left)}</b>
-          <span className={cn("text-[11.5px]", MUTED)}>min left</span>
-        </span>
-      </div>
-    </section>
-  );
-}
 
 /* ---------------------------------------------------------------- sales today */
 

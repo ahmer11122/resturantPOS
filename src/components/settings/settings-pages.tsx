@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Download, Minus, Plus, RotateCcw } from "lucide-react";
+import { ArrowUpRight, DatabaseBackup, Download, Minus, Plus, RotateCcw } from "lucide-react";
 import { apiGet, apiPost } from "@/lib/api-client";
 import { toast } from "@/lib/toast";
 import { useIsDark, setTheme } from "@/hooks/use-theme";
@@ -14,6 +14,7 @@ import { DEFAULT_SETTINGS, TAX_AUTHORITIES, type Settings } from "@/lib/settings
 import { PAPER } from "@/components/kitchen/kot-paper";
 import { cn } from "@/lib/utils";
 import { RolesGroups } from "./roles-editor";
+import { RestoreBackupDialog } from "./restore-backup-dialog";
 import { CARD, Chips, Group, MUTED, NumField, PILL, Row, Segmented, SelectField, StatusBadge, TextField, Toggle } from "./settings-bits";
 
 export interface PageProps {
@@ -494,8 +495,11 @@ function formatBackupTime(ms: number | null | undefined): string {
 }
 
 export function BackupGroups({ s, set, replace }: PageProps) {
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
   const queryClient = useQueryClient();
   const [backingUp, setBackingUp] = useState(false);
+  const [restoreOpen, setRestoreOpen] = useState(false);
   const healthQuery = useQuery({
     queryKey: ["system", "health"],
     queryFn: () => apiGet<HealthBackupDto>("/api/system/health"),
@@ -517,7 +521,10 @@ export function BackupGroups({ s, set, replace }: PageProps) {
         snapshotCount: number;
         integrity: string;
       }>("/api/system/backup", {});
-      await queryClient.invalidateQueries({ queryKey: ["system", "health"] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["system", "health"] }),
+        queryClient.invalidateQueries({ queryKey: ["system", "backups"] }),
+      ]);
       toast.success("Backup created", {
         description: `${Math.round(res.sizeBytes / 1024)} KB verified (${res.integrity}) · ${res.snapshotCount} snapshots kept.`,
       });
@@ -546,10 +553,19 @@ export function BackupGroups({ s, set, replace }: PageProps) {
           <Toggle on={s.autoBackup} onChange={(v) => set("autoBackup", v)} label="Back up every night" />
         </Row>
         <Row label="Last backup" help={lastText}>
+          {isManager && (
+            <button
+              type="button"
+              className={cn(PILL, "transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
+              onClick={() => setRestoreOpen(true)}
+            >
+              <DatabaseBackup className="size-3.5" /> Restore backup
+            </button>
+          )}
           <button
             type="button"
             disabled={backingUp}
-            className={PILL}
+            className={cn(PILL, "transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
             onClick={() => void runBackup()}
           >
             {backingUp ? "Backing up…" : "Back up now"}
@@ -574,6 +590,10 @@ export function BackupGroups({ s, set, replace }: PageProps) {
           </button>
         </Row>
       </Group>
+
+      {isManager && (
+        <RestoreBackupDialog open={restoreOpen} onOpenChange={setRestoreOpen} />
+      )}
     </>
   );
 }

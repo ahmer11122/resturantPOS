@@ -8,6 +8,10 @@ import { idempotencyKeys } from "./db/schema";
 
 const MUTATING_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
 
+declare global {
+  var __posRestoreInProgress: boolean | undefined;
+}
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -152,6 +156,23 @@ export function withHandler<TContext = unknown>(
     try {
       // Ensure Next.js 16 cacheComponents never prerenders synchronous SQLite GET handlers.
       void req.headers;
+      if (globalThis.__posRestoreInProgress) {
+        let pathname = req.nextUrl?.pathname ?? "";
+        if (!pathname) {
+          try {
+            pathname = new URL(req.url).pathname;
+          } catch {
+            pathname = "";
+          }
+        }
+        if (pathname !== "/api/system/health") {
+          return fail(
+            503,
+            "SERVICE_RESTORING",
+            "Database restore is in progress. Please retry in a moment.",
+          );
+        }
+      }
       if (opts.csrf !== false) {
         verifyLanCsrf(req);
       }

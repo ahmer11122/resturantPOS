@@ -1,9 +1,9 @@
-import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { getBusinessDate } from "@/lib/business-date";
 import { newId } from "@/lib/id";
 import type { DealPart } from "@/lib/menu-data";
 import { skuOf, type Status as StockStatus } from "@/lib/stock-data";
-import { fromBaseUnits, getBaseScale, toBaseUnits } from "@/lib/stock-units";
+import { formatStockQty, fromBaseUnits, getBaseScale, toBaseUnits } from "@/lib/stock-units";
 import type {
   AdjustStockInput,
   CreatePurchaseOrderInput,
@@ -16,6 +16,7 @@ import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
   dishRecipes,
   menuItems,
+  notifications,
   purchaseOrders,
   settings,
   staffMembers,
@@ -109,8 +110,94 @@ export interface PurchaseOrderLineDto {
   baseScale: number;
   qtyBase: number;
   qty: number;
+  receivedQtyBase?: number;
+  receivedQty?: number;
   unitCost: number;
   lineTotal: number;
+}
+
+export interface ReceivePurchaseOrderLineInput {
+  stockItemId: string;
+  receivedQty?: number;
+  receivedQtyBase?: number;
+}
+
+export interface ReceivePurchaseOrderInput {
+  lines?: ReceivePurchaseOrderLineInput[];
+  batchKey?: string;
+}
+
+export interface MenuItemRecipeLineDto {
+  id: string;
+  menuItemId: string;
+  variantId: string | null;
+  stockSku: string;
+  stockItemId: string | null;
+  name: string;
+  unit: string;
+  baseScale: number;
+  unitCost: number;
+  onHandBase: number;
+  onHand: number;
+  qtyBasePerUnit: number;
+  qty: number;
+  lineCost: number;
+}
+
+export interface MenuItemRecipeDto {
+  menuItemId: string;
+  basePrice: number;
+  costPrice: number;
+  variants: Array<{ id: string; label: string; price: number }>;
+  lines: MenuItemRecipeLineDto[];
+  totalRecipeCost: number;
+  totalCostByVariant: Record<string, number>;
+}
+
+export interface ReplaceRecipeInput {
+  variantId?: string | null;
+  lines: Array<{ stockSku: string; qty?: number; qtyBasePerUnit?: number }>;
+  applyCostToDish?: boolean;
+}
+
+export type StockAdjustmentKind = "waste" | "count_adjust" | "return_to_stock" | "purchase";
+
+export interface StockAdjustmentRowDto {
+  id: string;
+  stockItemId: string;
+  sku: string;
+  stockName: string;
+  unit: string;
+  baseScale: number;
+  kind: StockAdjustmentKind;
+  qtyDeltaBase: number;
+  qtyDelta: number;
+  unitCost: number;
+  valueImpact: number;
+  refType: string | null;
+  refId: string | null;
+  reason: string;
+  actorId: string | null;
+  actorName: string | null;
+  createdAt: number;
+  businessDate: string;
+}
+
+export interface StockAdjustmentsSummaryDto {
+  totalWasteValue: number;
+  totalCountVarianceValue: number;
+  totalReturnValue: number;
+  totalPurchaseValue: number;
+  wasteCount: number;
+  countAdjustCount: number;
+  returnCount: number;
+  purchaseCount: number;
+}
+
+export interface StockAdjustmentsResponseDto {
+  rows: StockAdjustmentRowDto[];
+  summary: StockAdjustmentsSummaryDto;
+  wasteNeedsReason: boolean;
 }
 
 export interface PurchaseOrderDto {
@@ -482,6 +569,21 @@ export function toStockItemDto(
 }
 
 function toPurchaseOrderDto(row: PurchaseOrderRow, supplierNames: Map<string, string>): PurchaseOrderDto {
+  const rawLines = parseJsonArray<PurchaseOrderLineDto>(row.linesJson);
+  const lines = rawLines.map((line) => {
+    const receivedQtyBase =
+      typeof line.receivedQtyBase === "number" && Number.isFinite(line.receivedQtyBase)
+        ? Math.max(0, Math.min(line.qtyBase, Math.round(line.receivedQtyBase)))
+        : row.status === "received"
+          ? line.qtyBase
+          : 0;
+    return {
+      ...line,
+      receivedQtyBase,
+      receivedQty: fromBaseUnits(receivedQtyBase, line.baseScale || 1),
+    };
+  });
+
   return {
     id: row.id,
     branchId: row.branchId,
@@ -489,7 +591,7 @@ function toPurchaseOrderDto(row: PurchaseOrderRow, supplierNames: Map<string, st
     supplierId: row.supplierId,
     supplierName: supplierNames.get(row.supplierId) ?? "Supplier",
     status: row.status,
-    lines: parseJsonArray<PurchaseOrderLineDto>(row.linesJson),
+    lines,
     totalAmount: row.totalAmount,
     paidAt: row.paidAt,
     createdAt: row.createdAt,
@@ -504,6 +606,283 @@ function loadSupplierNameMap(tx: PosDbOrTx, branchId: string): Map<string, strin
     .where(eq(suppliers.branchId, branchId))
     .all();
   return new Map(rows.map((r) => [r.id, r.name]));
+}
+
+/**
+ * Auto-86: when `prefs.trackStock !== false && prefs.auto86 === true`, marks active menu items
+ * whose `dish_recipes` reference any tracked stock item now at `onHandBase <= 0` as `soldOut = 1`,
+ * writes `audit_logs(kind='menu_auto_86')`, and inserts a persistent deduplicated notification.
+ *
+ * Returns the list of newly sold-out `menuItemId`s so API callers can publish `menu.updated` AFTER commit.
+ */
+export function enforceAuto86ForStockItemsTx(
+  tx: PosTx,
+  branchId: string,
+  stockItemIds: readonly string[],
+  actorId: string | null = null,
+): string[] {
+  const uniqueIds = [...new Set(stockItemIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+
+  const settingsRow = tx
+    .select({ prefsJson: settings.prefsJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  const prefs = parseJsonObject(settingsRow?.prefsJson);
+  if (prefs.trackStock === false || prefs.auto86 !== true) return [];
+
+  const depletedRows = tx
+    .select()
+    .from(stockItems)
+    .where(
+      and(
+        eq(stockItems.branchId, branchId),
+        eq(stockItems.track, 1),
+        inArray(stockItems.id, uniqueIds),
+        lte(stockItems.onHandBase, 0),
+      ),
+    )
+    .all();
+  if (depletedRows.length === 0) return [];
+
+  const depletedBySku = new Map<string, StockItemRow>(depletedRows.map((s) => [s.sku, s]));
+  const recipeRows = tx
+    .select()
+    .from(dishRecipes)
+    .where(inArray(dishRecipes.stockSku, [...depletedBySku.keys()]))
+    .all();
+  if (recipeRows.length === 0) return [];
+
+  const causeByMenuItemId = new Map<string, StockItemRow>();
+  for (const r of recipeRows) {
+    if (!causeByMenuItemId.has(r.menuItemId)) {
+      const depleted = depletedBySku.get(r.stockSku);
+      if (depleted) causeByMenuItemId.set(r.menuItemId, depleted);
+    }
+  }
+  const candidateMenuIds = [...causeByMenuItemId.keys()];
+  if (candidateMenuIds.length === 0) return [];
+
+  const activeItems = tx
+    .select()
+    .from(menuItems)
+    .where(
+      and(
+        inArray(menuItems.id, candidateMenuIds),
+        isNull(menuItems.deletedAt),
+        eq(menuItems.soldOut, 0),
+      ),
+    )
+    .all();
+  if (activeItems.length === 0) return [];
+
+  const now = Date.now();
+  const soldOutIds: string[] = [];
+
+  for (const item of activeItems) {
+    const cause = causeByMenuItemId.get(item.id);
+    if (!cause) continue;
+
+    tx.update(menuItems)
+      .set({ soldOut: 1, updatedAt: now })
+      .where(eq(menuItems.id, item.id))
+      .run();
+
+    writeAuditLog(tx, {
+      branchId,
+      actorId,
+      kind: "menu_auto_86",
+      entityType: "menu_item",
+      entityId: item.id,
+      summary: `Auto-86: "${item.name}" marked sold out (${cause.name} out of stock)`,
+      meta: {
+        stockItemId: cause.id,
+        stockSku: cause.sku,
+        stockName: cause.name,
+        onHandBase: cause.onHandBase,
+      },
+    });
+
+    tx.insert(notifications)
+      .values({
+        id: newId(),
+        branchId,
+        kind: "menu_auto_86",
+        severity: "warn",
+        title: `${item.name} marked sold out`,
+        body: `${cause.name} (${cause.sku}) reached zero on hand.`,
+        href: "/menu",
+        entityType: "menu_item",
+        entityId: item.id,
+        dedupKey: `auto_86:${item.id}`,
+        targetRolesJson: JSON.stringify(["manager", "cashier", "waiter", "kitchen-lead"]),
+        createdAt: now,
+      })
+      .onConflictDoNothing()
+      .run();
+
+    soldOutIds.push(item.id);
+  }
+
+  return soldOutIds;
+}
+
+/**
+ * Sell-when-zero check for Wave 4b (`orders.ts`):
+ * When `prefs.trackStock !== false && prefs.sellWhenOut === false`, aggregates recipe requirements
+ * across all requested lines (expanding deals & honoring variant-specific recipes) and throws
+ * `409 INSUFFICIENT_STOCK` naming the dish and ingredient if any tracked ingredient would fall short.
+ */
+export function assertStockAvailableForOrderLinesTx(
+  tx: PosTx,
+  branchId: string,
+  lines: Array<{ menuItemId: string | null; variantId?: string | null; qty: number; name?: string }>,
+): void {
+  if (lines.length === 0) return;
+
+  const settingsRow = tx
+    .select({ prefsJson: settings.prefsJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  const prefs = parseJsonObject(settingsRow?.prefsJson);
+  if (prefs.trackStock === false || prefs.sellWhenOut !== false) return;
+
+  const primaryMenuIds = [
+    ...new Set(lines.filter((l) => l.qty > 0 && l.menuItemId).map((l) => l.menuItemId!)),
+  ];
+  if (primaryMenuIds.length === 0) return;
+
+  const primaryMenuRows = tx
+    .select()
+    .from(menuItems)
+    .where(inArray(menuItems.id, primaryMenuIds))
+    .all();
+  const menuMap = new Map<string, MenuItemRow>(primaryMenuRows.map((m) => [m.id, m]));
+
+  interface ExpandedReq {
+    dishName: string;
+    menuItemId: string;
+    variantId: string | null;
+    unitQty: number;
+  }
+
+  const expanded: ExpandedReq[] = [];
+  const recipeMenuIds = new Set<string>();
+
+  for (const line of lines) {
+    if (line.qty <= 0 || !line.menuItemId) continue;
+    const menuItem = menuMap.get(line.menuItemId);
+    const dishName = line.name?.trim() || menuItem?.name || line.menuItemId;
+    const dealParts =
+      menuItem && menuItem.isDeal === 1 ? parseJsonArray<DealPart>(menuItem.dealPartsJson) : [];
+
+    if (dealParts.length > 0) {
+      for (const part of dealParts) {
+        if (part.qty <= 0) continue;
+        recipeMenuIds.add(part.itemId);
+        expanded.push({
+          dishName,
+          menuItemId: part.itemId,
+          variantId: part.variantId ?? null,
+          unitQty: line.qty * part.qty,
+        });
+      }
+    } else {
+      recipeMenuIds.add(line.menuItemId);
+      expanded.push({
+        dishName,
+        menuItemId: line.menuItemId,
+        variantId: line.variantId ?? null,
+        unitQty: line.qty,
+      });
+    }
+  }
+
+  if (recipeMenuIds.size === 0) return;
+
+  const allRecipes = tx
+    .select()
+    .from(dishRecipes)
+    .where(inArray(dishRecipes.menuItemId, [...recipeMenuIds]))
+    .all();
+  if (allRecipes.length === 0) return;
+
+  const recipesByMenu = new Map<string, DishRecipeRow[]>();
+  const neededSkus = new Set<string>();
+  for (const r of allRecipes) {
+    neededSkus.add(r.stockSku);
+    const bucket = recipesByMenu.get(r.menuItemId);
+    if (bucket) bucket.push(r);
+    else recipesByMenu.set(r.menuItemId, [r]);
+  }
+
+  const stockRows = tx
+    .select()
+    .from(stockItems)
+    .where(and(eq(stockItems.branchId, branchId), inArray(stockItems.sku, [...neededSkus])))
+    .all();
+  const stockBySku = new Map<string, StockItemRow>(stockRows.map((s) => [s.sku, s]));
+
+  const requiredByStockId = new Map<
+    string,
+    { stock: StockItemRow; requiredBase: number; dishNames: Set<string>; menuItemId: string }
+  >();
+
+  for (const part of expanded) {
+    const candidates = recipesByMenu.get(part.menuItemId);
+    if (!candidates || candidates.length === 0) continue;
+
+    const variantSpecific = part.variantId
+      ? candidates.filter((r) => r.variantId === part.variantId)
+      : [];
+    const activeRecipes =
+      variantSpecific.length > 0 ? variantSpecific : candidates.filter((r) => r.variantId === null);
+
+    for (const recipe of activeRecipes) {
+      const stockItem = stockBySku.get(recipe.stockSku);
+      if (!stockItem || stockItem.track !== 1) continue;
+
+      const qtyBase = Math.round(recipe.qtyBasePerUnit * part.unitQty);
+      if (qtyBase <= 0) continue;
+
+      const existing = requiredByStockId.get(stockItem.id);
+      if (existing) {
+        existing.requiredBase += qtyBase;
+        existing.dishNames.add(part.dishName);
+      } else {
+        requiredByStockId.set(stockItem.id, {
+          stock: stockItem,
+          requiredBase: qtyBase,
+          dishNames: new Set([part.dishName]),
+          menuItemId: part.menuItemId,
+        });
+      }
+    }
+  }
+
+  for (const entry of requiredByStockId.values()) {
+    if (entry.requiredBase > entry.stock.onHandBase) {
+      const dishList = [...entry.dishNames].join(", ");
+      const needLabel = formatStockQty(entry.requiredBase, entry.stock.unit);
+      const availLabel = formatStockQty(Math.max(0, entry.stock.onHandBase), entry.stock.unit);
+      throw new ApiError(
+        409,
+        "INSUFFICIENT_STOCK",
+        `Insufficient stock for ${dishList}: needs ${needLabel} of ${entry.stock.name}, only ${availLabel} available.`,
+        {
+          menuItemId: entry.menuItemId,
+          dishes: [...entry.dishNames],
+          stockItemId: entry.stock.id,
+          stockSku: entry.stock.sku,
+          stockName: entry.stock.name,
+          requiredBase: entry.requiredBase,
+          availableBase: entry.stock.onHandBase,
+        },
+      );
+    }
+  }
 }
 
 /**
@@ -524,9 +903,13 @@ export function deductStockForEvent(
     trigger: "sent" | "paid";
     items: readonly DeductLineEvent[];
   },
-): { movementsInserted: number; deductedItems: Array<{ stockItemId: string; sku: string; qtyBase: number }> } {
+): {
+  movementsInserted: number;
+  deductedItems: Array<{ stockItemId: string; sku: string; qtyBase: number }>;
+  auto86MenuItemIds: string[];
+} {
   if (opts.items.length === 0) {
-    return { movementsInserted: 0, deductedItems: [] };
+    return { movementsInserted: 0, deductedItems: [], auto86MenuItemIds: [] };
   }
 
   const settingsRow = tx
@@ -535,12 +918,12 @@ export function deductStockForEvent(
     .where(eq(settings.branchId, opts.branchId))
     .get();
   if (!settingsRow || settingsRow.deductOn !== opts.trigger) {
-    return { movementsInserted: 0, deductedItems: [] };
+    return { movementsInserted: 0, deductedItems: [], auto86MenuItemIds: [] };
   }
 
   const prefs = parseJsonObject(settingsRow.prefsJson);
   if (prefs.trackStock === false) {
-    return { movementsInserted: 0, deductedItems: [] };
+    return { movementsInserted: 0, deductedItems: [], auto86MenuItemIds: [] };
   }
 
   const primaryMenuIds = [
@@ -551,7 +934,7 @@ export function deductStockForEvent(
     ),
   ];
   if (primaryMenuIds.length === 0) {
-    return { movementsInserted: 0, deductedItems: [] };
+    return { movementsInserted: 0, deductedItems: [], auto86MenuItemIds: [] };
   }
 
   const primaryMenuRows = tx
@@ -607,7 +990,7 @@ export function deductStockForEvent(
   }
 
   if (recipeMenuIds.size === 0) {
-    return { movementsInserted: 0, deductedItems: [] };
+    return { movementsInserted: 0, deductedItems: [], auto86MenuItemIds: [] };
   }
 
   const allRecipes = tx
@@ -617,7 +1000,7 @@ export function deductStockForEvent(
     .all();
 
   if (allRecipes.length === 0) {
-    return { movementsInserted: 0, deductedItems: [] };
+    return { movementsInserted: 0, deductedItems: [], auto86MenuItemIds: [] };
   }
 
   const recipesByMenu = new Map<string, DishRecipeRow[]>();
@@ -693,7 +1076,17 @@ export function deductStockForEvent(
     }
   }
 
-  return { movementsInserted, deductedItems };
+  const auto86MenuItemIds =
+    deductedItems.length > 0
+      ? enforceAuto86ForStockItemsTx(
+          tx,
+          opts.branchId,
+          deductedItems.map((d) => d.stockItemId),
+          opts.actorId,
+        )
+      : [];
+
+  return { movementsInserted, deductedItems, auto86MenuItemIds };
 }
 
 /* ------------------------------------------------------------ Stock CRUD & Ledger */
@@ -1154,7 +1547,12 @@ export function deleteStockItem(db: PosDb, auth: AuthContext, itemId: string): {
 export function adjustStockItemTx(
   tx: PosTx,
   opts: { auth: AuthContext; itemId: string; input: AdjustStockInput },
-): { item: StockItemDto; movement: StockMovementDto | null; applied: boolean } {
+): {
+  item: StockItemDto;
+  movement: StockMovementDto | null;
+  applied: boolean;
+  auto86MenuItemIds: string[];
+} {
   const { auth, itemId, input } = opts;
   const item = tx
     .select()
@@ -1211,6 +1609,7 @@ export function adjustStockItemTx(
       }),
       movement: null,
       applied: false,
+      auto86MenuItemIds: [],
     };
   }
 
@@ -1263,6 +1662,11 @@ export function adjustStockItemTx(
     });
   }
 
+  const auto86MenuItemIds =
+    ins.changes > 0 && qtyDeltaBase < 0
+      ? enforceAuto86ForStockItemsTx(tx, auth.branchId, [item.id], auth.member.id)
+      : [];
+
   const updated = tx.select().from(stockItems).where(eq(stockItems.id, item.id)).get()!;
   const cfg = getBranchStockConfig(tx, auth.branchId);
   const moveRow =
@@ -1293,6 +1697,7 @@ export function adjustStockItemTx(
         }
       : null,
     applied: ins.changes > 0,
+    auto86MenuItemIds,
   };
 }
 
@@ -1477,7 +1882,193 @@ export function receivePurchaseOrder(
   db: PosDb,
   auth: AuthContext,
   poId: string,
+  input: ReceivePurchaseOrderInput = {},
 ): { purchaseOrder: PurchaseOrderDto; movementsInserted: number } {
+  return db.transaction((tx) => {
+    const res = receivePurchaseOrderTx(tx, auth, poId, input);
+    return res;
+  });
+}
+
+export function receivePurchaseOrderTx(
+  tx: PosTx,
+  auth: AuthContext,
+  poId: string,
+  input: ReceivePurchaseOrderInput = {},
+): { purchaseOrder: PurchaseOrderDto; movementsInserted: number } {
+  const po = tx
+    .select()
+    .from(purchaseOrders)
+    .where(and(eq(purchaseOrders.id, poId), eq(purchaseOrders.branchId, auth.branchId)))
+    .get();
+  if (!po) {
+    throw new ApiError(404, "PO_NOT_FOUND", `Purchase order "${poId}" not found`);
+  }
+  if (po.status === "received") {
+    throw new ApiError(409, "PO_ALREADY_RECEIVED", `Purchase order ${po.poNo} has already been received`);
+  }
+  if (po.status === "cancelled") {
+    throw new ApiError(409, "PO_CANCELLED", `Purchase order ${po.poNo} has been cancelled and cannot be received`);
+  }
+
+  const lines = parseJsonArray<PurchaseOrderLineDto>(po.linesJson).map((line) => {
+    const receivedQtyBase =
+      typeof line.receivedQtyBase === "number" && Number.isFinite(line.receivedQtyBase)
+        ? Math.max(0, Math.min(line.qtyBase, Math.round(line.receivedQtyBase)))
+        : 0;
+    return {
+      ...line,
+      receivedQtyBase,
+      receivedQty: fromBaseUnits(receivedQtyBase, line.baseScale || 1),
+    };
+  });
+
+  const lineIndexByStockId = new Map<string, number>();
+  lines.forEach((line, idx) => lineIndexByStockId.set(line.stockItemId, idx));
+
+  const requestedByIndex = new Map<number, number>();
+  if (input.lines && input.lines.length > 0) {
+    const seen = new Set<string>();
+    for (const reqLine of input.lines) {
+      if (seen.has(reqLine.stockItemId)) {
+        throw new ApiError(400, "DUPLICATE_PO_LINE", `Duplicate stock item "${reqLine.stockItemId}" in receive payload`);
+      }
+      seen.add(reqLine.stockItemId);
+
+      const idx = lineIndexByStockId.get(reqLine.stockItemId);
+      if (idx === undefined) {
+        throw new ApiError(400, "INVALID_PO_LINE", `Stock item "${reqLine.stockItemId}" is not on ${po.poNo}`);
+      }
+      const line = lines[idx]!;
+      const scale = line.baseScale || getBaseScale(line.unit);
+      const qtyBase =
+        reqLine.receivedQtyBase !== undefined
+          ? Math.round(reqLine.receivedQtyBase)
+          : reqLine.receivedQty !== undefined
+            ? toBaseUnits(reqLine.receivedQty, scale)
+            : 0;
+      if (qtyBase < 0 || !Number.isFinite(qtyBase)) {
+        throw new ApiError(400, "INVALID_QTY", `Received quantity for "${line.name}" cannot be negative`);
+      }
+      const remainingBase = Math.max(0, line.qtyBase - (line.receivedQtyBase ?? 0));
+      if (qtyBase > remainingBase) {
+        throw new ApiError(
+          400,
+          "EXCEEDS_REMAINING",
+          `Cannot receive ${formatStockQty(qtyBase, line.unit)} of "${line.name}"; only ${formatStockQty(remainingBase, line.unit)} remaining on ${po.poNo}`,
+        );
+      }
+      if (qtyBase > 0) {
+        requestedByIndex.set(idx, qtyBase);
+      }
+    }
+    if (requestedByIndex.size === 0) {
+      throw new ApiError(400, "INVALID_QTY", "Enter a positive quantity for at least one line to receive");
+    }
+  } else {
+    lines.forEach((line, idx) => {
+      const remainingBase = Math.max(0, line.qtyBase - (line.receivedQtyBase ?? 0));
+      if (remainingBase > 0) requestedByIndex.set(idx, remainingBase);
+    });
+  }
+
+  const batchKey = (input.batchKey?.trim() || newId()).slice(0, 64);
+  const now = Date.now();
+  let movementsInserted = 0;
+  const updatedLines = lines.map((l) => ({ ...l }));
+
+  for (const [idx, receiveBase] of requestedByIndex.entries()) {
+    const line = updatedLines[idx]!;
+    const item = tx
+      .select()
+      .from(stockItems)
+      .where(and(eq(stockItems.id, line.stockItemId), eq(stockItems.branchId, auth.branchId)))
+      .get();
+    if (!item) continue;
+
+    const isPartialBatch = receiveBase < line.qtyBase || (line.receivedQtyBase ?? 0) > 0;
+    const refId = `po:${po.id}:line:${idx}:b:${batchKey}`;
+    const ins = tx
+      .insert(stockMovements)
+      .values({
+        id: newId(),
+        branchId: auth.branchId,
+        stockItemId: item.id,
+        kind: "purchase",
+        qtyDeltaBase: receiveBase,
+        unitCost: line.unitCost,
+        refType: "po",
+        refId,
+        reason: isPartialBatch ? `Received ${po.poNo} (partial)` : `Received ${po.poNo}`,
+        actorId: auth.member.id,
+        createdAt: now,
+      })
+      .onConflictDoNothing()
+      .run();
+
+    if (ins.changes > 0) {
+      const nextExpiresAt =
+        item.track === 1 && item.shelfDays > 0 ? now + item.shelfDays * 86_400_000 : item.expiresAt;
+      tx.update(stockItems)
+        .set({
+          onHandBase: sql`${stockItems.onHandBase} + ${receiveBase}`,
+          unitCost: line.unitCost,
+          expiresAt: nextExpiresAt,
+          updatedAt: now,
+        })
+        .where(eq(stockItems.id, item.id))
+        .run();
+
+      const nextReceivedBase = Math.min(line.qtyBase, (line.receivedQtyBase ?? 0) + receiveBase);
+      line.receivedQtyBase = nextReceivedBase;
+      line.receivedQty = fromBaseUnits(nextReceivedBase, line.baseScale || 1);
+      movementsInserted += 1;
+    }
+  }
+
+  const allReceived = updatedLines.every((l) => (l.receivedQtyBase ?? 0) >= l.qtyBase);
+  const anyReceived = updatedLines.some((l) => (l.receivedQtyBase ?? 0) > 0);
+  const nextStatus: PurchaseOrderRow["status"] = allReceived
+    ? "received"
+    : anyReceived
+      ? "partial"
+      : po.status;
+
+  tx.update(purchaseOrders)
+    .set({
+      linesJson: JSON.stringify(updatedLines),
+      status: nextStatus,
+      receivedAt: allReceived ? now : po.receivedAt,
+    })
+    .where(eq(purchaseOrders.id, po.id))
+    .run();
+
+  writeAuditLog(tx, {
+    branchId: auth.branchId,
+    actorId: auth.member.id,
+    kind: allReceived ? "po_received" : "po_partially_received",
+    entityType: "purchase_order",
+    entityId: po.id,
+    amount: po.totalAmount,
+    summary: allReceived
+      ? `Received ${po.poNo} (${movementsInserted} stock movements booked)`
+      : `Partially received ${po.poNo} (${movementsInserted} stock movements booked)`,
+    meta: { poNo: po.poNo, batchKey, nextStatus, movementsInserted },
+  });
+
+  const updated = tx.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id)).get()!;
+  return {
+    purchaseOrder: toPurchaseOrderDto(updated, loadSupplierNameMap(tx, auth.branchId)),
+    movementsInserted,
+  };
+}
+
+export function cancelPurchaseOrder(
+  db: PosDb,
+  auth: AuthContext,
+  poId: string,
+  reason = "",
+): PurchaseOrderDto {
   return db.transaction((tx) => {
     const po = tx
       .select()
@@ -1487,77 +2078,397 @@ export function receivePurchaseOrder(
     if (!po) {
       throw new ApiError(404, "PO_NOT_FOUND", `Purchase order "${poId}" not found`);
     }
-    if (po.status === "received") {
-      throw new ApiError(409, "PO_ALREADY_RECEIVED", `Purchase order ${po.poNo} has already been received`);
+    if (po.status === "cancelled") {
+      throw new ApiError(409, "PO_ALREADY_CANCELLED", `Purchase order ${po.poNo} is already cancelled`);
+    }
+    if (po.status === "partial" || po.status === "received") {
+      throw new ApiError(
+        409,
+        "PO_CANNOT_CANCEL",
+        `Cannot cancel ${po.poNo} because stock has already been ${po.status === "received" ? "received" : "partially received"}`,
+      );
     }
 
-    const lines = parseJsonArray<PurchaseOrderLineDto>(po.linesJson);
-    const now = Date.now();
-    let movementsInserted = 0;
-
-    lines.forEach((line, idx) => {
-      const item = tx
-        .select()
-        .from(stockItems)
-        .where(and(eq(stockItems.id, line.stockItemId), eq(stockItems.branchId, auth.branchId)))
-        .get();
-      if (!item) return;
-
-      const refId = `po:${po.id}:line:${idx}`;
-      const ins = tx
-        .insert(stockMovements)
-        .values({
-          id: newId(),
-          branchId: auth.branchId,
-          stockItemId: item.id,
-          kind: "purchase",
-          qtyDeltaBase: line.qtyBase,
-          unitCost: line.unitCost,
-          refType: "po",
-          refId,
-          reason: `Received ${po.poNo}`,
-          actorId: auth.member.id,
-          createdAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
-
-      if (ins.changes > 0) {
-        const nextExpiresAt =
-          item.track === 1 && item.shelfDays > 0 ? now + item.shelfDays * 86_400_000 : item.expiresAt;
-        tx.update(stockItems)
-          .set({
-            onHandBase: sql`${stockItems.onHandBase} + ${line.qtyBase}`,
-            unitCost: line.unitCost,
-            expiresAt: nextExpiresAt,
-            updatedAt: now,
-          })
-          .where(eq(stockItems.id, item.id))
-          .run();
-        movementsInserted += 1;
-      }
-    });
-
     tx.update(purchaseOrders)
-      .set({ status: "received", receivedAt: now })
+      .set({ status: "cancelled" })
       .where(eq(purchaseOrders.id, po.id))
       .run();
+
+    const trimmedReason = reason.trim();
+    writeAuditLog(tx, {
+      branchId: auth.branchId,
+      actorId: auth.member.id,
+      kind: "po_cancelled",
+      entityType: "purchase_order",
+      entityId: po.id,
+      amount: po.totalAmount,
+      reason: trimmedReason || null,
+      summary: `Cancelled ${po.poNo}`,
+      meta: { poNo: po.poNo, prevStatus: po.status },
+    });
+
+    const updated = tx.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id)).get()!;
+    return toPurchaseOrderDto(updated, loadSupplierNameMap(tx, auth.branchId));
+  });
+}
+
+/* ------------------------------------------------------------ Dish Recipes */
+
+function buildMenuItemRecipeDto(
+  dbOrTx: PosDbOrTx,
+  branchId: string,
+  item: MenuItemRow,
+): MenuItemRecipeDto {
+  const recipeRows = dbOrTx
+    .select()
+    .from(dishRecipes)
+    .where(eq(dishRecipes.menuItemId, item.id))
+    .orderBy(asc(dishRecipes.id))
+    .all();
+
+  const skus = [...new Set(recipeRows.map((r) => r.stockSku))];
+  const stockRows = skus.length
+    ? dbOrTx
+        .select()
+        .from(stockItems)
+        .where(and(eq(stockItems.branchId, branchId), inArray(stockItems.sku, skus)))
+        .all()
+    : [];
+  const stockBySku = new Map<string, StockItemRow>(stockRows.map((s) => [s.sku, s]));
+
+  const lines: MenuItemRecipeLineDto[] = recipeRows.map((r) => {
+    const stock = stockBySku.get(r.stockSku);
+    const baseScale = stock?.baseScale ?? 1;
+    const unitCost = stock?.unitCost ?? 0;
+    const qty = fromBaseUnits(r.qtyBasePerUnit, baseScale);
+    const lineCost = Number(((r.qtyBasePerUnit / baseScale) * unitCost).toFixed(2));
+    return {
+      id: r.id,
+      menuItemId: r.menuItemId,
+      variantId: r.variantId,
+      stockSku: r.stockSku,
+      stockItemId: stock?.id ?? null,
+      name: stock?.name ?? r.stockSku,
+      unit: stock?.unit ?? "unit",
+      baseScale,
+      unitCost,
+      onHandBase: stock?.onHandBase ?? 0,
+      onHand: stock ? fromBaseUnits(stock.onHandBase, baseScale) : 0,
+      qtyBasePerUnit: r.qtyBasePerUnit,
+      qty: roundDisplayQty(qty, baseScale),
+      lineCost,
+    };
+  });
+
+  const baseSum = lines
+    .filter((l) => l.variantId === null)
+    .reduce((acc, l) => acc + l.lineCost, 0);
+
+  const totalCostByVariant: Record<string, number> = {};
+  const variantIds = new Set(
+    lines.map((l) => l.variantId).filter((v): v is string => Boolean(v)),
+  );
+  for (const vid of variantIds) {
+    totalCostByVariant[vid] = Math.round(
+      lines.filter((l) => l.variantId === vid).reduce((acc, l) => acc + l.lineCost, 0),
+    );
+  }
+
+  const variants = parseJsonArray<{ id: string; label: string; price: number }>(item.variantsJson);
+
+  return {
+    menuItemId: item.id,
+    basePrice: item.basePrice,
+    costPrice: item.costPrice,
+    variants,
+    lines,
+    totalRecipeCost: Math.round(baseSum),
+    totalCostByVariant,
+  };
+}
+
+export function getMenuItemRecipe(
+  db: PosDb,
+  branchId: string,
+  menuItemId: string,
+): MenuItemRecipeDto {
+  const item = db
+    .select()
+    .from(menuItems)
+    .where(and(eq(menuItems.id, menuItemId), isNull(menuItems.deletedAt)))
+    .get();
+  if (!item) {
+    throw new ApiError(404, "MENU_ITEM_NOT_FOUND", `Menu item "${menuItemId}" not found`);
+  }
+  return buildMenuItemRecipeDto(db, branchId, item);
+}
+
+export function replaceMenuItemRecipe(
+  db: PosDb,
+  auth: AuthContext,
+  menuItemId: string,
+  input: ReplaceRecipeInput,
+): MenuItemRecipeDto & { costApplied: boolean } {
+  return db.transaction((tx) => {
+    const item = tx
+      .select()
+      .from(menuItems)
+      .where(and(eq(menuItems.id, menuItemId), isNull(menuItems.deletedAt)))
+      .get();
+    if (!item) {
+      throw new ApiError(404, "MENU_ITEM_NOT_FOUND", `Menu item "${menuItemId}" not found`);
+    }
+
+    const targetVariantId = input.variantId?.trim() || null;
+    if (targetVariantId) {
+      const variants = parseJsonArray<{ id: string; label: string; price: number }>(item.variantsJson);
+      if (!variants.some((v) => v.id === targetVariantId)) {
+        throw new ApiError(400, "INVALID_VARIANT", `Variant "${targetVariantId}" does not exist on "${item.name}"`);
+      }
+    }
+
+    const seenSkus = new Set<string>();
+    const requestedSkus: string[] = [];
+    for (const line of input.lines) {
+      const sku = line.stockSku.trim();
+      if (seenSkus.has(sku)) {
+        throw new ApiError(400, "DUPLICATE_INGREDIENT", `Ingredient SKU "${sku}" is listed more than once`);
+      }
+      seenSkus.add(sku);
+      requestedSkus.push(sku);
+    }
+
+    const stockRows = requestedSkus.length
+      ? tx
+          .select()
+          .from(stockItems)
+          .where(and(eq(stockItems.branchId, auth.branchId), inArray(stockItems.sku, requestedSkus)))
+          .all()
+      : [];
+    const stockBySku = new Map<string, StockItemRow>(stockRows.map((s) => [s.sku, s]));
+
+    for (const sku of requestedSkus) {
+      if (!stockBySku.has(sku)) {
+        throw new ApiError(404, "STOCK_ITEM_NOT_FOUND", `Stock SKU "${sku}" not found in this branch`);
+      }
+    }
+
+    const toInsert = input.lines.map((line) => {
+      const sku = line.stockSku.trim();
+      const stock = stockBySku.get(sku)!;
+      const qtyBasePerUnit =
+        line.qtyBasePerUnit !== undefined
+          ? Math.round(line.qtyBasePerUnit)
+          : toBaseUnits(line.qty ?? 0, stock.baseScale);
+      if (!Number.isFinite(qtyBasePerUnit) || qtyBasePerUnit <= 0) {
+        throw new ApiError(400, "INVALID_QTY", `Quantity for "${stock.name}" must be greater than zero`);
+      }
+      return {
+        id: newId(),
+        menuItemId: item.id,
+        variantId: targetVariantId,
+        stockSku: sku,
+        qtyBasePerUnit,
+        unitCost: stock.unitCost,
+        baseScale: stock.baseScale,
+      };
+    });
+
+    if (targetVariantId === null) {
+      tx.delete(dishRecipes)
+        .where(and(eq(dishRecipes.menuItemId, item.id), isNull(dishRecipes.variantId)))
+        .run();
+    } else {
+      tx.delete(dishRecipes)
+        .where(and(eq(dishRecipes.menuItemId, item.id), eq(dishRecipes.variantId, targetVariantId)))
+        .run();
+    }
+
+    for (const row of toInsert) {
+      tx.insert(dishRecipes)
+        .values({
+          id: row.id,
+          menuItemId: row.menuItemId,
+          variantId: row.variantId,
+          stockSku: row.stockSku,
+          qtyBasePerUnit: row.qtyBasePerUnit,
+        })
+        .run();
+    }
+
+    const scopedTotalCost = Math.round(
+      toInsert.reduce((acc, row) => acc + (row.qtyBasePerUnit / row.baseScale) * row.unitCost, 0),
+    );
+    const now = Date.now();
+    let costApplied = false;
+    if (input.applyCostToDish) {
+      tx.update(menuItems)
+        .set({ costPrice: scopedTotalCost, updatedAt: now })
+        .where(eq(menuItems.id, item.id))
+        .run();
+      costApplied = true;
+    }
 
     writeAuditLog(tx, {
       branchId: auth.branchId,
       actorId: auth.member.id,
-      kind: "po_received",
-      entityType: "purchase_order",
-      entityId: po.id,
-      amount: po.totalAmount,
-      summary: `Received ${po.poNo} (${movementsInserted} stock movements booked)`,
-      meta: { poNo: po.poNo, movementsInserted },
+      kind: "recipe_updated",
+      entityType: "menu_item",
+      entityId: item.id,
+      amount: scopedTotalCost,
+      summary: `Updated recipe for "${item.name}"${targetVariantId ? ` (${targetVariantId})` : ""} (${toInsert.length} ingredients${costApplied ? `, applied cost Rs ${scopedTotalCost}` : ""})`,
+      meta: { variantId: targetVariantId, lineCount: toInsert.length, totalCost: scopedTotalCost, costApplied },
     });
 
-    const updated = tx.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id)).get()!;
+    const refreshedItem = tx.select().from(menuItems).where(eq(menuItems.id, item.id)).get()!;
     return {
-      purchaseOrder: toPurchaseOrderDto(updated, loadSupplierNameMap(tx, auth.branchId)),
-      movementsInserted,
+      ...buildMenuItemRecipeDto(tx, auth.branchId, refreshedItem),
+      costApplied,
     };
   });
+}
+
+/* ------------------------------------------------------------ Stock Adjustments Ledger */
+
+const ADJUSTMENT_KINDS: StockAdjustmentKind[] = ["waste", "count_adjust", "return_to_stock", "purchase"];
+
+export function listStockAdjustments(
+  db: PosDb,
+  branchId: string,
+  filters: { from?: string; to?: string; kind?: string; q?: string; limit?: number } = {},
+): StockAdjustmentsResponseDto {
+  const settingsRow = db
+    .select({ dayClosesAt: settings.dayClosesAt, prefsJson: settings.prefsJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  const prefs = parseJsonObject(settingsRow?.prefsJson);
+  const wasteNeedsReason = prefs.wasteNeedsReason !== false;
+  const dayClosesAt = settingsRow?.dayClosesAt || "04:00";
+
+  const requestedKind = filters.kind?.trim() as StockAdjustmentKind | undefined;
+  const allowedKinds: StockAdjustmentKind[] =
+    requestedKind && ADJUSTMENT_KINDS.includes(requestedKind) ? [requestedKind] : ADJUSTMENT_KINDS;
+
+  const conds = [
+    eq(stockMovements.branchId, branchId),
+    inArray(stockMovements.kind, allowedKinds),
+  ];
+
+  const fromStr = filters.from?.trim() || "";
+  const toStr = filters.to?.trim() || "";
+  const isDateFrom = /^\d{4}-\d{2}-\d{2}$/.test(fromStr);
+  const isDateTo = /^\d{4}-\d{2}-\d{2}$/.test(toStr);
+
+  if (isDateFrom) {
+    const startMs = Date.parse(`${fromStr}T00:00:00+05:00`) - 86_400_000;
+    if (Number.isFinite(startMs)) conds.push(gte(stockMovements.createdAt, startMs));
+  } else if (/^\d+$/.test(fromStr)) {
+    conds.push(gte(stockMovements.createdAt, Number(fromStr)));
+  }
+
+  if (isDateTo) {
+    const endMs = Date.parse(`${toStr}T23:59:59.999+05:00`) + 86_400_000;
+    if (Number.isFinite(endMs)) conds.push(lte(stockMovements.createdAt, endMs));
+  } else if (/^\d+$/.test(toStr)) {
+    conds.push(lte(stockMovements.createdAt, Number(toStr)));
+  }
+
+  const limit = Math.min(500, Math.max(1, filters.limit ?? 250));
+
+  const joined = db
+    .select({
+      id: stockMovements.id,
+      stockItemId: stockMovements.stockItemId,
+      sku: stockItems.sku,
+      stockName: stockItems.name,
+      unit: stockItems.unit,
+      baseScale: stockItems.baseScale,
+      kind: stockMovements.kind,
+      qtyDeltaBase: stockMovements.qtyDeltaBase,
+      unitCost: stockMovements.unitCost,
+      refType: stockMovements.refType,
+      refId: stockMovements.refId,
+      reason: stockMovements.reason,
+      actorId: stockMovements.actorId,
+      actorName: staffMembers.name,
+      createdAt: stockMovements.createdAt,
+    })
+    .from(stockMovements)
+    .innerJoin(stockItems, eq(stockMovements.stockItemId, stockItems.id))
+    .leftJoin(staffMembers, eq(stockMovements.actorId, staffMembers.id))
+    .where(and(...conds))
+    .orderBy(desc(stockMovements.createdAt))
+    .limit(limit)
+    .all();
+
+  const q = (filters.q?.trim() || "").toLowerCase();
+  const rows: StockAdjustmentRowDto[] = [];
+  const summary: StockAdjustmentsSummaryDto = {
+    totalWasteValue: 0,
+    totalCountVarianceValue: 0,
+    totalReturnValue: 0,
+    totalPurchaseValue: 0,
+    wasteCount: 0,
+    countAdjustCount: 0,
+    returnCount: 0,
+    purchaseCount: 0,
+  };
+
+  for (const r of joined) {
+    if (r.kind === "sale_deduct") continue;
+    const businessDate = getBusinessDate(r.createdAt, dayClosesAt, KARACHI_TZ);
+    if (isDateFrom && businessDate < fromStr) continue;
+    if (isDateTo && businessDate > toStr) continue;
+    if (
+      q &&
+      !r.stockName.toLowerCase().includes(q) &&
+      !r.sku.toLowerCase().includes(q) &&
+      !r.reason.toLowerCase().includes(q) &&
+      !(r.actorName ?? "").toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+
+    const baseScale = r.baseScale || 1;
+    const valueImpact = Math.round((r.qtyDeltaBase / baseScale) * r.unitCost);
+    const absValue = Math.round((Math.abs(r.qtyDeltaBase) / baseScale) * r.unitCost);
+
+    if (r.kind === "waste") {
+      summary.totalWasteValue += absValue;
+      summary.wasteCount += 1;
+    } else if (r.kind === "count_adjust") {
+      summary.totalCountVarianceValue += valueImpact;
+      summary.countAdjustCount += 1;
+    } else if (r.kind === "return_to_stock") {
+      summary.totalReturnValue += absValue;
+      summary.returnCount += 1;
+    } else if (r.kind === "purchase") {
+      summary.totalPurchaseValue += absValue;
+      summary.purchaseCount += 1;
+    }
+
+    rows.push({
+      id: r.id,
+      stockItemId: r.stockItemId,
+      sku: r.sku,
+      stockName: r.stockName,
+      unit: r.unit,
+      baseScale,
+      kind: r.kind,
+      qtyDeltaBase: r.qtyDeltaBase,
+      qtyDelta: fromBaseUnits(r.qtyDeltaBase, baseScale),
+      unitCost: r.unitCost,
+      valueImpact,
+      refType: r.refType,
+      refId: r.refId,
+      reason: r.reason,
+      actorId: r.actorId,
+      actorName: r.actorName ?? null,
+      createdAt: r.createdAt,
+      businessDate,
+    });
+  }
+
+  return { rows, summary, wasteNeedsReason };
 }

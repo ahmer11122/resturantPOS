@@ -8,7 +8,7 @@ import { POST as loginPost } from "@/app/api/auth/login/route";
 import { POST as ordersPost } from "@/app/api/orders/route";
 import { POST as payOrderPost } from "@/app/api/orders/[id]/pay/route";
 import { POST as openShiftPost } from "@/app/api/shifts/open/route";
-import { customerOf } from "@/components/overview/recent-orders";
+import { customerOf } from "@/components/overview/order-pipeline";
 import { emptyOrder, posReducer, type HeldOrder, type PosState } from "@/components/pos/pos-store";
 import { newId } from "@/lib/id";
 import { DEFAULT_SETTINGS, toServerSettingsPatch } from "@/lib/settings";

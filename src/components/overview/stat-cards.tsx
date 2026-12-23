@@ -27,12 +27,13 @@ function StatCard({
   hint,
   photo,
 }: {
-  value: number;
+  value: number | null;
   label: string;
   hint: string;
   photo: string;
 }) {
-  const formatted = value >= 1000 ? fmt(value) : String(value).padStart(2, "0");
+  const formatted =
+    value === null ? "—" : value >= 1000 ? fmt(value) : String(value).padStart(2, "0");
   return (
     <div className={STAT_CARD}>
       <div className={STAT_BODY}>
@@ -63,8 +64,8 @@ export function StatCards() {
     live?.preparing ??
     foodTickets.filter((t) => t.status === "new" || t.status === "preparing").length;
   const ready = live?.ready ?? foodTickets.filter((t) => t.status === "ready").length;
-  const out = live?.out ?? 0;
-  const delivered = live?.delivered ?? 0;
+  const out = live ? live.out : null;
+  const delivered = live ? live.delivered : null;
 
   return (
     <div className={STAT_GRID}>

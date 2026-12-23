@@ -1,6 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   Check,
@@ -29,8 +31,9 @@ import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescript
 import { Skeleton } from "@/components/ui/skeleton";
 import { STAT_GRID } from "@/components/stat-card-style";
 import { useStockQuery, type LiveStockItem, type ServerPurchaseOrderDto } from "@/hooks/use-stock-query";
-import { ApiClientError } from "@/lib/api-client";
+import { ApiClientError, apiPost } from "@/lib/api-client";
 import { rs } from "@/lib/format";
+import { newId } from "@/lib/id";
 import {
   CATEGORIES,
   LOCS,
@@ -76,6 +79,7 @@ export function StockScreen() {
 
 function StockBody() {
   const { branch, now } = useDashboard();
+  const queryClient = useQueryClient();
   const stockApi = useStockQuery();
 
   const [customCats, setCustomCats] = useState<string[]>([]);
@@ -367,7 +371,10 @@ function StockBody() {
     toast.success("Stock list downloaded", { description: `${rows.length} ingredients · ${rs(rows.reduce((t, s) => t + s.value, 0))} on hand.` });
   };
 
-  const openPoCount = stockApi.purchaseOrders.filter((p) => p.status !== "received").length;
+  const openPoCount = stockApi.purchaseOrders.filter((p) => {
+    const st = p.status as string;
+    return st !== "received" && st !== "cancelled";
+  }).length;
 
   if (!stockApi.isLive) {
     return (
@@ -444,6 +451,15 @@ function StockBody() {
             description={`${branch.name}${now ? ` · ${fmtDate(now)}` : ""}`}
           />
           <div className="flex flex-wrap items-center gap-2.5">
+            <Link
+              href="/stock/adjustments"
+              className={cn(
+                OUTLINE,
+                "transition-[transform,background-color,border-color] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
+              )}
+            >
+              <Scale className="size-4" /> Adjustments
+            </Link>
             <button type="button" disabled={reconciling} onClick={() => void handleReconcile()} className={OUTLINE}>
               <CheckCircle2 className="size-4" /> Reconcile
             </button>
@@ -708,26 +724,12 @@ function StockBody() {
         <PurchaseOrdersDialog
           items={stock}
           suppliers={allSuppliers}
-          purchaseOrders={stockApi.purchaseOrders}
+          purchaseOrders={stockApi.purchaseOrders as PurchaseOrderView[]}
           canWrite={stockApi.canWrite}
           onClose={() => setPoOpen(false)}
-          onCreate={async (payload) => {
-            try {
-              const po = await stockApi.createPo(payload);
-              toast.success(`Created ${po.poNo}`, { description: `${po.supplierName} · ${rs(po.totalAmount)}` });
-            } catch (err) {
-              toast.error(err instanceof ApiClientError ? err.message : "Could not create purchase order");
-            }
-          }}
-          onReceive={async (poId) => {
-            try {
-              const res = await stockApi.receivePo(poId);
-              toast.success(`Received ${res.purchaseOrder.poNo}`, {
-                description: `${res.movementsInserted} stock line${res.movementsInserted === 1 ? "" : "s"} added to ledger.`,
-              });
-            } catch (err) {
-              toast.error(err instanceof ApiClientError ? err.message : "Could not receive purchase order");
-            }
+          onChanged={() => {
+            void queryClient.invalidateQueries({ queryKey: ["stock"] });
+            void queryClient.invalidateQueries({ queryKey: ["stock-adjustments"] });
           }}
         />
       )}
@@ -883,126 +885,522 @@ function AdjustStockDialog({
 
 /* ------------------------------------------------------------ Purchase Orders Dialog */
 
+type PoStatusView = "draft" | "ordered" | "partial" | "received" | "cancelled";
+
+type PurchaseOrderLineView = ServerPurchaseOrderDto["lines"][number] & {
+  receivedQtyBase?: number;
+  receivedQty?: number;
+};
+
+type PurchaseOrderView = Omit<ServerPurchaseOrderDto, "status" | "lines"> & {
+  status: PoStatusView;
+  lines: PurchaseOrderLineView[];
+};
+
+const PO_STATUS_STYLE: Record<PoStatusView, { label: string; className: string }> = {
+  draft: {
+    label: "Draft",
+    className: "bg-muted text-muted-foreground",
+  },
+  ordered: {
+    label: "Ordered",
+    className: "bg-[#eef2f8] text-[#3f5f8f] dark:bg-[#60a5fa]/15 dark:text-[#93c5fd]",
+  },
+  partial: {
+    label: "Partial",
+    className: "bg-[#fdf3e1] text-[#a15c07] dark:bg-[#f59e0b]/15 dark:text-[#fcd34d]",
+  },
+  received: {
+    label: "Received",
+    className: "bg-[#ecf6ef] text-[#2f7a4b] dark:bg-[#22c55e]/15 dark:text-[#86efac]",
+  },
+  cancelled: {
+    label: "Cancelled",
+    className: "bg-[#fdeeec] text-[#b42318] dark:bg-[#ef4444]/15 dark:text-[#fca5a5]",
+  },
+};
+
+interface PoDraftLine {
+  key: string;
+  stockItemId: string;
+  qty: string;
+  unitCost: string;
+}
+
+function lineRemainingQty(line: PurchaseOrderLineView): number {
+  const received = typeof line.receivedQty === "number" ? line.receivedQty : 0;
+  return Math.max(0, Number((line.qty - received).toFixed(3)));
+}
+
 function PurchaseOrdersDialog({
   items,
   suppliers,
   purchaseOrders,
   canWrite,
   onClose,
-  onCreate,
-  onReceive,
+  onChanged,
 }: {
   items: LiveStockItem[];
   suppliers: CustomSupplier[];
-  purchaseOrders: ServerPurchaseOrderDto[];
+  purchaseOrders: PurchaseOrderView[];
   canWrite: boolean;
   onClose: () => void;
-  onCreate: (payload: {
-    supplierId: string;
-    lines: Array<{ stockItemId: string; qty: number }>;
-  }) => Promise<void>;
-  onReceive: (poId: string) => Promise<void>;
+  onChanged: () => void;
 }) {
   const [supplierId, setSupplierId] = useState(suppliers[0]?.id ?? "");
-  const [itemId, setItemId] = useState(items[0]?.id ?? "");
-  const [qty, setQty] = useState("10");
+  const [poStatus, setPoStatus] = useState<"ordered" | "draft">("ordered");
+  const [draftLines, setDraftLines] = useState<PoDraftLine[]>(() => {
+    const first = items[0];
+    return first
+      ? [{ key: newId(), stockItemId: first.id, qty: "10", unitCost: String(first.cost) }]
+      : [];
+  });
   const [busy, setBusy] = useState(false);
 
-  const selectedItem = items.find((i) => i.id === itemId);
+  const [receivingPoId, setReceivingPoId] = useState<string | null>(null);
+  const [receiveDraft, setReceiveDraft] = useState<Record<string, string>>({});
+  const [cancellingPo, setCancellingPo] = useState<PurchaseOrderView | null>(null);
+
+  const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+
+  const draftTotal = useMemo(() => {
+    return draftLines.reduce((sum, l) => {
+      const q = Number(l.qty);
+      const c = Number(l.unitCost);
+      if (!Number.isFinite(q) || q <= 0 || !Number.isFinite(c) || c < 0) return sum;
+      return sum + Math.round(q * Math.round(c));
+    }, 0);
+  }, [draftLines]);
+
+  const draftValid =
+    Boolean(supplierId) &&
+    draftLines.length > 0 &&
+    draftLines.every((l) => {
+      const q = Number(l.qty);
+      const c = Number(l.unitCost);
+      return Boolean(l.stockItemId) && l.qty.trim() !== "" && Number.isFinite(q) && q > 0 && Number.isFinite(c) && c >= 0;
+    });
+
+  const addDraftLine = () => {
+    const usedIds = new Set(draftLines.map((l) => l.stockItemId));
+    const nextItem = items.find((i) => !usedIds.has(i.id)) ?? items[0];
+    if (!nextItem) return;
+    setDraftLines((prev) => [
+      ...prev,
+      { key: newId(), stockItemId: nextItem.id, qty: "1", unitCost: String(nextItem.cost) },
+    ]);
+  };
+
+  const updateDraftLine = (key: string, patch: Partial<PoDraftLine>) => {
+    setDraftLines((prev) =>
+      prev.map((l) => {
+        if (l.key !== key) return l;
+        if (patch.stockItemId && patch.stockItemId !== l.stockItemId) {
+          const picked = itemMap.get(patch.stockItemId);
+          return {
+            ...l,
+            stockItemId: patch.stockItemId,
+            unitCost: picked ? String(picked.cost) : l.unitCost,
+          };
+        }
+        return { ...l, ...patch };
+      }),
+    );
+  };
 
   const submitPo = async () => {
-    const n = Number(qty);
-    if (!supplierId || !itemId || !(n > 0) || busy) return;
+    if (!draftValid || busy) return;
     setBusy(true);
     try {
-      await onCreate({ supplierId, lines: [{ stockItemId: itemId, qty: n }] });
+      const res = await apiPost<{ purchaseOrder: PurchaseOrderView }>(
+        "/api/purchase-orders",
+        {
+          supplierId,
+          status: poStatus,
+          lines: draftLines.map((l) => ({
+            stockItemId: l.stockItemId,
+            qty: Number(l.qty),
+            unitCost: Math.max(0, Math.round(Number(l.unitCost))),
+          })),
+        },
+        { idempotencyKey: newId() },
+      );
+      toast.success(`Created ${res.purchaseOrder.poNo}`, {
+        description: `${res.purchaseOrder.supplierName} · ${res.purchaseOrder.lines.length} line${res.purchaseOrder.lines.length === 1 ? "" : "s"} · ${rs(res.purchaseOrder.totalAmount)}`,
+      });
+      const first = items[0];
+      setDraftLines(
+        first ? [{ key: newId(), stockItemId: first.id, qty: "10", unitCost: String(first.cost) }] : [],
+      );
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not create purchase order");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openReceivePanel = (po: PurchaseOrderView) => {
+    const defaults: Record<string, string> = {};
+    for (const line of po.lines) {
+      const rem = lineRemainingQty(line);
+      defaults[line.stockItemId] = rem > 0 ? String(rem) : "0";
+    }
+    setReceiveDraft(defaults);
+    setReceivingPoId(po.id);
+  };
+
+  const confirmReceive = async (po: PurchaseOrderView) => {
+    if (busy) return;
+    const lines = po.lines
+      .map((line) => ({
+        stockItemId: line.stockItemId,
+        receivedQty: Number(receiveDraft[line.stockItemId] ?? "0"),
+      }))
+      .filter((l) => Number.isFinite(l.receivedQty) && l.receivedQty > 0);
+    if (lines.length === 0) {
+      toast.error("Enter a positive received quantity for at least one line.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiPost<{ purchaseOrder: PurchaseOrderView; movementsInserted: number }>(
+        `/api/purchase-orders/${encodeURIComponent(po.id)}/receive`,
+        { lines },
+        { idempotencyKey: newId() },
+      );
+      const isPartial = res.purchaseOrder.status === "partial";
+      toast.success(
+        isPartial ? `Partially received ${res.purchaseOrder.poNo}` : `Received ${res.purchaseOrder.poNo}`,
+        {
+          description: `${res.movementsInserted} stock line${res.movementsInserted === 1 ? "" : "s"} booked into ledger.`,
+        },
+      );
+      setReceivingPoId(null);
+      setReceiveDraft({});
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not receive purchase order");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmCancel = async (po: PurchaseOrderView) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiPost<{ purchaseOrder: PurchaseOrderView }>(
+        `/api/purchase-orders/${encodeURIComponent(po.id)}/cancel`,
+        {},
+      );
+      toast.success(`Cancelled ${res.purchaseOrder.poNo}`);
+      setCancellingPo(null);
+      if (receivingPoId === po.id) setReceivingPoId(null);
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not cancel purchase order");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent showCloseButton={false} className="flex max-h-[85dvh] w-full max-w-[620px] flex-col rounded-[24px] p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <DialogTitle className="text-[18px] font-semibold">Purchase orders</DialogTitle>
-            <DialogDescription className="mt-0.5 text-[13px]">
-              Create supplier orders and receive deliveries directly into the stock ledger.
-            </DialogDescription>
-          </div>
-          <button type="button" onClick={onClose} aria-label="Close" className="grid size-8 place-items-center rounded-full text-muted-foreground hover:bg-muted">
-            <X className="size-4" />
-          </button>
-        </div>
-
-        {canWrite && items.length > 0 && suppliers.length > 0 && (
-          <div className="mt-4 grid gap-2.5 rounded-2xl border border-[#ece7e1] bg-[#faf8f6] p-3.5 sm:grid-cols-[1fr_1fr_92px_auto] dark:border-white/10 dark:bg-white/[0.03]">
-            <select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} aria-label="PO supplier" className={cn(FIELD, "h-10 text-[13px]")}>
-              {suppliers.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
-            <select value={itemId} onChange={(e) => setItemId(e.target.value)} aria-label="PO item" className={cn(FIELD, "h-10 text-[13px]")}>
-              {items.map((i) => (
-                <option key={i.id} value={i.id}>
-                  {i.name} ({i.unit})
-                </option>
-              ))}
-            </select>
-            <input
-              type="number"
-              min={0.1}
-              step="any"
-              value={qty}
-              onChange={(e) => setQty(e.target.value)}
-              aria-label={`Quantity (${selectedItem?.unit ?? ""})`}
-              className={cn(FIELD, "h-10 text-[13px] tabular-nums")}
-            />
-            <button type="button" disabled={busy} onClick={() => void submitPo()} className={cn(PRIMARY, "h-10 px-4 text-[13px] shadow-none disabled:opacity-50")}>
-              Create PO
+    <>
+      <Dialog open onOpenChange={(o) => !o && onClose()}>
+        <DialogContent showCloseButton={false} className="flex max-h-[88dvh] w-full max-w-[760px] flex-col rounded-[24px] p-6">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <DialogTitle className="text-[18px] font-semibold">Purchase orders</DialogTitle>
+              <DialogDescription className="mt-0.5 text-[13px]">
+                Build multi-line supplier orders, receive partial or full deliveries, and track open POs.
+              </DialogDescription>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="grid size-8 place-items-center rounded-full text-muted-foreground transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97]"
+            >
+              <X className="size-4" />
             </button>
           </div>
-        )}
 
-        <div className="mt-4 min-h-0 flex-1 space-y-2.5 overflow-y-auto">
-          {purchaseOrders.length === 0 ? (
-            <p className="rounded-2xl border border-dashed py-8 text-center text-[13.5px] text-muted-foreground">
-              No purchase orders yet.
-            </p>
-          ) : (
-            purchaseOrders.map((po) => (
-              <div key={po.id} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#ece7e1] p-3.5 dark:border-white/10">
-                <div className="min-w-0 flex-1">
-                  <p className="text-[14px] font-semibold">
-                    {po.poNo} · {po.supplierName}
-                  </p>
-                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-                    {po.lines.map((l) => `${fmtQty(l.qty, l.unit)} ${l.name}`).join(", ")} · {rs(po.totalAmount)}
-                  </p>
+          {canWrite && (
+            suppliers.length === 0 || items.length === 0 ? (
+              <p className="mt-4 rounded-2xl border border-dashed border-[#ded8d1] px-4 py-4 text-[13px] text-muted-foreground dark:border-white/15">
+                Add at least one supplier and one stock item before creating a purchase order.
+              </p>
+            ) : (
+              <div className="mt-4 space-y-3 rounded-2xl border border-[#ece7e1] bg-[#faf8f6] p-4 dark:border-white/10 dark:bg-white/[0.03]">
+                <div className="grid gap-2.5 sm:grid-cols-[1fr_140px]">
+                  <select
+                    value={supplierId}
+                    onChange={(e) => setSupplierId(e.target.value)}
+                    aria-label="PO supplier"
+                    className={cn(FIELD, "h-10 text-[13px]")}
+                  >
+                    {suppliers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={poStatus}
+                    onChange={(e) => setPoStatus(e.target.value as "ordered" | "draft")}
+                    aria-label="Initial PO status"
+                    className={cn(FIELD, "h-10 text-[13px]")}
+                  >
+                    <option value="ordered">Ordered</option>
+                    <option value="draft">Draft</option>
+                  </select>
                 </div>
-                {po.status === "received" ? (
-                  <span className="rounded-full bg-[#ecf6ef] px-2.5 py-1 text-[12px] font-semibold text-[#2f7a4b] dark:bg-[#22c55e]/15 dark:text-[#86efac]">
-                    Received
-                  </span>
-                ) : (
+
+                <div className="space-y-2">
+                  {draftLines.map((line, idx) => {
+                    const picked = itemMap.get(line.stockItemId);
+                    const q = Number(line.qty);
+                    const c = Number(line.unitCost);
+                    const lineTotal =
+                      Number.isFinite(q) && q > 0 && Number.isFinite(c) && c >= 0
+                        ? Math.round(q * Math.round(c))
+                        : 0;
+                    return (
+                      <div key={line.key} className="grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_96px_110px_88px_36px]">
+                        <select
+                          value={line.stockItemId}
+                          onChange={(e) => updateDraftLine(line.key, { stockItemId: e.target.value })}
+                          aria-label={`PO line ${idx + 1} item`}
+                          className={cn(FIELD, "h-10 text-[13px]")}
+                        >
+                          {items.map((i) => (
+                            <option key={i.id} value={i.id}>
+                              {i.name} ({i.unit})
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          min={0.01}
+                          step="any"
+                          value={line.qty}
+                          onChange={(e) => updateDraftLine(line.key, { qty: e.target.value })}
+                          aria-label={`Line ${idx + 1} quantity (${picked?.unit ?? ""})`}
+                          placeholder="Qty"
+                          className={cn(FIELD, "h-10 text-[13px] tabular-nums")}
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          step="1"
+                          value={line.unitCost}
+                          onChange={(e) => updateDraftLine(line.key, { unitCost: e.target.value })}
+                          aria-label={`Line ${idx + 1} unit cost`}
+                          placeholder="Cost"
+                          className={cn(FIELD, "h-10 text-[13px] tabular-nums")}
+                        />
+                        <span className="text-right text-[13px] font-semibold tabular-nums">
+                          {rs(lineTotal)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={draftLines.length <= 1}
+                          onClick={() => setDraftLines((prev) => prev.filter((l) => l.key !== line.key))}
+                          aria-label={`Remove line ${idx + 1}`}
+                          className="grid size-9 place-items-center rounded-lg text-muted-foreground transition-[transform,background-color,color,opacity] duration-150 ease-[var(--ease-out)] hover:bg-destructive/10 hover:text-destructive active:scale-[0.97] disabled:opacity-30"
+                        >
+                          <Trash2 className="size-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8e2dc] pt-3 dark:border-white/10">
                   <button
                     type="button"
-                    disabled={!canWrite || busy}
-                    onClick={() => void onReceive(po.id)}
-                    className={cn(PRIMARY, "h-9 px-3.5 text-[12.5px] shadow-none disabled:opacity-50")}
+                    onClick={addDraftLine}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#e7e2dc] bg-white px-3.5 text-[12.5px] font-medium transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-[#faf8f5] active:scale-[0.97] dark:border-white/10 dark:bg-white/[0.04]"
                   >
-                    Receive
+                    <Plus className="size-3.5" /> Add line
                   </button>
-                )}
+                  <div className="flex items-center gap-3">
+                    <span className="text-[13px] text-muted-foreground tabular-nums">
+                      Total: <b className="font-semibold text-foreground">{rs(draftTotal)}</b>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!draftValid || busy}
+                      onClick={() => void submitPo()}
+                      className={cn(
+                        PRIMARY,
+                        "h-9 px-4 text-[13px] shadow-none transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50",
+                      )}
+                    >
+                      {busy ? "Creating…" : "Create PO"}
+                    </button>
+                  </div>
+                </div>
               </div>
-            ))
+            )
           )}
-        </div>
-      </DialogContent>
-    </Dialog>
+
+          <div className="mt-4 min-h-0 flex-1 space-y-2.5 overflow-y-auto">
+            {purchaseOrders.length === 0 ? (
+              <p className="rounded-2xl border border-dashed py-8 text-center text-[13.5px] text-muted-foreground">
+                No purchase orders yet.
+              </p>
+            ) : (
+              purchaseOrders.map((po) => {
+                const stStyle = PO_STATUS_STYLE[po.status] ?? PO_STATUS_STYLE.ordered;
+                const canReceive = po.status === "draft" || po.status === "ordered" || po.status === "partial";
+                const canCancel = po.status === "draft" || po.status === "ordered";
+                const isReceiving = receivingPoId === po.id;
+                return (
+                  <div key={po.id} className="rounded-2xl border border-[#ece7e1] p-3.5 dark:border-white/10">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-[14px] font-semibold">
+                            {po.poNo} · {po.supplierName}
+                          </p>
+                          <span className={cn("rounded-full px-2 py-0.5 text-[11px] font-semibold", stStyle.className)}>
+                            {stStyle.label}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[12.5px] text-muted-foreground tabular-nums">
+                          {po.lines
+                            .map((l) => {
+                              const rec = typeof l.receivedQty === "number" ? l.receivedQty : 0;
+                              return rec > 0 && po.status === "partial"
+                                ? `${fmtQty(rec, l.unit)} / ${fmtQty(l.qty, l.unit)} ${l.name}`
+                                : `${fmtQty(l.qty, l.unit)} ${l.name}`;
+                            })
+                            .join(", ")}{" "}
+                          · <b className="font-semibold text-foreground">{rs(po.totalAmount)}</b>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {canWrite && canCancel && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setCancellingPo(po)}
+                            className="inline-flex h-9 items-center rounded-full border border-[#ece7e1] px-3 text-[12.5px] font-medium text-[#b42318] transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] hover:bg-[#fdeeec] active:scale-[0.97] disabled:opacity-50 dark:border-white/10 dark:text-[#fca5a5]"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                        {canWrite && canReceive && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => (isReceiving ? setReceivingPoId(null) : openReceivePanel(po))}
+                            className={cn(
+                              PRIMARY,
+                              "h-9 px-3.5 text-[12.5px] shadow-none transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50",
+                            )}
+                          >
+                            {isReceiving ? "Close" : po.status === "partial" ? "Receive rest" : "Receive"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isReceiving && (
+                      <div className="mt-3 space-y-2 border-t border-[#efebe6] pt-3 dark:border-white/[0.08]">
+                        <p className="text-[12px] font-medium text-muted-foreground">
+                          Enter delivered quantities (partial receipts keep this PO open until all lines arrive):
+                        </p>
+                        {po.lines.map((line) => {
+                          const remaining = lineRemainingQty(line);
+                          const receivedSoFar = typeof line.receivedQty === "number" ? line.receivedQty : 0;
+                          return (
+                            <div key={line.stockItemId} className="grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_140px]">
+                              <div className="min-w-0">
+                                <p className="truncate text-[13px] font-medium">{line.name}</p>
+                                <p className="text-[11.5px] text-muted-foreground tabular-nums">
+                                  Received {fmtQty(receivedSoFar, line.unit)} of {fmtQty(line.qty, line.unit)} · {fmtQty(remaining, line.unit)} remaining
+                                </p>
+                              </div>
+                              <Suffix unit={line.unit}>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={remaining}
+                                  step="any"
+                                  disabled={remaining <= 0}
+                                  value={receiveDraft[line.stockItemId] ?? "0"}
+                                  onChange={(e) =>
+                                    setReceiveDraft((prev) => ({
+                                      ...prev,
+                                      [line.stockItemId]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Receive quantity for ${line.name}`}
+                                  className={cn(FIELD, "h-9 pr-12 text-[13px] tabular-nums disabled:opacity-50")}
+                                />
+                              </Suffix>
+                            </div>
+                          );
+                        })}
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const full: Record<string, string> = {};
+                              for (const l of po.lines) full[l.stockItemId] = String(lineRemainingQty(l));
+                              setReceiveDraft(full);
+                            }}
+                            className="inline-flex h-8 items-center rounded-full border border-[#ece7e1] px-3 text-[12px] font-medium transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97] dark:border-white/10"
+                          >
+                            Fill remaining
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void confirmReceive(po)}
+                            className={cn(
+                              PRIMARY,
+                              "h-8 px-3.5 text-[12px] shadow-none transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50",
+                            )}
+                          >
+                            <Check className="size-3.5" /> {busy ? "Booking…" : "Confirm receipt"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={!!cancellingPo} onOpenChange={(o) => !o && setCancellingPo(null)}>
+        <AlertDialogContent className="rounded-[22px]">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Cancel {cancellingPo?.poNo}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This marks {cancellingPo?.poNo} ({cancellingPo?.supplierName}) as cancelled. No stock movements will be recorded.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep PO</AlertDialogCancel>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => cancellingPo && void confirmCancel(cancellingPo)}
+              className="inline-flex h-9 items-center justify-center rounded-lg bg-[#b42318] px-4 text-[13.5px] font-semibold text-white transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] hover:bg-[#9a1d14] active:scale-[0.97] disabled:opacity-50"
+            >
+              Cancel PO
+            </button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }
 

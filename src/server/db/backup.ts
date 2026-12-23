@@ -3,10 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 
-const BACKUP_FILE_RE = /^pos-backup-.*\.db$/;
+export const BACKUP_FILE_RE = /^pos-backup-.*\.db$/;
+const SAFE_BACKUP_FILENAME_RE = /^pos-backup-[a-zA-Z0-9._-]+\.db$/;
 const STALE_BACKUP_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_KEEP_COUNT = 14;
 export const BACKUP_STATUS_FILENAME = "backup-status.json";
+
+export function isSafeBackupFilename(name: string): boolean {
+  if (!name || name.includes("..") || name.includes("/") || name.includes("\\") || name.includes("\0")) {
+    return false;
+  }
+  return SAFE_BACKUP_FILENAME_RE.test(name);
+}
 
 export interface BackupOffsiteStatus {
   attempted: boolean;
@@ -87,15 +95,23 @@ export function verifySqliteFile(filePath: string): { ok: true; tables: string[]
   }
 }
 
-function listBackupFiles(backupDir: string): Array<{ name: string; fullPath: string; mtimeMs: number }> {
-  if (!fs.existsSync(backupDir)) return [];
+export interface BackupFileEntry {
+  name: string;
+  fullPath: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export function listBackupFiles(backupDir = getDefaultBackupDir()): BackupFileEntry[] {
+  const resolved = path.resolve(/*turbopackIgnore: true*/ backupDir);
+  if (!fs.existsSync(resolved)) return [];
   return fs
-    .readdirSync(backupDir)
+    .readdirSync(resolved)
     .filter((name) => BACKUP_FILE_RE.test(name))
     .map((name) => {
-      const fullPath = path.join(backupDir, name);
+      const fullPath = path.join(resolved, name);
       const stat = fs.statSync(fullPath);
-      return { name, fullPath, mtimeMs: stat.mtimeMs };
+      return { name, fullPath, sizeBytes: stat.size, mtimeMs: stat.mtimeMs };
     })
     .sort((a, b) => b.mtimeMs - a.mtimeMs || (b.name > a.name ? 1 : b.name < a.name ? -1 : 0));
 }
