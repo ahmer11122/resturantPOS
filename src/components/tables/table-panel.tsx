@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "@/lib/toast";
 import { ArrowRightLeft, CalendarClock, Check, Clock3, Minus, Plus, Receipt, ShoppingBag, Sparkles, UserRound, Users, X } from "lucide-react";
@@ -9,24 +10,80 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useTables, type LiveTable } from "./tables-store";
-import { STATUS } from "./floor-plan";
+import { STATUS, tableName } from "./floor-plan";
+import { TABLES_PRIMARY } from "./layout-editor";
 import { usePos, computeTotals } from "@/components/pos/pos-store";
-import { areas, servers } from "@/lib/pos-data";
+import { useReservations } from "@/components/reservations/reservations-store";
+import { useStaff } from "@/components/staff/staff-store";
+import { useDashboard } from "@/components/dashboard/dashboard-context";
+import { servers } from "@/lib/pos-data";
+import { fmtMin, isActive } from "@/lib/reservations-data";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { orderCode, useSettings } from "@/lib/use-settings";
 
-function Stepper({ value, min, max, onChange, label }: { value: number; min: number; max: number; onChange: (n: number) => void; label: string }) {
+const SECONDARY =
+  "rounded-full active:scale-[0.97] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]";
+
+function fmtDuration(mins: number) {
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+function parseTimeToMin(hhmm: string) {
+  const [h, m] = hhmm.split(":").map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 20 * 60 + 30;
+  return Math.max(0, Math.min(23 * 60 + 59, h * 60 + m));
+}
+
+function Stepper({
+  value,
+  min,
+  max,
+  onChange,
+  label,
+  labelledBy,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onChange: (n: number) => void;
+  label: string;
+  labelledBy?: string;
+}) {
   return (
-    <div className="flex h-10 items-center rounded-xl border px-1" aria-label={label}>
-      <Button variant="ghost" size="icon" className="size-8 rounded-lg" onClick={() => onChange(Math.max(min, value - 1))} aria-label={`Fewer ${label}`}>
+    <div
+      role="group"
+      className="flex h-11 items-center rounded-xl border px-1"
+      aria-label={labelledBy ? undefined : label}
+      aria-labelledby={labelledBy}
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        disabled={value <= min}
+        className="size-9 rounded-lg transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-95"
+        onClick={() => onChange(Math.max(min, value - 1))}
+        aria-label={`Fewer ${label}`}
+      >
         <Minus />
       </Button>
       <span className="flex w-12 items-center justify-center gap-1 text-sm font-semibold tabular-nums">
-        <UserRound className="size-3.5 text-muted-foreground" />
+        <UserRound className="size-3.5 text-muted-foreground" aria-hidden="true" />
         {value}
       </span>
-      <Button variant="ghost" size="icon" className="size-8 rounded-lg" onClick={() => onChange(Math.min(max, value + 1))} aria-label={`More ${label}`}>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        disabled={value >= max}
+        className="size-9 rounded-lg transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-95"
+        onClick={() => onChange(Math.min(max, value + 1))}
+        aria-label={`More ${label}`}
+      >
         <Plus />
       </Button>
     </div>
@@ -37,7 +94,7 @@ function Row({ icon: Icon, label, value }: { icon: typeof Clock3; label: string;
   return (
     <div className="flex items-center justify-between py-2 text-sm">
       <span className="flex items-center gap-2 text-muted-foreground">
-        <Icon className="size-4" /> {label}
+        <Icon className="size-4" aria-hidden="true" /> {label}
       </span>
       <span className="font-medium tabular-nums">{value}</span>
     </div>
@@ -50,10 +107,21 @@ export function useTableOrders(no: string) {
   return [state.order, ...state.held].filter((o) => o.type === "dine-in" && o.table === no && o.lines.length);
 }
 
-export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: () => void }) {
+export function TablePanel({
+  table: t,
+  onClose,
+  onMoved,
+}: {
+  table: LiveTable;
+  onClose?: () => void;
+  onMoved?: (toNo: string) => void;
+}) {
   const router = useRouter();
   const { dispatch } = usePos();
   const tablesApi = useTables();
+  const reservations = useReservations();
+  const { members } = useStaff();
+  const { now } = useDashboard();
   const orders = useTableOrders(t.no);
   const orderTotal = orders.reduce((a, o) => a + computeTotals(o).total, 0);
   const bill = orders.length ? orderTotal : (t.bill ?? 0);
@@ -61,52 +129,96 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
   const cfg = useSettings();
   // Settings › Tables › turn time target: a party sitting longer than this is flagged
   const overTurn = (t.status === "occupied" || t.status === "billing") && (t.mins ?? 0) > cfg.turnTarget;
-  const area = areas.find((a) => a.id === t.area)?.name;
+  const floorName = (id: string) => tablesApi.areas.find((a) => a.id === id)?.name;
+  const area = floorName(t.area) ?? t.area;
 
-  const [guests, setGuests] = useState(Math.min(t.seats, t.reservation?.guests ?? 2));
-  const [server, setServer] = useState(servers[0]);
+  const liveBooking = reservations.bookings.find((b) => b.table === t.no && b.day === 0 && isActive(b));
+  const displayResv = liveBooking
+    ? {
+        name: liveBooking.name,
+        at: fmtMin(liveBooking.start),
+        guests: liveBooking.guests,
+        note: liveBooking.note,
+        occasion: liveBooking.occasion,
+      }
+    : t.reservation
+      ? {
+          name: t.reservation.name,
+          at: t.reservation.at,
+          guests: t.reservation.guests,
+          note: undefined,
+          occasion: undefined,
+        }
+      : null;
+
+  const floorStaff = members.filter(
+    (m) => m.active && (m.role === "waiter" || m.role === "host" || m.role === "manager"),
+  );
+  const serverOptions = floorStaff.length
+    ? floorStaff.map((m) => ({ id: m.id as string | null, name: m.name }))
+    : servers.map((name) => ({ id: null as string | null, name }));
+
+  const [guests, setGuests] = useState(Math.min(t.seats, displayResv?.guests ?? 2));
+  const [serverKey, setServerKey] = useState<string>("");
+  const selectedServer =
+    serverOptions.find((sv) => (sv.id ?? sv.name) === serverKey) ?? serverOptions[0];
+
   const [moveTo, setMoveTo] = useState<string>("");
   const [resv, setResv] = useState({ name: "", at: "20:30", guests: Math.min(t.seats, 2) });
   const [reserving, setReserving] = useState(false);
+  const [resvTried, setResvTried] = useState(false);
 
   const free = tablesApi.tables.filter((x) => x.status === "available" && x.no !== t.no && x.seats >= (t.guests ?? 1));
+  const partyPicks = [
+    ...[2, 4, 6, 8].filter((n) => n < t.seats).map((n) => ({ value: n, label: String(n) })),
+    ...(t.seats >= 2 ? [{ value: t.seats, label: `Full (${t.seats})` }] : []),
+  ];
+  const resvNameError = reserving && resvTried && !resv.name.trim() ? "Enter the guest's name" : null;
 
   const takeOrder = () => {
     dispatch({ type: "openTable", table: t.no, guests: t.guests ?? guests });
     router.push("/pos");
   };
 
-  const fmtTime = (hhmm: string) => {
-    const [h, m] = hhmm.split(":").map(Number);
-    return new Date(2000, 0, 1, h, m).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const submitReserve = (e: React.FormEvent) => {
+    e.preventDefault();
+    setResvTried(true);
+    const trimmed = resv.name.trim();
+    if (!trimmed) {
+      document.getElementById("resv-name")?.focus();
+      return;
+    }
+    const startMin = parseTimeToMin(resv.at);
+    const formattedAt = fmtMin(startMin);
+    const nowMin = now ? now.getHours() * 60 + now.getMinutes() : null;
+    reservations.add(
+      {
+        name: trimmed,
+        phone: "",
+        guests: resv.guests,
+        day: 0,
+        start: startMin,
+        duration: 90,
+        table: t.no,
+        source: "Walk-in",
+        note: "",
+      },
+      nowMin,
+    );
+    tablesApi.reserve(t.no, { name: trimmed, at: formattedAt, guests: resv.guests });
+    toast.success(`${tableName(t.no)} reserved for ${trimmed} at ${formattedAt}`);
+    setReserving(false);
+    setResvTried(false);
   };
 
-  return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-start justify-between gap-3 border-b p-5">
-        <div>
-          <p className="text-xs text-muted-foreground">
-            {area} · {t.seats} seats
-          </p>
-          <h2 className="text-2xl font-semibold tracking-tight">Table {t.no}</h2>
-          <span className={cn("mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium", s.chip)}>
-            <span className={cn("size-1.5 rounded-full", s.dot)} />
-            {s.label}
-          </span>
-        </div>
-        {onClose && (
-          <Button variant="ghost" size="icon" className="rounded-full" onClick={onClose} aria-label="Close table details">
-            <X />
-          </Button>
-        )}
-      </div>
-
-      <div className="flex-1 space-y-5 overflow-y-auto p-5">
+  const panelBody = (
+    <>
+      <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain p-5">
         {(t.status === "occupied" || t.status === "billing") && (
           <>
             <div className="divide-y rounded-2xl border px-4">
               <Row icon={Users} label="Guests" value={`${t.guests ?? 0} of ${t.seats}`} />
-              <Row icon={Clock3} label="Seated" value={overTurn ? `${t.mins} min · over ${cfg.turnTarget} min target` : `${t.mins} min`} />
+              <Row icon={Clock3} label="Seated" value={overTurn ? `${fmtDuration(t.mins)} · over ${cfg.turnTarget} min target` : fmtDuration(t.mins)} />
               {cfg.assignWaiter && <Row icon={UserRound} label="Server" value={t.server ?? "—"} />}
               <Row icon={Receipt} label={orders.length ? "Running bill" : "Bill"} value={t.prepaid && !orders.length ? "Paid before meal" : rs(bill)} />
             </div>
@@ -119,7 +231,7 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
                       <span className="truncate">
                         {l.qty}× {l.name}
                       </span>
-                      <span className="tabular-nums">{l.qty * l.unitPrice}</span>
+                      <span className="tabular-nums">{rs(l.qty * l.unitPrice)}</span>
                     </li>
                   ))}
                 </ul>
@@ -128,16 +240,55 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
           </>
         )}
 
-        {t.status === "reserved" && t.reservation && (
-          <div className="rounded-2xl border p-4">
-            <p className="flex items-center gap-2 text-sm text-muted-foreground">
-              <CalendarClock className="size-4" /> Reservation
-            </p>
-            <p className="mt-1 text-lg font-semibold">{t.reservation.name}</p>
-            <p className="text-sm text-muted-foreground">
-              {t.reservation.at} · {t.reservation.guests} guests
-            </p>
-            <p className="mt-2 text-xs text-muted-foreground">Held for {cfg.reservationHold} min after the booking time, then the table can be given away.</p>
+        {t.status === "reserved" && (
+          <div className="space-y-4">
+            {displayResv ? (
+              <div className="rounded-2xl border p-4">
+                <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <CalendarClock className="size-4" aria-hidden="true" /> Reservation
+                </p>
+                <p className="mt-1 text-lg font-semibold">{displayResv.name}</p>
+                <p className="text-sm text-muted-foreground">
+                  {displayResv.at} · {displayResv.guests} guests
+                  {displayResv.occasion ? ` · ${displayResv.occasion}` : ""}
+                </p>
+                {displayResv.note && <p className="mt-2 text-xs text-muted-foreground">{displayResv.note}</p>}
+                <p className="mt-2 text-xs text-muted-foreground">Held for {cfg.reservationHold} min after the booking time, then the table can be given away.</p>
+              </div>
+            ) : (
+              <div className="rounded-2xl border p-4">
+                <p className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
+                  <CalendarClock className="size-4" aria-hidden="true" /> Reservation
+                </p>
+                <p className="mt-2 text-sm text-muted-foreground">Reserved table — booking details are managed in Reservations.</p>
+                <Link
+                  href="/reservations"
+                  className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-[#c2410c] underline-offset-4 hover:underline dark:text-[#ff8a4c]"
+                >
+                  Open Reservations
+                </Link>
+              </div>
+            )}
+            {cfg.assignWaiter && (
+              <div className="space-y-1.5">
+                <Label htmlFor="reserved-server">Assign server</Label>
+                <Select value={selectedServer ? (selectedServer.id ?? selectedServer.name) : ""} onValueChange={setServerKey}>
+                  <SelectTrigger id="reserved-server" className="h-11! w-full rounded-xl">
+                    <SelectValue placeholder="Choose a server" />
+                  </SelectTrigger>
+                  <SelectContent className="rounded-xl">
+                    {serverOptions.map((sv) => {
+                      const val = sv.id ?? sv.name;
+                      return (
+                        <SelectItem key={val} value={val}>
+                          {sv.name}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
           </div>
         )}
 
@@ -148,20 +299,46 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
               <Stepper value={guests} min={1} max={t.seats + 2} onChange={setGuests} label="guests" />
               {/* Settings › Tables › assign a waiter when seating */}
               {cfg.assignWaiter && (
-              <Select value={server} onValueChange={setServer}>
-                <SelectTrigger className="h-10! w-full rounded-xl" aria-label="Server">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="rounded-xl">
-                  {servers.map((sv) => (
-                    <SelectItem key={sv} value={sv}>
-                      {sv}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                <Select value={selectedServer ? (selectedServer.id ?? selectedServer.name) : ""} onValueChange={setServerKey}>
+                  <SelectTrigger className="h-11! w-full rounded-xl" aria-label="Server">
+                    <SelectValue placeholder="Choose a server" />
+                  </SelectTrigger>
+                  <SelectContent className="rounded-xl">
+                    {serverOptions.map((sv) => {
+                      const val = sv.id ?? sv.name;
+                      return (
+                        <SelectItem key={val} value={val}>
+                          {sv.name}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
               )}
             </div>
+            {partyPicks.length > 0 && (
+              <div role="group" aria-label="Quick party size" className="flex flex-wrap gap-1.5">
+                {partyPicks.map((p) => {
+                  const active = guests === p.value;
+                  return (
+                    <button
+                      key={p.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setGuests(p.value)}
+                      className={cn(
+                        "h-9 min-w-10 rounded-full border px-3 text-xs font-medium tabular-nums transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-95 sm:h-8",
+                        active
+                          ? "border-transparent bg-foreground text-background"
+                          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {guests > t.seats && <p className="text-xs text-warning-foreground">More guests than seats — add chairs or move to a bigger table.</p>}
           </div>
         )}
@@ -170,17 +347,33 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
           <div className="space-y-3">
             <p className="text-sm font-medium">Reserve this table</p>
             <div className="space-y-1.5">
-              <Label htmlFor="resv-name">Name</Label>
-              <Input id="resv-name" value={resv.name} onChange={(e) => setResv({ ...resv, name: e.target.value })} className="h-10 rounded-xl" placeholder="Guest name" />
+              <Label htmlFor="resv-name">Guest name</Label>
+              <Input
+                id="resv-name"
+                autoFocus
+                value={resv.name}
+                onChange={(e) => setResv({ ...resv, name: e.target.value })}
+                aria-invalid={Boolean(resvNameError)}
+                aria-describedby={resvNameError ? "resv-name-error" : undefined}
+                className="h-11 rounded-xl"
+                placeholder="e.g. Farah Siddiqui"
+              />
+              {resvNameError && (
+                <p id="resv-name-error" className="text-xs text-[#b91c1c] dark:text-[#fca5a5]">
+                  {resvNameError}
+                </p>
+              )}
             </div>
             <div className="grid grid-cols-[1fr_auto] gap-2">
               <div className="space-y-1.5">
                 <Label htmlFor="resv-time">Time</Label>
-                <Input id="resv-time" type="time" value={resv.at} onChange={(e) => setResv({ ...resv, at: e.target.value })} className="h-10 rounded-xl" />
+                <Input id="resv-time" type="time" value={resv.at} onChange={(e) => setResv({ ...resv, at: e.target.value })} className="h-11 rounded-xl" />
               </div>
               <div className="space-y-1.5">
-                <Label>Guests</Label>
-                <Stepper value={resv.guests} min={1} max={t.seats} onChange={(n) => setResv({ ...resv, guests: n })} label="reservation guests" />
+                <span id="resv-guests-label" className="block text-sm leading-none font-medium">
+                  Guests
+                </span>
+                <Stepper value={resv.guests} min={1} max={t.seats} onChange={(n) => setResv({ ...resv, guests: n })} label="reservation guests" labelledBy="resv-guests-label" />
               </div>
             </div>
           </div>
@@ -195,26 +388,31 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
             <p className="text-sm font-medium">Move party to another table</p>
             <div className="grid grid-cols-[1fr_auto] gap-2">
               <Select value={moveTo} onValueChange={setMoveTo}>
-                <SelectTrigger className="h-10! w-full rounded-xl" aria-label="Move to table">
+                <SelectTrigger className="h-11! w-full rounded-xl" aria-label="Move to table">
                   <SelectValue placeholder={free.length ? "Choose a free table" : "No free table fits"} />
                 </SelectTrigger>
                 <SelectContent className="rounded-xl">
-                  {free.map((x) => (
-                    <SelectItem key={x.no} value={x.no}>
-                      {x.no} · {x.seats} seats · {areas.find((a) => a.id === x.area)?.name}
-                    </SelectItem>
-                  ))}
+                  {free.map((x) => {
+                    const destFloor = floorName(x.area);
+                    return (
+                      <SelectItem key={x.no} value={x.no}>
+                        {tableName(x.no)} · {x.seats} seats{destFloor ? ` · ${destFloor}` : ""}
+                      </SelectItem>
+                    );
+                  })}
                 </SelectContent>
               </Select>
               <Button
                 variant="outline"
-                className="h-10 rounded-xl"
+                className={cn("h-11 rounded-xl", SECONDARY)}
                 disabled={!moveTo}
                 onClick={() => {
-                  tablesApi.move(t.no, moveTo);
-                  dispatch({ type: "retable", from: t.no, to: moveTo });
-                  toast.success(`Party moved from ${t.no} to ${moveTo}`);
+                  const dest = moveTo;
+                  tablesApi.move(t.no, dest);
+                  dispatch({ type: "retable", from: t.no, to: dest });
+                  toast.success(`Party moved from ${tableName(t.no)} to ${tableName(dest)}`);
                   setMoveTo("");
+                  onMoved?.(dest);
                 }}
               >
                 <ArrowRightLeft /> Move
@@ -229,33 +427,41 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
         {t.status === "available" &&
           (reserving ? (
             <div className="grid grid-cols-2 gap-2">
-              <Button variant="outline" className="h-11 rounded-full" onClick={() => setReserving(false)}>
-                Cancel
-              </Button>
               <Button
-                className="h-11 rounded-full"
-                disabled={!resv.name.trim()}
+                type="button"
+                variant="outline"
+                className={cn("h-11", SECONDARY)}
                 onClick={() => {
-                  tablesApi.reserve(t.no, { name: resv.name.trim(), at: fmtTime(resv.at), guests: resv.guests });
-                  toast.success(`${t.no} reserved for ${resv.name.trim()} at ${fmtTime(resv.at)}`);
                   setReserving(false);
+                  setResvTried(false);
                 }}
               >
+                Cancel
+              </Button>
+              <Button type="submit" className={cn("h-11", TABLES_PRIMARY)}>
                 Save reservation
               </Button>
             </div>
           ) : (
             <>
               <Button
-                className="h-11 rounded-full bg-brand text-brand-foreground hover:bg-brand/90"
+                className={cn("h-11", TABLES_PRIMARY)}
                 onClick={() => {
-                  tablesApi.seat(t.no, guests, cfg.assignWaiter ? server : undefined);
-                  toast.success(`${guests} guests seated at ${t.no}`, cfg.assignWaiter ? { description: `Server: ${server}` } : undefined);
+                  tablesApi.seat(
+                    t.no,
+                    guests,
+                    cfg.assignWaiter ? selectedServer?.name : undefined,
+                    cfg.assignWaiter ? (selectedServer?.id ?? null) : null,
+                  );
+                  toast.success(
+                    `${guests} guests seated at ${tableName(t.no)}`,
+                    cfg.assignWaiter && selectedServer ? { description: `Server: ${selectedServer.name}` } : undefined,
+                  );
                 }}
               >
                 <Users /> Seat {guests} guests
               </Button>
-              <Button variant="outline" className="h-11 rounded-full" onClick={() => setReserving(true)}>
+              <Button variant="outline" className={cn("h-11", SECONDARY)} onClick={() => setReserving(true)}>
                 <CalendarClock /> Reserve
               </Button>
             </>
@@ -264,15 +470,38 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
         {t.status === "reserved" && (
           <>
             <Button
-              className="h-11 rounded-full bg-brand text-brand-foreground hover:bg-brand/90"
+              className={cn("h-11", TABLES_PRIMARY)}
               onClick={() => {
-                tablesApi.seat(t.no, t.reservation?.guests ?? guests, server);
-                toast.success(`${t.reservation?.name ?? "Guests"} seated at ${t.no}`);
+                const partyGuests = displayResv?.guests ?? guests;
+                const partyName = displayResv?.name;
+                if (liveBooking) {
+                  reservations.setStatus(liveBooking.id, "arrived");
+                }
+                tablesApi.seat(
+                  t.no,
+                  partyGuests,
+                  cfg.assignWaiter ? selectedServer?.name : undefined,
+                  cfg.assignWaiter ? (selectedServer?.id ?? null) : null,
+                );
+                toast.success(
+                  partyName ? `${partyName} seated at ${tableName(t.no)}` : `${partyGuests} guests seated at ${tableName(t.no)}`,
+                  cfg.assignWaiter && selectedServer ? { description: `Server: ${selectedServer.name}` } : undefined,
+                );
               }}
             >
               <Check /> Guests arrived · seat them
             </Button>
-            <Button variant="outline" className="h-11 rounded-full" onClick={() => tablesApi.cancelReservation(t.no)}>
+            <Button
+              variant="outline"
+              className={cn("h-11", SECONDARY)}
+              onClick={() => {
+                if (liveBooking) {
+                  reservations.setStatus(liveBooking.id, "cancelled");
+                }
+                tablesApi.cancelReservation(t.no);
+                toast.success(`Reservation cancelled for ${tableName(t.no)}`);
+              }}
+            >
               Cancel reservation
             </Button>
           </>
@@ -280,16 +509,16 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
 
         {t.status === "occupied" && (
           <>
-            <Button className="h-11 rounded-full bg-brand text-brand-foreground hover:bg-brand/90" onClick={takeOrder}>
+            <Button className={cn("h-11", TABLES_PRIMARY)} onClick={takeOrder}>
               <ShoppingBag /> {orders.length ? "Add items in POS" : "Take order in POS"}
             </Button>
             {t.prepaid && !orders.length ? (
               <Button
                 variant="outline"
-                className="h-11 rounded-full"
+                className={cn("h-11", SECONDARY)}
                 onClick={() => {
                   tablesApi.settle(t.no);
-                  toast.success(`${t.no} sent for cleaning`, { description: "Paid before the meal" });
+                  toast.success(`${tableName(t.no)} sent for cleaning`, { description: "Paid before the meal" });
                 }}
               >
                 <Check /> Guests left · clear table
@@ -297,10 +526,10 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
             ) : (
               <Button
                 variant="outline"
-                className="h-11 rounded-full"
+                className={cn("h-11", SECONDARY)}
                 onClick={() => {
                   tablesApi.requestBill(t.no);
-                  toast.success(`Bill requested for ${t.no}`);
+                  toast.success(`Bill requested for ${tableName(t.no)}`);
                 }}
               >
                 <Receipt /> Request bill
@@ -311,15 +540,15 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
 
         {t.status === "billing" && (
           <>
-            <Button className="h-11 rounded-full bg-brand text-brand-foreground hover:bg-brand/90" onClick={takeOrder}>
+            <Button className={cn("h-11", TABLES_PRIMARY)} onClick={takeOrder}>
               <Receipt /> Take payment in POS · {rs(bill)}
             </Button>
             <Button
               variant="outline"
-              className="h-11 rounded-full"
+              className={cn("h-11", SECONDARY)}
               onClick={() => {
                 tablesApi.settle(t.no);
-                toast.success(`${t.no} marked paid`, { description: "Table sent for cleaning" });
+                toast.success(`${tableName(t.no)} marked paid`, { description: "Table sent for cleaning" });
               }}
             >
               Already paid · clear table
@@ -329,16 +558,46 @@ export function TablePanel({ table: t, onClose }: { table: LiveTable; onClose?: 
 
         {t.status === "cleaning" && (
           <Button
-            className="h-11 rounded-full"
+            className={cn("h-11", TABLES_PRIMARY)}
             onClick={() => {
               tablesApi.markClean(t.no);
-              toast.success(`${t.no} is ready for guests`);
+              toast.success(`${tableName(t.no)} is ready for guests`);
             }}
           >
             <Sparkles /> Mark clean
           </Button>
         )}
       </div>
+    </>
+  );
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-start justify-between gap-3 border-b p-5">
+        <div>
+          <p className="text-xs text-muted-foreground">
+            {area} · {t.seats} seats
+          </p>
+          <h2 className="text-2xl font-semibold tracking-tight">{tableName(t.no)}</h2>
+          <span className={cn("mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium", s.chip)}>
+            <span className={cn("size-1.5 rounded-full", s.dot)} aria-hidden="true" />
+            {s.label}
+          </span>
+        </div>
+        {onClose && (
+          <Button variant="ghost" size="icon" className={cn("size-11 lg:size-10", SECONDARY)} onClick={onClose} aria-label="Close table details">
+            <X />
+          </Button>
+        )}
+      </div>
+
+      {t.status === "available" && reserving ? (
+        <form onSubmit={submitReserve} noValidate className="flex min-h-0 flex-1 flex-col">
+          {panelBody}
+        </form>
+      ) : (
+        panelBody
+      )}
     </div>
   );
 }

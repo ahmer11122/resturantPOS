@@ -11,7 +11,10 @@ import { MIN_SEATS } from "@/lib/floor-layout";
 import { cn } from "@/lib/utils";
 import { useTables, type LiveTable } from "./tables-store";
 import { STATUS, TableIllustration, tableName } from "./floor-plan";
-import { FloorSelect, PRIMARY, SeatPicker, useNumberCheck } from "./layout-editor";
+import { FloorSelect, SeatPicker, TABLES_PRIMARY, useNumberCheck } from "./layout-editor";
+
+const PRESS =
+  "active:scale-[0.97] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]";
 
 /** Edit one table from the list: number, seats and floor, with a live picture of the table. */
 export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTable; onClose: () => void; onRenamed: (no: string) => void }) {
@@ -59,12 +62,31 @@ export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTabl
             </div>
           </div>
 
-          <div className="grid min-h-0 overflow-y-auto md:grid-cols-[minmax(0,1fr)_280px]">
+          <div className="grid min-h-0 overflow-y-auto overscroll-contain md:grid-cols-[minmax(0,1fr)_280px]">
             <div className="space-y-6 p-6">
               <div className="grid gap-1.5">
                 <Label htmlFor="et-no">Table number</Label>
-                <Input id="et-no" autoFocus={free} value={no} disabled={!free} onChange={(e) => setNo(e.target.value.toUpperCase())} aria-invalid={!!error} className="h-11 rounded-2xl font-semibold uppercase" />
-                {error ? <p className="text-xs text-destructive">{error}</p> : !free && <p className="text-xs text-muted-foreground">The number can change once the table is free.</p>}
+                <Input
+                  id="et-no"
+                  autoFocus={free}
+                  value={no}
+                  disabled={!free}
+                  onChange={(e) => setNo(e.target.value.toUpperCase())}
+                  aria-invalid={!!error}
+                  aria-describedby={error || !free ? "et-no-msg" : undefined}
+                  className="h-11 rounded-2xl font-semibold uppercase"
+                />
+                {error ? (
+                  <p id="et-no-msg" className="text-xs text-[#b91c1c] dark:text-[#fca5a5]">
+                    {error}
+                  </p>
+                ) : (
+                  !free && (
+                    <p id="et-no-msg" className="text-xs text-muted-foreground">
+                      The number can change once the table is free.
+                    </p>
+                  )
+                )}
               </div>
               <div className="grid gap-2">
                 <Label>Seats</Label>
@@ -72,8 +94,8 @@ export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTabl
                 {minSeats > MIN_SEATS && <p className="text-xs text-muted-foreground">At least {minSeats} while this party is here.</p>}
               </div>
               <div className="grid gap-1.5">
-                <Label>Floor</Label>
-                <FloorSelect value={floor} onChange={setFloor} />
+                <Label htmlFor="et-floor">Floor</Label>
+                <FloorSelect id="et-floor" value={floor} onChange={setFloor} />
                 {floor !== table.area && <p className="text-xs text-muted-foreground">It moves to the first free spot on {floorName}.</p>}
               </div>
             </div>
@@ -87,13 +109,20 @@ export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTabl
             </div>
           </div>
 
-          <div className="flex flex-col-reverse gap-2 border-t bg-muted/40 px-6 py-4 sm:flex-row sm:justify-end">
-            <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" className={cn(PRIMARY, "h-10 px-5")} disabled={!dirty || !!error}>
-              Save changes
-            </Button>
+          <div className="flex flex-col-reverse gap-2 border-t bg-muted/40 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
+            <p className="hidden items-center gap-1.5 text-[12px] text-[#71717a] sm:flex dark:text-white/55">
+              <kbd className="rounded-md border border-[#e7e5e4] bg-background px-1.5 py-0.5 font-sans text-[11px] text-[#57534e] dark:border-white/10 dark:bg-white/5 dark:text-white/65">Esc</kbd> to close
+              <span className="mx-1">·</span>
+              <kbd className="rounded-md border border-[#e7e5e4] bg-background px-1.5 py-0.5 font-sans text-[11px] text-[#57534e] dark:border-white/10 dark:bg-white/5 dark:text-white/65">Enter</kbd> to save
+            </p>
+            <div className="flex flex-col-reverse gap-2 sm:ml-auto sm:flex-row">
+              <Button type="button" variant="outline" className={cn("h-10 rounded-full px-5", PRESS)} onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" className={cn(TABLES_PRIMARY, "h-10 px-5")} disabled={!dirty || !!error}>
+                Save changes
+              </Button>
+            </div>
           </div>
         </form>
       </DialogContent>

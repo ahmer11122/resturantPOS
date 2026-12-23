@@ -18,6 +18,12 @@ import { DeleteFloorDialog, DeleteTableDialog } from "./confirm-delete-dialog";
 const PRIMARY =
   "rounded-full bg-gradient-to-b from-[#f2702f] to-[#c2410c] text-white shadow-[0_8px_18px_-10px_rgba(194,65,12,0.9)] hover:brightness-110 disabled:opacity-50 dark:bg-none dark:bg-[#e8601f] dark:shadow-none";
 
+const TABLES_PRIMARY =
+  "rounded-full bg-[#ea580c] text-white hover:bg-[#c2410c] active:scale-[0.97] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] disabled:opacity-50";
+
+const PRESS =
+  "active:scale-[0.97] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]";
+
 /* ---------------------------------------------------------------- seats */
 
 export function SeatPicker({ value, onChange, min = MIN_SEATS }: { value: number; onChange: (n: number) => void; min?: number }) {
@@ -25,14 +31,26 @@ export function SeatPicker({ value, onChange, min = MIN_SEATS }: { value: number
   return (
     <div className="space-y-2.5">
       <div className="flex items-center gap-3">
-        <button type="button" onClick={() => set(value - 1)} disabled={value <= min} aria-label="Fewer seats" className="grid size-10 place-items-center rounded-full border transition-colors hover:bg-muted disabled:opacity-40">
+        <button
+          type="button"
+          onClick={() => set(value - 1)}
+          disabled={value <= min}
+          aria-label="Fewer seats"
+          className="grid size-10 place-items-center rounded-full border transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted active:scale-95 disabled:opacity-40"
+        >
           <Minus className="size-4" />
         </button>
         <div className="flex min-w-20 flex-col items-center leading-none">
           <span className="text-2xl font-semibold tabular-nums">{value}</span>
           <span className="mt-1 text-[11px] text-muted-foreground">seat{value === 1 ? "" : "s"}</span>
         </div>
-        <button type="button" onClick={() => set(value + 1)} disabled={value >= MAX_SEATS} aria-label="More seats" className="grid size-10 place-items-center rounded-full border transition-colors hover:bg-muted disabled:opacity-40">
+        <button
+          type="button"
+          onClick={() => set(value + 1)}
+          disabled={value >= MAX_SEATS}
+          aria-label="More seats"
+          className="grid size-10 place-items-center rounded-full border transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted active:scale-95 disabled:opacity-40"
+        >
           <Plus className="size-4" />
         </button>
       </div>
@@ -42,10 +60,11 @@ export function SeatPicker({ value, onChange, min = MIN_SEATS }: { value: number
             key={n}
             type="button"
             disabled={n < min}
+            aria-pressed={value === n}
             onClick={() => set(n)}
             className={cn(
-              "h-8 min-w-11 rounded-full border px-3 text-xs font-medium tabular-nums transition-colors disabled:opacity-35",
-              value === n ? "border-transparent bg-[#e8571c] text-white" : "hover:bg-muted",
+              "h-8 min-w-11 rounded-full border px-3 text-xs font-medium tabular-nums transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-95 disabled:opacity-35",
+              value === n ? "border-transparent bg-[#ea580c] text-white" : "hover:bg-muted",
             )}
           >
             {n}
@@ -56,11 +75,11 @@ export function SeatPicker({ value, onChange, min = MIN_SEATS }: { value: number
   );
 }
 
-export function FloorSelect({ value, onChange }: { value: AreaId; onChange: (id: AreaId) => void }) {
+export function FloorSelect({ id, value, onChange }: { id?: string; value: AreaId; onChange: (id: AreaId) => void }) {
   const { areas } = useTables();
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className="h-10 w-full rounded-xl">
+      <SelectTrigger id={id} className="h-10 w-full rounded-xl">
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
@@ -102,13 +121,19 @@ export function FloorDialog({
 }) {
   const { areas, addArea, renameArea } = useTables();
   const [name, setName] = useState(editing?.name ?? "");
+  const [tried, setTried] = useState(false);
   const clean = name.trim();
   const clash = areas.some((a) => a.id !== editing?.id && a.name.toLowerCase() === clean.toLowerCase());
   const error = !clean ? "Give the floor a name" : clean.length > 24 ? "Keep it under 24 characters" : clash ? "A floor with this name already exists" : null;
+  const showError = Boolean(error && (name || tried));
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (error) return;
+    setTried(true);
+    if (error) {
+      document.getElementById("floor-name")?.focus();
+      return;
+    }
     if (editing) {
       renameArea(editing.id, clean);
       toast.success(`Renamed to ${clean}`);
@@ -131,12 +156,30 @@ export function FloorDialog({
           </DialogHeader>
           <div className="grid gap-1.5 py-1">
             <Label htmlFor="floor-name">Name</Label>
-            <Input id="floor-name" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. First floor" className="h-10 rounded-xl" aria-invalid={!!name && !!error} />
-            {name && error && <p className="text-xs text-destructive">{error}</p>}
+            <Input
+              id="floor-name"
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. First floor"
+              className="h-10 rounded-xl"
+              aria-invalid={showError}
+              aria-describedby={showError ? "floor-name-error" : undefined}
+            />
+            {showError && (
+              <p id="floor-name-error" className="text-xs text-[#b91c1c] dark:text-[#fca5a5]">
+                {error}
+              </p>
+            )}
             {!editing && (
               <div className="flex flex-wrap gap-1.5 pt-1.5">
                 {["First floor", "Terrace", "VIP room", "Garden"].filter((s) => !areas.some((a) => a.name === s)).map((s) => (
-                  <button key={s} type="button" onClick={() => setName(s)} className="h-7 rounded-full border px-2.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setName(s)}
+                    className={cn("h-7 rounded-full border px-2.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground", PRESS)}
+                  >
                     {s}
                   </button>
                 ))}
@@ -144,10 +187,10 @@ export function FloorDialog({
             )}
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" className="rounded-full" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" className={cn("rounded-full", PRESS)} onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!!error} className={PRIMARY}>
+            <Button type="submit" className={TABLES_PRIMARY}>
               {editing ? "Save" : "Add floor"}
             </Button>
           </DialogFooter>
@@ -162,7 +205,7 @@ export function DeleteFloorButton({ id, onDeleted }: { id: AreaId; onDeleted: ()
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button variant="ghost" size="sm" className="rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setOpen(true)}>
+      <Button variant="ghost" size="sm" className={cn("rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive", PRESS)} onClick={() => setOpen(true)}>
         <Trash2 /> Delete floor
       </Button>
       {open && (
@@ -215,16 +258,34 @@ export function TableEditor({ table, onClose, onRenamed }: { table: LiveTable; o
             {s.label}
           </span>
         </div>
-        <Button variant="ghost" size="icon" className="rounded-full" onClick={onClose} aria-label="Close">
+        <Button variant="ghost" size="icon" className={cn("size-11 rounded-full lg:size-10", PRESS)} onClick={onClose} aria-label="Close table editor">
           <X />
         </Button>
       </div>
 
-      <div className="flex-1 space-y-6 overflow-y-auto p-5">
+      <div className="flex-1 space-y-6 overflow-y-auto overscroll-contain p-5">
         <div className="grid gap-1.5">
           <Label htmlFor="edit-no">Table number</Label>
-          <Input id="edit-no" value={no} disabled={!free} onChange={(e) => setNo(e.target.value.toUpperCase())} className="h-10 rounded-xl font-semibold uppercase" aria-invalid={!!error} />
-          {error ? <p className="text-xs text-destructive">{error}</p> : !free && <p className="text-xs text-muted-foreground">The number can change once the table is free.</p>}
+          <Input
+            id="edit-no"
+            value={no}
+            disabled={!free}
+            onChange={(e) => setNo(e.target.value.toUpperCase())}
+            className="h-10 rounded-xl font-semibold uppercase"
+            aria-invalid={!!error}
+            aria-describedby={error || !free ? "edit-no-msg" : undefined}
+          />
+          {error ? (
+            <p id="edit-no-msg" className="text-xs text-[#b91c1c] dark:text-[#fca5a5]">
+              {error}
+            </p>
+          ) : (
+            !free && (
+              <p id="edit-no-msg" className="text-xs text-muted-foreground">
+                The number can change once the table is free.
+              </p>
+            )
+          )}
         </div>
 
         <div className="grid gap-2">
@@ -234,17 +295,17 @@ export function TableEditor({ table, onClose, onRenamed }: { table: LiveTable; o
         </div>
 
         <div className="grid gap-1.5">
-          <Label>Floor</Label>
-          <FloorSelect value={floor} onChange={setFloor} />
+          <Label htmlFor="edit-floor">Floor</Label>
+          <FloorSelect id="edit-floor" value={floor} onChange={setFloor} />
         </div>
 
         <p className="flex items-start gap-2 rounded-2xl bg-muted/60 p-3 text-xs text-muted-foreground">
-          <Hand className="mt-0.5 size-3.5 shrink-0" /> Drag the table on the plan to move it. It snaps to the grid.
+          <Hand className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" /> Drag the table on the plan, or nudge with arrow keys (Shift for 40px).
         </p>
       </div>
 
       <div className="flex items-center gap-2 border-t p-4">
-        <Button variant="ghost" className="rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setRemoving(true)}>
+        <Button variant="ghost" className={cn("rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive", PRESS)} onClick={() => setRemoving(true)}>
           <Trash2 /> Remove
         </Button>
         {removing && (
@@ -257,7 +318,7 @@ export function TableEditor({ table, onClose, onRenamed }: { table: LiveTable; o
             }}
           />
         )}
-        <Button className={cn(PRIMARY, "ml-auto h-10 px-5")} disabled={!dirty || !!error} onClick={save}>
+        <Button className={cn(TABLES_PRIMARY, "ml-auto h-10 px-5")} disabled={!dirty || !!error} onClick={save}>
           Save changes
         </Button>
       </div>
@@ -272,9 +333,9 @@ export function EditIntro({ area, onAddTable, onAddFloor }: { area: AreaId; onAd
   const mine = tables.filter((t) => t.area === area);
   const steps = [
     { icon: Layers, text: "Add a floor for every hall, level or terrace." },
-    { icon: Armchair, text: "Add tables and choose how many people each one seats." },
-    { icon: Hand, text: "Drag tables on the plan to match your room." },
-    { icon: MousePointerClick, text: "Click a table to change its number, seats or floor." },
+    { icon: Armchair, text: "Add tables and choose seats for each." },
+    { icon: Hand, text: "Drag tables or nudge with arrow keys (Shift for 40px)." },
+    { icon: MousePointerClick, text: "Select a table to change its number, seats or floor." },
   ];
   return (
     <div className="flex h-full flex-col gap-6 p-5">
@@ -295,18 +356,18 @@ export function EditIntro({ area, onAddTable, onAddFloor }: { area: AreaId; onAd
       <ul className="space-y-3">
         {steps.map((s) => (
           <li key={s.text} className="flex items-start gap-3 text-sm text-muted-foreground">
-            <span className="grid size-8 shrink-0 place-items-center rounded-full border border-[#f6dccb] bg-[#fff6f0] text-[#e2541b] dark:border-[#f26b2a]/25 dark:bg-[#f26b2a]/10">
-              <s.icon className="size-4" />
+            <span className="grid size-8 shrink-0 place-items-center rounded-full border border-[#f6dccb] bg-[#fff6f0] text-[#c2410c] dark:border-[#f26b2a]/25 dark:bg-[#f26b2a]/10 dark:text-[#ff8a4c]">
+              <s.icon className="size-4" aria-hidden="true" />
             </span>
             <span className="pt-1.5">{s.text}</span>
           </li>
         ))}
       </ul>
       <div className="mt-auto grid gap-2">
-        <Button className={cn(PRIMARY, "h-11")} onClick={onAddTable}>
+        <Button className={cn(TABLES_PRIMARY, "h-11")} onClick={onAddTable}>
           <Plus /> Add table
         </Button>
-        <Button variant="outline" className="h-11 rounded-full" onClick={onAddFloor}>
+        <Button variant="outline" className={cn("h-11 rounded-full", PRESS)} onClick={onAddFloor}>
           <Layers /> Add floor
         </Button>
       </div>
@@ -314,4 +375,4 @@ export function EditIntro({ area, onAddTable, onAddFloor }: { area: AreaId; onAd
   );
 }
 
-export { PRIMARY };
+export { PRIMARY, TABLES_PRIMARY };

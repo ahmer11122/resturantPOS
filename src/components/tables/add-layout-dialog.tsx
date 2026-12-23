@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Armchair, CheckCircle2, Layers, Minus, Move, Plus, Trash2 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
@@ -12,8 +12,12 @@ import { MAX_SEATS, MIN_SEATS, SEAT_PRESETS } from "@/lib/floor-layout";
 import type { AreaId } from "@/lib/pos-data";
 import { cn } from "@/lib/utils";
 import { useTables } from "./tables-store";
-import { TableIllustration } from "./floor-plan";
-import { PRIMARY } from "./layout-editor";
+import { TableIllustration, tableName } from "./floor-plan";
+import { TABLES_PRIMARY } from "./layout-editor";
+
+const EASE_OUT = [0.23, 1, 0.32, 1] as const;
+const PRESS =
+  "active:scale-[0.97] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]";
 
 export type AddMode = "tables" | "floor";
 
@@ -41,11 +45,23 @@ function SeatChoice({ value, onChange }: { value: number; onChange: (n: number) 
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
       <div className="flex h-10 items-center rounded-full border">
-        <button type="button" aria-label="Fewer seats" disabled={value <= MIN_SEATS} onClick={() => set(value - 1)} className="grid size-10 place-items-center rounded-full hover:bg-muted disabled:opacity-35">
+        <button
+          type="button"
+          aria-label="Fewer seats"
+          disabled={value <= MIN_SEATS}
+          onClick={() => set(value - 1)}
+          className="grid size-10 place-items-center rounded-full transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted active:scale-95 disabled:opacity-35"
+        >
           <Minus className="size-4" />
         </button>
         <span className="min-w-14 text-center text-sm font-semibold tabular-nums">{value} seats</span>
-        <button type="button" aria-label="More seats" disabled={value >= MAX_SEATS} onClick={() => set(value + 1)} className="grid size-10 place-items-center rounded-full hover:bg-muted disabled:opacity-35">
+        <button
+          type="button"
+          aria-label="More seats"
+          disabled={value >= MAX_SEATS}
+          onClick={() => set(value + 1)}
+          className="grid size-10 place-items-center rounded-full transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted active:scale-95 disabled:opacity-35"
+        >
           <Plus className="size-4" />
         </button>
       </div>
@@ -54,8 +70,12 @@ function SeatChoice({ value, onChange }: { value: number; onChange: (n: number) 
           <button
             key={n}
             type="button"
+            aria-pressed={value === n}
             onClick={() => set(n)}
-            className={cn("h-8 min-w-9 rounded-full border px-2.5 text-xs font-medium tabular-nums transition-colors", value === n ? "border-transparent bg-[#e8571c] text-white" : "hover:bg-muted")}
+            className={cn(
+              "h-8 min-w-9 rounded-full border px-2.5 text-xs font-medium tabular-nums transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-95",
+              value === n ? "border-transparent bg-[#ea580c] text-white" : "hover:bg-muted",
+            )}
           >
             {n}
           </button>
@@ -87,10 +107,12 @@ export function AddLayoutDialog({
   onArrange: () => void;
 }) {
   const { tables, areas, addArea, addTable, nextNumber } = useTables();
+  const reduce = useReducedMotion();
   const [mode, setMode] = useState<AddMode>(initialMode);
 
   /* ---- tables: every table has its own seats, number and preview ---- */
-  const [floor, setFloor] = useState<AreaId>(area);
+  const [chosenFloor, setFloor] = useState<AreaId>(area);
+  const floor = areas.some((a) => a.id === chosenFloor) ? chosenFloor : (areas[0]?.id ?? area);
   const [drafts, setDrafts] = useState<Draft[]>([{ id: 1, seats: 4, no: null }]);
   const [tried, setTried] = useState(false);
   const floorName = areas.find((a) => a.id === floor)?.name ?? "";
@@ -134,7 +156,7 @@ export function AddLayoutDialog({
     if (hasError) return;
     drafts.forEach((d, i) => addTable({ no: codes[i], seats: d.seats, area: floor }));
     const seatsTotal = drafts.reduce((n, d) => n + d.seats, 0);
-    toast.success(drafts.length === 1 ? `Table ${codes[0]} added` : `${drafts.length} tables added`, {
+    toast.success(drafts.length === 1 ? `${tableName(codes[0])} added` : `${drafts.length} tables added`, {
       description: drafts.length === 1 ? `${drafts[0].seats} seats · ${floorName}` : `${codes.join(", ")} · ${seatsTotal} seats · ${floorName}`,
     });
     onTablesAdded(floor, codes[0]);
@@ -184,7 +206,7 @@ export function AddLayoutDialog({
             </div>
           </div>
 
-          <div className="grid min-h-0 overflow-y-auto md:grid-cols-[minmax(0,1fr)_300px]">
+          <div className="grid min-h-0 overflow-y-auto overscroll-contain md:grid-cols-[minmax(0,1fr)_300px]">
             {/* form side */}
             <div className="space-y-6 p-6">
               {/* what to add */}
@@ -207,18 +229,19 @@ export function AddLayoutDialog({
                         setTried(false);
                       }}
                       className={cn(
-                        "relative flex items-center gap-3 rounded-2xl border p-3 text-left transition-colors",
+                        "relative flex items-center gap-3 rounded-2xl border p-3 text-left",
+                        PRESS,
                         on ? "border-[#f26b2a] bg-[#fff6f0] dark:bg-[#f26b2a]/10" : "hover:bg-muted/60",
                       )}
                     >
-                      <span className={cn("grid size-10 shrink-0 place-items-center rounded-xl", on ? "bg-[#e8571c] text-white" : "bg-muted text-muted-foreground")}>
-                        <Icon className="size-5" />
+                      <span className={cn("grid size-10 shrink-0 place-items-center rounded-xl", on ? "bg-[#ea580c] text-white" : "bg-muted text-muted-foreground")}>
+                        <Icon className="size-5" aria-hidden="true" />
                       </span>
                       <span className="min-w-0">
                         <span className="block text-sm font-semibold">{title}</span>
                         <span className="block truncate text-xs text-muted-foreground">{hint}</span>
                       </span>
-                      {on && <CheckCircle2 className="absolute top-2 right-2 size-4 text-[#e8571c]" />}
+                      {on && <CheckCircle2 className="absolute top-2 right-2 size-4 text-[#c2410c] dark:text-[#ff8a4c]" aria-hidden="true" />}
                     </button>
                   );
                 })}
@@ -226,7 +249,14 @@ export function AddLayoutDialog({
 
               <AnimatePresence mode="wait" initial={false}>
                 {mode === "tables" ? (
-                  <motion.div key="tables" initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 8 }} transition={{ duration: 0.16 }} className="space-y-6">
+                  <motion.div
+                    key="tables"
+                    initial={{ opacity: 0, x: reduce ? 0 : -8 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: reduce ? 0 : 8 }}
+                    transition={{ duration: 0.16, ease: EASE_OUT }}
+                    className="space-y-6"
+                  >
                     {/* floor */}
                     <div className="grid gap-2">
                       <Label>Floor</Label>
@@ -244,12 +274,13 @@ export function AddLayoutDialog({
                               }}
                               aria-pressed={on}
                               className={cn(
-                                "inline-flex h-9 items-center gap-2 rounded-full border px-3.5 text-sm font-medium transition-colors",
+                                "inline-flex h-9 items-center gap-2 rounded-full border px-3.5 text-sm font-medium",
+                                PRESS,
                                 on ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground",
                               )}
                             >
                               {a.name}
-                              <span className={cn("text-xs tabular-nums", on ? "text-background/70" : "text-muted-foreground/70")}>{n}</span>
+                              <span className={cn("text-xs tabular-nums", on ? "text-background/75" : "text-muted-foreground")}>{n}</span>
                             </button>
                           );
                         })}
@@ -265,11 +296,11 @@ export function AddLayoutDialog({
                           return (
                             <motion.div
                               key={d.id}
-                              layout
-                              initial={{ opacity: 0, y: 8 }}
+                              layout={!reduce}
+                              initial={{ opacity: 0, y: reduce ? 0 : 8 }}
                               animate={{ opacity: 1, y: 0 }}
-                              exit={{ opacity: 0, scale: 0.96 }}
-                              transition={{ duration: 0.18 }}
+                              exit={{ opacity: 0, scale: reduce ? 1 : 0.96 }}
+                              transition={{ duration: 0.16, ease: EASE_OUT }}
                               className="rounded-2xl border p-3.5"
                             >
                               <div className="flex items-center gap-3">
@@ -283,6 +314,7 @@ export function AddLayoutDialog({
                                     value={codes[i]}
                                     onChange={(e) => patch(d.id, { no: e.target.value.toUpperCase() })}
                                     aria-invalid={!!err}
+                                    aria-describedby={err ? `no-err-${d.id}` : undefined}
                                     className="h-9 w-24 rounded-xl font-semibold uppercase"
                                   />
                                 </div>
@@ -291,13 +323,17 @@ export function AddLayoutDialog({
                                     type="button"
                                     aria-label={`Remove table ${codes[i]}`}
                                     onClick={() => setDrafts((l) => l.filter((x) => x.id !== d.id))}
-                                    className="grid size-8 place-items-center rounded-full text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                    className={cn("grid size-8 place-items-center rounded-full text-muted-foreground hover:bg-destructive/10 hover:text-destructive", PRESS)}
                                   >
                                     <Trash2 className="size-4" />
                                   </button>
                                 )}
                               </div>
-                              {err && <p className="mt-2 text-xs text-destructive">{err}</p>}
+                              {err && (
+                                <p id={`no-err-${d.id}`} className="mt-2 text-xs text-[#b91c1c] dark:text-[#fca5a5]">
+                                  {err}
+                                </p>
+                              )}
                               <div className="mt-3">
                                 <SeatChoice value={d.seats} onChange={(n) => patch(d.id, { seats: n })} />
                               </div>
@@ -309,14 +345,24 @@ export function AddLayoutDialog({
                         type="button"
                         onClick={addDraft}
                         disabled={drafts.length >= MAX_BATCH}
-                        className="inline-flex h-11 items-center justify-center gap-1.5 rounded-2xl border border-dashed border-[#f2c3a5] text-sm font-medium text-[#c2410c] transition-colors hover:bg-[#fff3ea] disabled:opacity-40 dark:border-[#f26b2a]/40 dark:text-[#ff8a4c] dark:hover:bg-[#f26b2a]/10"
+                        className={cn(
+                          "inline-flex h-11 items-center justify-center gap-1.5 rounded-2xl border border-dashed border-[#f2c3a5] text-sm font-medium text-[#c2410c] hover:bg-[#fff3ea] disabled:opacity-40 dark:border-[#f26b2a]/40 dark:text-[#ff8a4c] dark:hover:bg-[#f26b2a]/10",
+                          PRESS,
+                        )}
                       >
                         <Plus className="size-4" /> Add another table
                       </button>
                     </div>
                   </motion.div>
                 ) : (
-                  <motion.div key="floor" initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} transition={{ duration: 0.16 }} className="space-y-6">
+                  <motion.div
+                    key="floor"
+                    initial={{ opacity: 0, x: reduce ? 0 : 8 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: reduce ? 0 : -8 }}
+                    transition={{ duration: 0.16, ease: EASE_OUT }}
+                    className="space-y-6"
+                  >
                     <div className="grid gap-2">
                       <Label htmlFor="new-floor">Floor name</Label>
                       <Input
@@ -326,9 +372,14 @@ export function AddLayoutDialog({
                         onChange={(e) => setName(e.target.value)}
                         placeholder="First floor"
                         aria-invalid={tried && !!floorError}
+                        aria-describedby={tried && floorError ? "new-floor-error" : undefined}
                         className="h-11 rounded-2xl"
                       />
-                      {tried && floorError && <p className="text-xs text-destructive">{floorError}</p>}
+                      {tried && floorError && (
+                        <p id="new-floor-error" className="text-xs text-[#b91c1c] dark:text-[#fca5a5]">
+                          {floorError}
+                        </p>
+                      )}
                     </div>
                     <div className="grid gap-2">
                       <Label>Quick picks</Label>
@@ -337,8 +388,13 @@ export function AddLayoutDialog({
                           <button
                             key={s}
                             type="button"
+                            aria-pressed={name === s}
                             onClick={() => setName(s)}
-                            className={cn("h-8 rounded-full border px-3 text-xs font-medium transition-colors", name === s ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground")}
+                            className={cn(
+                              "h-8 rounded-full border px-3 text-xs font-medium",
+                              PRESS,
+                              name === s ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                            )}
                           >
                             {s}
                           </button>
@@ -354,7 +410,11 @@ export function AddLayoutDialog({
                             type="button"
                             aria-pressed={at === o.i}
                             onClick={() => setPosition(o.i)}
-                            className={cn("h-9 rounded-full border px-3.5 text-sm font-medium transition-colors", at === o.i ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground")}
+                            className={cn(
+                              "h-9 rounded-full border px-3.5 text-sm font-medium",
+                              PRESS,
+                              at === o.i ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                            )}
                           >
                             {o.label}
                           </button>
@@ -400,12 +460,12 @@ export function AddLayoutDialog({
                   <ol className="grid gap-1.5">
                     {[...areas.slice(0, at).map((a) => ({ key: a.id, name: a.name, isNew: false })), { key: "new", name: clean || "New floor", isNew: true }, ...areas.slice(at).map((a) => ({ key: a.id, name: a.name, isNew: false }))].map((f, n) => (
                       <motion.li
-                        layout
+                        layout={!reduce}
                         key={f.key}
-                        transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                        transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 420, damping: 34 }}
                         className={cn("flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-sm", f.isNew ? "border-[#f26b2a] bg-[#fff6f0] font-semibold dark:bg-[#f26b2a]/10" : "bg-card/70 text-muted-foreground")}
                       >
-                        <span className={cn("grid size-6 place-items-center rounded-full text-xs tabular-nums", f.isNew ? "bg-[#e8571c] text-white" : "bg-muted")}>{n + 1}</span>
+                        <span className={cn("grid size-6 place-items-center rounded-full text-xs tabular-nums", f.isNew ? "bg-[#ea580c] text-white" : "bg-muted")}>{n + 1}</span>
                         <span className="min-w-0 flex-1 truncate">{f.name}</span>
                         {f.isNew && <span className="text-[11px] font-medium text-[#c2410c] dark:text-[#ff8a4c]">New</span>}
                       </motion.li>
@@ -421,21 +481,28 @@ export function AddLayoutDialog({
 
           {/* footer */}
           <div className="flex flex-col-reverse gap-2 border-t bg-muted/40 px-6 py-4 sm:flex-row sm:items-center">
-            <Button
-              type="button"
-              variant="ghost"
-              className="rounded-full text-muted-foreground sm:mr-auto"
-              onClick={() => {
-                onOpenChange(false);
-                onArrange();
-              }}
-            >
-              <Move /> Arrange tables on the plan
-            </Button>
-            <Button type="button" variant="outline" className="h-10 rounded-full px-5" onClick={() => onOpenChange(false)}>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 sm:mr-auto">
+              <Button
+                type="button"
+                variant="ghost"
+                className={cn("rounded-full text-muted-foreground", PRESS)}
+                onClick={() => {
+                  onOpenChange(false);
+                  onArrange();
+                }}
+              >
+                <Move /> Arrange tables on the plan
+              </Button>
+              <p className="hidden items-center gap-1.5 text-[12px] text-[#71717a] lg:flex dark:text-white/55">
+                <kbd className="rounded-md border border-[#e7e5e4] bg-background px-1.5 py-0.5 font-sans text-[11px] text-[#57534e] dark:border-white/10 dark:bg-white/5 dark:text-white/65">Esc</kbd> to close
+                <span className="mx-0.5">·</span>
+                <kbd className="rounded-md border border-[#e7e5e4] bg-background px-1.5 py-0.5 font-sans text-[11px] text-[#57534e] dark:border-white/10 dark:bg-white/5 dark:text-white/65">Enter</kbd> to save
+              </p>
+            </div>
+            <Button type="button" variant="outline" className={cn("h-10 rounded-full px-5", PRESS)} onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" className={cn(PRIMARY, "h-10 px-5")}>
+            <Button type="submit" className={cn(TABLES_PRIMARY, "h-10 px-5")}>
               Save
             </Button>
           </div>
