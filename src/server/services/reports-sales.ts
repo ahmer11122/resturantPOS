@@ -1,6 +1,7 @@
 import { and, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getBusinessDate } from "@/lib/business-date";
+import type { CatId } from "@/lib/expenses-data";
 import { ORDER_PAYMENT_METHODS, type OrderPaymentMethod } from "@/lib/pricing";
 import {
   bestIndex,
@@ -18,6 +19,8 @@ import type { AuthContext } from "@/server/auth/guard";
 import type { PosDb } from "@/server/db";
 import {
   branches,
+  cashDrawerMoves,
+  dishRecipes,
   expenses,
   kitchenTickets,
   menuItems,
@@ -28,6 +31,7 @@ import {
   qrOrders,
   settings,
   shifts,
+  staffMembers,
   stockItems,
 } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
@@ -38,10 +42,15 @@ import {
   buildRefundsReport,
   buildStockLevelsReport,
   buildVoidOrdersReport,
+  DAYPART_HOURS,
+  localHourKarachi,
+  matchesDaypart,
+  matchesOrderStaff,
   type LiveReportCtx,
   type ReportBucket,
   type ReportChannel,
   type ReportDateRange,
+  type ReportDaypart,
 } from "./reports-ops";
 import { buildShiftReport, getOpenShift } from "./shifts";
 
@@ -49,6 +58,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
 const TIME_ZONE = "Asia/Karachi";
 const VALID_CHANNELS = ["dine-in", "takeaway", "delivery", "foodpanda"] as const;
+const VALID_DAYPARTS = ["lunch", "afternoon", "dinner", "late"] as const;
 
 export const reportQuerySchema = z
   .object({
@@ -57,6 +67,9 @@ export const reportQuerySchema = z
     compare: z.enum(["previous", "lastYear", "none"]).optional().default("previous"),
     groupBy: z.enum(["hour", "day", "week", "month"]).optional(),
     channels: z.array(z.enum(VALID_CHANNELS)).optional().default([]),
+    staffIds: z.array(z.string().min(1)).optional().default([]),
+    categories: z.array(z.string().min(1)).optional().default([]),
+    dayparts: z.array(z.enum(VALID_DAYPARTS)).optional().default([]),
   })
   .refine((q) => !q.from || !q.to || q.from <= q.to, {
     message: "from date must not be after to date",
@@ -227,18 +240,6 @@ function fmtDateUtc(dateStr: string, opts: Intl.DateTimeFormatOptions): string {
   });
 }
 
-const HOUR_FORMATTER = new Intl.DateTimeFormat("en-CA", {
-  timeZone: TIME_ZONE,
-  hour: "2-digit",
-  hourCycle: "h23",
-});
-
-function localHourKarachi(epochMs: number): number {
-  const raw = HOUR_FORMATTER.format(new Date(epochMs));
-  const h = Number(raw);
-  return Number.isFinite(h) ? h % 24 : 0;
-}
-
 function hourLabel(h: number): string {
   const hr = ((h % 24) + 24) % 24;
   return `${hr % 12 || 12} ${hr < 12 ? "AM" : "PM"}`;
@@ -386,28 +387,152 @@ function getBranchReportConfig(db: PosDb, branchId: string) {
   };
 }
 
+interface RefundFilterOpts {
+  channels?: readonly ReportChannel[];
+  staffIds?: readonly string[];
+  dayparts?: readonly ReportDaypart[];
+}
+
+function chunkArray<T>(items: readonly T[], size = 400): T[][] {
+  if (items.length === 0) return [];
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+function filterNoteSuffix(ctx: LiveReportCtx, opts?: { refundsExcludedOnCat?: boolean; shiftWhole?: boolean }): string {
+  const parts: string[] = [];
+  if (ctx.categories && ctx.categories.length > 0) {
+    parts.push(
+      opts?.refundsExcludedOnCat
+        ? "Filtered by menu category (line-level proportional allocation; order-level refunds excluded)."
+        : "Filtered by menu category (line-level proportional allocation).",
+    );
+  }
+  if (ctx.staffIds && ctx.staffIds.length > 0) {
+    parts.push("Filtered by selected staff.");
+  }
+  if (ctx.dayparts && ctx.dayparts.length > 0) {
+    parts.push(`Filtered by daypart (${ctx.dayparts.join(", ")}).`);
+  }
+  if (
+    opts?.shiftWhole &&
+    ((ctx.categories && ctx.categories.length > 0) ||
+      (ctx.staffIds && ctx.staffIds.length > 0) ||
+      (ctx.dayparts && ctx.dayparts.length > 0))
+  ) {
+    parts.push("Drawer expected/counted/over-short reflect whole shifts and are not split by filter.");
+  }
+  return parts.length ? ` ${parts.join(" ")}` : "";
+}
+
+interface CategoryOrderScope {
+  gross: number;
+  discountShare: number;
+  ratio: number;
+}
+
+function loadCategoryOrderScope(
+  db: PosDb,
+  ctx: LiveReportCtx,
+  range: ReportDateRange,
+): Map<string, CategoryOrderScope> | null {
+  if (!ctx.categories || ctx.categories.length === 0) return null;
+
+  const conds = [
+    eq(orders.branchId, ctx.branchId),
+    eq(orders.status, "closed"),
+    gte(orders.businessDate, range.from),
+    lte(orders.businessDate, range.to),
+    inArray(menuItems.sectionId, ctx.categories),
+  ];
+  if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
+
+  const lines = db
+    .select({
+      orderId: orderLines.orderId,
+      qty: orderLines.qty,
+      voidedQty: orderLines.voidedQty,
+      unitPrice: orderLines.unitPrice,
+      orderSubtotal: orders.subtotal,
+      orderDiscount: orders.discountAmount,
+      cashierId: orders.cashierId,
+      serverId: orders.serverId,
+      closedAt: orders.closedAt,
+      openedAt: orders.openedAt,
+    })
+    .from(orderLines)
+    .innerJoin(orders, eq(orderLines.orderId, orders.id))
+    .innerJoin(menuItems, eq(orderLines.menuItemId, menuItems.id))
+    .where(and(...conds))
+    .all();
+
+  const map = new Map<string, { gross: number; orderSubtotal: number; orderDiscount: number }>();
+  for (const l of lines) {
+    if (!matchesOrderStaff(l, ctx.staffIds) || !matchesDaypart(l.closedAt ?? l.openedAt, ctx.dayparts)) {
+      continue;
+    }
+    const kept = Math.max(0, l.qty - l.voidedQty);
+    if (kept <= 0) continue;
+    const lineGross = kept * l.unitPrice;
+    const prev = map.get(l.orderId);
+    if (prev) {
+      prev.gross += lineGross;
+    } else {
+      map.set(l.orderId, {
+        gross: lineGross,
+        orderSubtotal: l.orderSubtotal,
+        orderDiscount: l.orderDiscount,
+      });
+    }
+  }
+
+  const out = new Map<string, CategoryOrderScope>();
+  for (const [orderId, v] of map.entries()) {
+    const ratio = v.orderSubtotal > 0 ? Math.min(1, v.gross / v.orderSubtotal) : 0;
+    const discountShare = Math.min(
+      v.gross,
+      Math.min(v.orderDiscount, Math.round(v.orderDiscount * ratio)),
+    );
+    out.set(orderId, { gross: v.gross, discountShare, ratio });
+  }
+  return out;
+}
+
 function loadRefundsByBusinessDate(
   db: PosDb,
   branchId: string,
   range: ReportDateRange,
   dayClosesAt: string,
+  filters?: RefundFilterOpts,
 ) {
   const windowStart = parseUtcDate(range.from) - DAY_MS;
   const windowEnd = parseUtcDate(range.to) + 2 * DAY_MS;
+  const conds = [
+    eq(orderRefunds.branchId, branchId),
+    gte(orderRefunds.createdAt, windowStart),
+    lte(orderRefunds.createdAt, windowEnd),
+  ];
+  if (filters?.channels && filters.channels.length > 0) {
+    conds.push(inArray(orders.serviceType, [...filters.channels]));
+  }
   const rows = db
     .select({
+      orderId: orderRefunds.orderId,
       amount: orderRefunds.amount,
       createdAt: orderRefunds.createdAt,
       method: orderRefunds.method,
+      actorId: orderRefunds.actorId,
+      serviceType: orders.serviceType,
+      cashierId: orders.cashierId,
+      serverId: orders.serverId,
+      voidedById: orders.voidedById,
     })
     .from(orderRefunds)
-    .where(
-      and(
-        eq(orderRefunds.branchId, branchId),
-        gte(orderRefunds.createdAt, windowStart),
-        lte(orderRefunds.createdAt, windowEnd),
-      ),
-    )
+    .innerJoin(orders, eq(orderRefunds.orderId, orders.id))
+    .where(and(...conds))
     .all();
 
   return rows
@@ -416,12 +541,19 @@ function loadRefundsByBusinessDate(
       businessDate: getBusinessDate(r.createdAt, dayClosesAt, TIME_ZONE),
       hour: localHourKarachi(r.createdAt),
     }))
-    .filter((r) => r.businessDate >= range.from && r.businessDate <= range.to);
+    .filter(
+      (r) =>
+        r.businessDate >= range.from &&
+        r.businessDate <= range.to &&
+        matchesOrderStaff(r, filters?.staffIds) &&
+        matchesDaypart(r.createdAt, filters?.dayparts),
+    );
 }
 
 /* ------------------------------------------------------------ 1. sales-summary */
 
 function buildSalesSummaryReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
   const aggregate = (range: ReportDateRange, buckets: ReportBucket[]) => {
     const conds = [
       eq(orders.branchId, ctx.branchId),
@@ -431,21 +563,38 @@ function buildSalesSummaryReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
     ];
     if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
 
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
     const closed = db
       .select({
+        id: orders.id,
         serviceType: orders.serviceType,
         subtotal: orders.subtotal,
         discountAmount: orders.discountAmount,
         guests: orders.guests,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
         businessDate: orders.businessDate,
         closedAt: orders.closedAt,
         openedAt: orders.openedAt,
       })
       .from(orders)
       .where(and(...conds))
-      .all();
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
 
-    const refundRows = loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt);
+    const refundRows = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          staffIds: ctx.staffIds,
+          dayparts: ctx.dayparts,
+        });
 
     const perBucket = buckets.map((b) => {
       let gross = 0;
@@ -460,8 +609,9 @@ function buildSalesSummaryReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
             ? o.businessDate === b.from && localHourKarachi(o.closedAt ?? o.openedAt) === Number(b.key)
             : o.businessDate >= b.from && o.businessDate <= b.to;
         if (!match) continue;
-        gross += o.subtotal;
-        discounts += o.discountAmount;
+        const scoped = catScope?.get(o.id);
+        gross += scoped ? scoped.gross : o.subtotal;
+        discounts += scoped ? scoped.discountShare : o.discountAmount;
         guests += o.guests;
         orderCount += 1;
       }
@@ -492,12 +642,15 @@ function buildSalesSummaryReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
     let totalGuests = 0;
     let totalOrders = 0;
     for (const o of closed) {
-      totalGross += o.subtotal;
-      totalDiscounts += o.discountAmount;
+      const scoped = catScope?.get(o.id);
+      const oGross = scoped ? scoped.gross : o.subtotal;
+      const oDisc = scoped ? scoped.discountShare : o.discountAmount;
+      totalGross += oGross;
+      totalDiscounts += oDisc;
       totalGuests += o.guests;
       totalOrders += 1;
       const cur = channelMap.get(o.serviceType) ?? { net: 0, orders: 0 };
-      cur.net += o.subtotal - o.discountAmount;
+      cur.net += oGross - oDisc;
       cur.orders += 1;
       channelMap.set(o.serviceType, cur);
     }
@@ -613,13 +766,14 @@ function buildSalesSummaryReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       cells: cur.totals,
       prev: prev ? prev.totals : null,
     },
-    note: "Live SQL: Net sales = gross subtotal − discounts − refunds. Voided/cancelled bills are excluded.",
+    note: `Live SQL: Net sales = gross subtotal − discounts − refunds. Voided/cancelled bills are excluded.${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories })}`,
   };
 }
 
 /* ------------------------------------------------------------ 2. payment-methods */
 
 function buildPaymentMethodsReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
   const aggregate = (range: ReportDateRange) => {
     const conds = [
       eq(orders.branchId, ctx.branchId),
@@ -629,16 +783,28 @@ function buildPaymentMethodsReport(db: PosDb, ctx: LiveReportCtx): ReportResult 
     ];
     if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
 
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
     const payRows = db
       .select({
         method: orderPayments.method,
         amount: orderPayments.amount,
         orderId: orderPayments.orderId,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
       })
       .from(orderPayments)
       .innerJoin(orders, eq(orderPayments.orderId, orders.id))
       .where(and(...conds))
-      .all();
+      .all()
+      .filter(
+        (p) =>
+          matchesOrderStaff(p, ctx.staffIds) &&
+          matchesDaypart(p.closedAt ?? p.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(p.orderId)),
+      );
 
     const byMethod = new Map<OrderPaymentMethod, { count: number; total: number }>();
     for (const m of ORDER_PAYMENT_METHODS) byMethod.set(m, { count: 0, total: 0 });
@@ -646,29 +812,40 @@ function buildPaymentMethodsReport(db: PosDb, ctx: LiveReportCtx): ReportResult 
     let totalCollected = 0;
 
     for (const p of payRows) {
+      const scoped = catScope?.get(p.orderId);
+      const amt = scoped ? Math.round(p.amount * scoped.ratio) : p.amount;
       const bucket = byMethod.get(p.method)!;
       bucket.count += 1;
-      bucket.total += p.amount;
-      totalCollected += p.amount;
+      bucket.total += amt;
+      totalCollected += amt;
       orderSet.add(p.orderId);
     }
 
+    const expConds = [
+      eq(expenses.branchId, ctx.branchId),
+      eq(expenses.status, "approved"),
+      isNull(expenses.deletedAt),
+      gte(expenses.businessDate, range.from),
+      lte(expenses.businessDate, range.to),
+    ];
+    if (ctx.staffIds && ctx.staffIds.length > 0) {
+      expConds.push(inArray(expenses.submittedById, ctx.staffIds));
+    }
     const expRows = db
-      .select({ amount: expenses.amount })
+      .select({ amount: expenses.amount, spentAt: expenses.spentAt })
       .from(expenses)
-      .where(
-        and(
-          eq(expenses.branchId, ctx.branchId),
-          eq(expenses.status, "approved"),
-          isNull(expenses.deletedAt),
-          gte(expenses.businessDate, range.from),
-          lte(expenses.businessDate, range.to),
-        ),
-      )
-      .all();
+      .where(and(...expConds))
+      .all()
+      .filter((e) => matchesDaypart(e.spentAt, ctx.dayparts));
     const totalExpenses = expRows.reduce((s, e) => s + e.amount, 0);
 
-    const refunds = loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt);
+    const refunds = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          staffIds: ctx.staffIds,
+          dayparts: ctx.dayparts,
+        });
     const totalRefunds = refunds.reduce((s, r) => s + r.amount, 0);
 
     return {
@@ -736,7 +913,7 @@ function buildPaymentMethodsReport(db: PosDb, ctx: LiveReportCtx): ReportResult 
       },
       prev: prev ? { amount: prev.totalCollected } : null,
     },
-    note: "Live SQL totals from order_payments for closed bills (includes tax, service charge, delivery, packaging, and tips).",
+    note: `Live SQL totals from order_payments for closed bills (includes tax, service charge, delivery, packaging, and tips).${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories })}`,
   };
 }
 
@@ -976,6 +1153,7 @@ function buildXReport(db: PosDb, ctx: LiveReportCtx, branchName: string): Report
 /* ------------------------------------------------------------ 5. z-report */
 
 function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
   const aggregate = (range: ReportDateRange, buckets: ReportBucket[]) => {
     const conds = [
       eq(orders.branchId, ctx.branchId),
@@ -984,6 +1162,8 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       lte(orders.businessDate, range.to),
     ];
     if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
+
+    const catScope = loadCategoryOrderScope(db, ctx, range);
 
     const closed = db
       .select({
@@ -994,22 +1174,49 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         taxAmount: orders.taxAmount,
         serviceCharge: orders.serviceCharge,
         tipAmount: orders.tipAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
       })
       .from(orders)
       .where(and(...conds))
-      .all();
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
 
     const payRows = db
       .select({
+        orderId: orderPayments.orderId,
         businessDate: orders.businessDate,
         amount: orderPayments.amount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
       })
       .from(orderPayments)
       .innerJoin(orders, eq(orderPayments.orderId, orders.id))
       .where(and(...conds))
-      .all();
+      .all()
+      .filter(
+        (p) =>
+          matchesOrderStaff(p, ctx.staffIds) &&
+          matchesDaypart(p.closedAt ?? p.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(p.orderId)),
+      );
 
-    const refundRows = loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt);
+    const refundRows = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          staffIds: ctx.staffIds,
+          dayparts: ctx.dayparts,
+        });
 
     const shiftRows = db
       .select({ id: shifts.id, businessDate: shifts.businessDate, status: shifts.status })
@@ -1036,10 +1243,18 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       let tips = 0;
       for (const o of closed) {
         if (o.businessDate < b.from || o.businessDate > b.to) continue;
-        grossMinusDisc += o.subtotal - o.discountAmount;
-        tax += o.taxAmount;
-        service += o.serviceCharge;
-        tips += o.tipAmount;
+        const scoped = catScope?.get(o.id);
+        if (scoped) {
+          grossMinusDisc += scoped.gross - scoped.discountShare;
+          tax += Math.round(o.taxAmount * scoped.ratio);
+          service += Math.round(o.serviceCharge * scoped.ratio);
+          tips += Math.round(o.tipAmount * scoped.ratio);
+        } else {
+          grossMinusDisc += o.subtotal - o.discountAmount;
+          tax += o.taxAmount;
+          service += o.serviceCharge;
+          tips += o.tipAmount;
+        }
       }
 
       let refunds = 0;
@@ -1049,7 +1264,9 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
 
       let collected = 0;
       for (const p of payRows) {
-        if (p.businessDate >= b.from && p.businessDate <= b.to) collected += p.amount;
+        if (p.businessDate < b.from || p.businessDate > b.to) continue;
+        const scoped = catScope?.get(p.orderId);
+        collected += scoped ? Math.round(p.amount * scoped.ratio) : p.amount;
       }
 
       let expected = 0;
@@ -1179,7 +1396,7 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       prev: prev ? { collected: prev.totals.collected, net: prev.totals.net } : null,
       tones: { over: (cur.totals.over < 0 ? "bad" : "good") as Tone },
     },
-    note: "Live Z-Report aggregated from closed orders, order_payments, order_refunds, and shifts in SQLite.",
+    note: `Live Z-Report aggregated from closed orders, order_payments, order_refunds, and shifts in SQLite.${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories, shiftWhole: true })}`,
   };
 }
 
@@ -1203,8 +1420,11 @@ function buildTaxSummaryReport(
     ];
     if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
 
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
     const closed = db
       .select({
+        id: orders.id,
         businessDate: orders.businessDate,
         subtotal: orders.subtotal,
         discountAmount: orders.discountAmount,
@@ -1212,10 +1432,20 @@ function buildTaxSummaryReport(
         packagingFee: orders.packagingFee,
         taxBps: orders.taxBps,
         taxAmount: orders.taxAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
       })
       .from(orders)
       .where(and(...conds))
-      .all();
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
 
     const perBucket = buckets.map((b) => {
       let invoices = 0;
@@ -1226,10 +1456,13 @@ function buildTaxSummaryReport(
       for (const o of closed) {
         if (o.businessDate < b.from || o.businessDate > b.to) continue;
         invoices += 1;
-        taxable += o.subtotal - o.discountAmount + o.serviceCharge + o.packagingFee;
-        tax += o.taxAmount;
-        if (o.taxBps >= highThreshold) high += o.taxAmount;
-        else low += o.taxAmount;
+        const scoped = catScope?.get(o.id);
+        const orderTaxable = o.subtotal - o.discountAmount + o.serviceCharge + o.packagingFee;
+        const t = scoped ? Math.round(o.taxAmount * scoped.ratio) : o.taxAmount;
+        taxable += scoped ? Math.round(orderTaxable * scoped.ratio) : orderTaxable;
+        tax += t;
+        if (o.taxBps >= highThreshold) high += t;
+        else low += t;
       }
       return { invoices, taxable, high, low, tax };
     });
@@ -1300,7 +1533,1424 @@ function buildTaxSummaryReport(
       cells: cur.totals,
       prev: prev ? prev.totals : null,
     },
-    note: `Live frozen tax figures filed under ${cfg.taxAuthority}. Cash/Bank/Account/Foodpanda (${highPctLabel}) and Card/JazzCash/Easypaisa (${lowPctLabel}) sum exactly to total tax.`,
+    note: `Live frozen tax figures filed under ${cfg.taxAuthority}. Cash/Bank/Account/Foodpanda (${highPctLabel}) and Card/JazzCash/Easypaisa (${lowPctLabel}) sum exactly to total tax.${filterNoteSuffix(ctx)}`,
+  };
+}
+
+/* ------------------------------------------------------------ 7. sales-by-hour */
+
+const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
+const WEEKDAY_LABEL = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+function buildSalesByHourReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
+  const aggregate = (range: ReportDateRange) => {
+    const conds = [
+      eq(orders.branchId, ctx.branchId),
+      eq(orders.status, "closed"),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
+    const closed = db
+      .select({
+        id: orders.id,
+        businessDate: orders.businessDate,
+        subtotal: orders.subtotal,
+        discountAmount: orders.discountAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
+      })
+      .from(orders)
+      .where(and(...conds))
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
+
+    const refundRows = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          staffIds: ctx.staffIds,
+          dayparts: ctx.dayparts,
+        });
+
+    const hours = Array.from({ length: 24 }, () => ({ orders: 0, net: 0, refunds: 0 }));
+    const weekdays = Array.from({ length: 7 }, () => ({ orders: 0, net: 0 }));
+    let totalOrders = 0;
+    let totalNet = 0;
+
+    for (const o of closed) {
+      const h = localHourKarachi(o.closedAt ?? o.openedAt);
+      const scoped = catScope?.get(o.id);
+      const val = scoped ? scoped.gross - scoped.discountShare : o.subtotal - o.discountAmount;
+      hours[h].orders += 1;
+      hours[h].net += val;
+      const dow = new Date(parseUtcDate(o.businessDate)).getUTCDay();
+      weekdays[dow].orders += 1;
+      weekdays[dow].net += val;
+      totalOrders += 1;
+      totalNet += val;
+    }
+
+    for (const r of refundRows) {
+      hours[r.hour].refunds += r.amount;
+      hours[r.hour].net -= r.amount;
+      const dow = new Date(parseUtcDate(r.businessDate)).getUTCDay();
+      weekdays[dow].net -= r.amount;
+      totalNet -= r.amount;
+    }
+
+    return { hours, weekdays, totalOrders, totalNet };
+  };
+
+  const cur = aggregate(ctx.range);
+  const prev = ctx.prevRange ? aggregate(ctx.prevRange) : null;
+
+  const activeHours: number[] = [];
+  for (let h = 0; h < 24; h++) {
+    const ch = cur.hours[h];
+    const ph = prev?.hours[h];
+    if (
+      ch.orders > 0 ||
+      ch.net !== 0 ||
+      ch.refunds > 0 ||
+      (ph && (ph.orders > 0 || ph.net !== 0 || ph.refunds > 0))
+    ) {
+      activeHours.push(h);
+    }
+  }
+
+  const bestPos = bestIndex(activeHours.map((h) => cur.hours[h].net));
+  const bestHour = bestPos >= 0 ? activeHours[bestPos] : -1;
+
+  const sumHours = (src: ReturnType<typeof aggregate>, hrs: readonly number[]) =>
+    hrs.reduce((s, h) => s + src.hours[h].net, 0);
+
+  const lunchNet = sumHours(cur, DAYPART_HOURS.lunch);
+  const dinnerNet = sumHours(cur, DAYPART_HOURS.dinner);
+  const lateNet = sumHours(cur, DAYPART_HOURS.late);
+
+  const rows: Row[] = activeHours.map((h) => {
+    const c = cur.hours[h];
+    const p = prev?.hours[h];
+    return {
+      id: String(h).padStart(2, "0"),
+      label: hourLabel(h),
+      sub: `– ${hourLabel(h + 1)}`,
+      cells: {
+        orders: c.orders,
+        avg: c.orders > 0 ? Math.round(c.net / c.orders) : 0,
+        perDay: Math.round(c.net / Math.max(1, ctx.days)),
+        net: c.net,
+      },
+      prev: p
+        ? {
+            orders: p.orders,
+            avg: p.orders > 0 ? Math.round(p.net / p.orders) : 0,
+            perDay: Math.round(p.net / Math.max(1, ctx.prevDays)),
+            net: p.net,
+          }
+        : null,
+      best: h === bestHour && activeHours.length > 1,
+    };
+  });
+
+  const dowParts = WEEKDAY_ORDER.map((d) => ({
+    label: WEEKDAY_LABEL[d],
+    ...cur.weekdays[d],
+  })).filter((d) => d.orders > 0 || d.net !== 0);
+  const dowSummary = dowParts.length
+    ? ` Day-of-week split: ${dowParts.map((d) => `${d.label} Rs ${d.net.toLocaleString("en-PK")} (${d.orders})`).join(" · ")}.`
+    : " No closed sales in this date range.";
+
+  return {
+    live: true,
+    kpis: [
+      {
+        id: "peak",
+        label: "Busiest hour",
+        value: bestHour >= 0 ? cur.hours[bestHour].net : 0,
+        fmt: "money",
+        good: "none",
+        sub:
+          bestHour >= 0
+            ? `${hourLabel(bestHour)} – ${hourLabel(bestHour + 1)} · ${cur.hours[bestHour].orders} orders`
+            : "No orders yet",
+      },
+      {
+        id: "lunch",
+        label: "Lunch · 12–3 PM",
+        value: lunchNet,
+        prev: prev ? sumHours(prev, DAYPART_HOURS.lunch) : null,
+        fmt: "money",
+      },
+      {
+        id: "dinner",
+        label: "Dinner · 6–10 PM",
+        value: dinnerNet,
+        prev: prev ? sumHours(prev, DAYPART_HOURS.dinner) : null,
+        fmt: "money",
+        sub: `late night 10 PM–4 AM: Rs ${lateNet.toLocaleString("en-PK")}`,
+      },
+      {
+        id: "oph",
+        label: "Orders / active hour",
+        value: div(cur.totalOrders, ctx.days * Math.max(1, activeHours.length)),
+        prev: prev ? div(prev.totalOrders, Math.max(1, ctx.prevDays) * Math.max(1, activeHours.length)) : null,
+        fmt: "count",
+        sub: `${activeHours.length} active hour${activeHours.length === 1 ? "" : "s"}`,
+      },
+    ],
+    chart: {
+      labels: rows.map((r) => r.label),
+      subs: rows.map((r) => r.sub ?? ""),
+      metrics: [
+        { key: "net", label: "Net sales", fmt: "money" },
+        { key: "orders", label: "Orders", fmt: "count" },
+      ],
+      cur: {
+        net: rows.map((r) => Number(r.cells.net)),
+        orders: rows.map((r) => Number(r.cells.orders)),
+      },
+      prev: prev
+        ? {
+            net: rows.map((r) => r.prev?.net ?? 0),
+            orders: rows.map((r) => r.prev?.orders ?? 0),
+          }
+        : null,
+      best: bestPos >= 0 ? bestPos : undefined,
+    },
+    firstCol: "Hour",
+    columns: [
+      { key: "orders", label: "Orders", fmt: "count" },
+      { key: "avg", label: "Avg bill", fmt: "money", optional: true },
+      { key: "perDay", label: "Per day", fmt: "money", optional: true },
+      { key: "net", label: "Net sales", fmt: "money", strong: true },
+      { key: "dNet", label: "vs before", fmt: "pct", delta: "net" },
+      { key: "share", label: "Share", fmt: "pct", share: "net" },
+    ],
+    rows,
+    total: {
+      id: "total",
+      label: "Total",
+      cells: {
+        orders: cur.totalOrders,
+        avg: cur.totalOrders > 0 ? Math.round(cur.totalNet / cur.totalOrders) : 0,
+        perDay: Math.round(cur.totalNet / Math.max(1, ctx.days)),
+        net: cur.totalNet,
+      },
+      prev: prev ? { orders: prev.totalOrders, net: prev.totalNet } : null,
+    },
+    note: `Live SQL hourly sales grouped in Asia/Karachi (00–23, active hours shown).${dowSummary}${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories })}`,
+  };
+}
+
+/* ------------------------------------------------------------ 8. sales-by-type */
+
+type SalesTypeKey = "dine-in-pos" | "dine-in-qr" | "takeaway" | "delivery" | "foodpanda";
+
+const SALES_TYPE_META: Array<{ id: SalesTypeKey; channel: ReportChannel; label: string; color: string }> = [
+  { id: "dine-in-pos", channel: "dine-in", label: "Dine-in (POS)", color: "#ea580c" },
+  { id: "dine-in-qr", channel: "dine-in", label: "Dine-in (QR)", color: "#f97316" },
+  { id: "takeaway", channel: "takeaway", label: "Takeaway", color: "#2563eb" },
+  { id: "delivery", channel: "delivery", label: "Delivery", color: "#16a34a" },
+  { id: "foodpanda", channel: "foodpanda", label: "Foodpanda", color: "#ec4899" },
+];
+
+function loadQrLinkedOrderIds(db: PosDb, branchId: string, orderIds: string[]): Set<string> {
+  const linked = new Set<string>();
+  for (const chunk of chunkArray(orderIds)) {
+    const rows = db
+      .select({ linkedOrderId: qrOrders.linkedOrderId })
+      .from(qrOrders)
+      .where(
+        and(
+          eq(qrOrders.branchId, branchId),
+          eq(qrOrders.status, "accepted"),
+          inArray(qrOrders.linkedOrderId, chunk),
+        ),
+      )
+      .all();
+    for (const r of rows) {
+      if (r.linkedOrderId) linked.add(r.linkedOrderId);
+    }
+  }
+  return linked;
+}
+
+function buildSalesByTypeReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
+  const visibleTypes =
+    ctx.channels.length > 0
+      ? SALES_TYPE_META.filter((t) => ctx.channels.includes(t.channel))
+      : SALES_TYPE_META;
+
+  const aggregate = (range: ReportDateRange) => {
+    const conds = [
+      eq(orders.branchId, ctx.branchId),
+      eq(orders.status, "closed"),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
+    const closed = db
+      .select({
+        id: orders.id,
+        serviceType: orders.serviceType,
+        subtotal: orders.subtotal,
+        discountAmount: orders.discountAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
+      })
+      .from(orders)
+      .where(and(...conds))
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
+
+    const refundRows = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          staffIds: ctx.staffIds,
+          dayparts: ctx.dayparts,
+        });
+
+    const dineInIds = [
+      ...new Set([
+        ...closed.filter((o) => o.serviceType === "dine-in").map((o) => o.id),
+        ...refundRows.filter((r) => r.serviceType === "dine-in").map((r) => r.orderId),
+      ]),
+    ];
+    const qrLinked = loadQrLinkedOrderIds(db, ctx.branchId, dineInIds);
+
+    const bucketOf = (orderId: string, serviceType: ReportChannel): SalesTypeKey => {
+      if (serviceType === "dine-in") return qrLinked.has(orderId) ? "dine-in-qr" : "dine-in-pos";
+      return serviceType;
+    };
+
+    const byType = new Map<SalesTypeKey, { orders: number; net: number; refunds: number }>();
+    for (const t of SALES_TYPE_META) byType.set(t.id, { orders: 0, net: 0, refunds: 0 });
+
+    let totalOrders = 0;
+    let totalNet = 0;
+
+    for (const o of closed) {
+      const key = bucketOf(o.id, o.serviceType);
+      const scoped = catScope?.get(o.id);
+      const net = scoped ? scoped.gross - scoped.discountShare : o.subtotal - o.discountAmount;
+      const b = byType.get(key)!;
+      b.orders += 1;
+      b.net += net;
+      totalOrders += 1;
+      totalNet += net;
+    }
+
+    for (const r of refundRows) {
+      const key = bucketOf(r.orderId, r.serviceType);
+      const b = byType.get(key)!;
+      b.refunds += r.amount;
+      b.net -= r.amount;
+      totalNet -= r.amount;
+    }
+
+    return { byType, totalOrders, totalNet };
+  };
+
+  const cur = aggregate(ctx.range);
+  const prev = ctx.prevRange ? aggregate(ctx.prevRange) : null;
+
+  const rows: Row[] = visibleTypes.map((t) => {
+    const c = cur.byType.get(t.id)!;
+    const p = prev?.byType.get(t.id);
+    return {
+      id: t.id,
+      label: t.label,
+      dot: t.color,
+      cells: {
+        orders: c.orders,
+        avg: c.orders > 0 ? Math.round(c.net / c.orders) : 0,
+        net: c.net,
+      },
+      prev: p ? { orders: p.orders, net: p.net } : null,
+    };
+  });
+
+  const bestPos = bestIndex(rows.map((r) => Number(r.cells.net)));
+
+  return {
+    live: true,
+    kpis: visibleTypes.map((t) => {
+      const c = cur.byType.get(t.id)!;
+      const p = prev?.byType.get(t.id);
+      return {
+        id: t.id,
+        label: t.label,
+        value: c.net,
+        prev: p ? p.net : null,
+        fmt: "money" as const,
+        sub: `${c.orders} order${c.orders === 1 ? "" : "s"}`,
+      };
+    }),
+    chart: {
+      labels: visibleTypes.map((t) => t.label),
+      metrics: [
+        { key: "net", label: "Net sales", fmt: "money" },
+        { key: "orders", label: "Orders", fmt: "count" },
+      ],
+      cur: {
+        net: visibleTypes.map((t) => cur.byType.get(t.id)!.net),
+        orders: visibleTypes.map((t) => cur.byType.get(t.id)!.orders),
+      },
+      prev: prev
+        ? {
+            net: visibleTypes.map((t) => prev.byType.get(t.id)!.net),
+            orders: visibleTypes.map((t) => prev.byType.get(t.id)!.orders),
+          }
+        : null,
+      best: bestPos >= 0 ? bestPos : undefined,
+    },
+    firstCol: "Order type",
+    columns: [
+      { key: "orders", label: "Orders", fmt: "count" },
+      { key: "dOrders", label: "Orders vs before", fmt: "pct", delta: "orders", optional: true },
+      { key: "avg", label: "Avg bill", fmt: "money" },
+      { key: "net", label: "Net sales", fmt: "money", strong: true },
+      { key: "dNet", label: "vs before", fmt: "pct", delta: "net" },
+      { key: "share", label: "Share", fmt: "pct", share: "net" },
+    ],
+    rows,
+    total: {
+      id: "total",
+      label: "Total",
+      cells: {
+        orders: cur.totalOrders,
+        avg: cur.totalOrders > 0 ? Math.round(cur.totalNet / cur.totalOrders) : 0,
+        net: cur.totalNet,
+      },
+      prev: prev ? { orders: prev.totalOrders, net: prev.totalNet } : null,
+    },
+    note: `Live SQL order types with channel refunds subtracted. Dine-in (QR) includes closed dine-in orders linked via qr_orders.linkedOrderId. Foodpanda sales are before Foodpanda commission.${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories })}`,
+  };
+}
+
+/* ------------------------------------------------------------ 9. cash-drawer */
+
+const MOVE_KIND_LABEL: Record<"cash_in" | "cash_out" | "no_sale", string> = {
+  cash_in: "Cash in",
+  cash_out: "Cash out",
+  no_sale: "No sale",
+};
+
+const MOVE_KIND_TONE: Record<"cash_in" | "cash_out" | "no_sale", Tone> = {
+  cash_in: "good",
+  cash_out: "warn",
+  no_sale: "info",
+};
+
+function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const shiftRows = db
+    .select()
+    .from(shifts)
+    .where(
+      and(
+        eq(shifts.branchId, ctx.branchId),
+        gte(shifts.businessDate, ctx.range.from),
+        lte(shifts.businessDate, ctx.range.to),
+      ),
+    )
+    .orderBy(desc(shifts.openedAt))
+    .all();
+
+  const staffFilterSet = ctx.staffIds && ctx.staffIds.length > 0 ? new Set(ctx.staffIds) : null;
+
+  let totalFloat = 0;
+  let totalCashSales = 0;
+  let totalCreditCash = 0;
+  let totalCashIn = 0;
+  let totalCashOut = 0;
+  let totalCashRefunds = 0;
+  let totalExpected = 0;
+  let totalCounted = 0;
+  let totalOver = 0;
+  let shortSum = 0;
+  let excessSum = 0;
+  let totalNoSale = 0;
+  let cashInEntries = 0;
+  let cashOutEntries = 0;
+  let closedCount = 0;
+  let openCount = 0;
+  let matchedShiftCount = 0;
+
+  const shiftDetailRows: Row[] = [];
+  const moveDetailRows: Row[] = [];
+
+  for (const s of shiftRows) {
+    const rep = buildShiftReport(db, ctx.branchId, s.id);
+    const filteredMoves = rep.drawerMoves.moves.filter(
+      (m) =>
+        (!staffFilterSet || staffFilterSet.has(m.actorId)) &&
+        matchesDaypart(m.createdAt, ctx.dayparts),
+    );
+    const shiftMatchesStaff =
+      !staffFilterSet ||
+      staffFilterSet.has(s.openedById) ||
+      (s.closedById !== null && staffFilterSet.has(s.closedById)) ||
+      filteredMoves.length > 0;
+    if (!shiftMatchesStaff) continue;
+
+    matchedShiftCount += 1;
+    const isOpen = rep.shift.status === "open";
+    const over = rep.variance ?? 0;
+    if (isOpen) {
+      openCount += 1;
+    } else {
+      closedCount += 1;
+      totalCounted += rep.countedCash ?? 0;
+      totalOver += over;
+      if (over < 0) shortSum += Math.abs(over);
+      else if (over > 0) excessSum += over;
+    }
+
+    totalFloat += rep.openingFloat;
+    totalCashSales += rep.paymentsByMethod.Cash.total;
+    totalCreditCash += rep.creditCollectionsByMethod.Cash.total;
+    totalCashIn += rep.drawerMoves.cashIn;
+    totalCashOut += rep.drawerMoves.cashOut;
+    totalCashRefunds += rep.refundsByMethod.Cash.total;
+    totalExpected += rep.expectedCash;
+    totalNoSale += rep.drawerMoves.noSaleCount;
+
+    const kindLabel = s.shiftKind.charAt(0).toUpperCase() + s.shiftKind.slice(1);
+    const statusLabel = isOpen ? "Open" : over < 0 ? "Short" : over > 0 ? "Over" : "Balanced";
+    const statusTone: Tone = isOpen ? "info" : over < 0 ? "bad" : over > 0 ? "warn" : "good";
+    const openTime = formatClockKarachi(s.openedAt);
+    const closeTime = isOpen ? "open" : formatClockKarachi(s.closedAt ?? s.openedAt);
+
+    shiftDetailRows.push({
+      id: `shift:${s.id}`,
+      label: fmtDateUtc(s.businessDate, { day: "numeric", month: "short" }),
+      sub: `${kindLabel} shift`,
+      cells: {
+        kind: "Shift",
+        status: statusLabel,
+        float: rep.openingFloat,
+        cashSales: rep.paymentsByMethod.Cash.total,
+        creditCash: rep.creditCollectionsByMethod.Cash.total,
+        cashIn: rep.drawerMoves.cashIn,
+        cashOut: rep.drawerMoves.cashOut,
+        cashRefunds: rep.refundsByMethod.Cash.total,
+        expected: rep.expectedCash,
+        counted: isOpen ? "" : (rep.countedCash ?? ""),
+        over: isOpen ? "" : over,
+        noSale: rep.drawerMoves.noSaleCount,
+        detail: `${openTime}–${closeTime} · ${rep.shift.openedByName ?? "Staff"}`,
+      },
+      tones: {
+        kind: "info",
+        status: statusTone,
+        over: statusTone,
+      },
+    });
+
+    for (const m of filteredMoves) {
+      if (m.kind === "cash_in") cashInEntries += 1;
+      else if (m.kind === "cash_out") cashOutEntries += 1;
+      const moveDate = getBusinessDate(m.createdAt, ctx.dayClosesAt, TIME_ZONE);
+      moveDetailRows.push({
+        id: `move:${m.id}`,
+        label: fmtDateUtc(moveDate, { day: "numeric", month: "short" }),
+        sub: `${formatClockKarachi(m.createdAt)} · ${kindLabel}`,
+        subtotal: true,
+        cells: {
+          kind: MOVE_KIND_LABEL[m.kind],
+          status: m.actorName ?? "Staff",
+          float: "",
+          cashSales: "",
+          creditCash: "",
+          cashIn: m.kind === "cash_in" ? m.amount : "",
+          cashOut: m.kind === "cash_out" ? m.amount : "",
+          cashRefunds: "",
+          expected: "",
+          counted: "",
+          over: "",
+          noSale: m.kind === "no_sale" ? 1 : "",
+          detail: m.reason || "—",
+        },
+        tones: { kind: MOVE_KIND_TONE[m.kind] },
+      });
+    }
+  }
+
+  // Fallback count for filtered moves summary when no shift filter excluded shifts
+  const rows: Row[] = [...shiftDetailRows, ...moveDetailRows];
+
+  const prevMovesConds = [
+    eq(cashDrawerMoves.branchId, ctx.branchId),
+    gte(cashDrawerMoves.createdAt, ctx.prevRange ? parseUtcDate(ctx.prevRange.from) - DAY_MS : 0),
+    lte(cashDrawerMoves.createdAt, ctx.prevRange ? parseUtcDate(ctx.prevRange.to) + 2 * DAY_MS : 0),
+  ];
+  let prevCashIn: number | null = null;
+  let prevCashOut: number | null = null;
+  let prevNoSale: number | null = null;
+  if (ctx.prevRange) {
+    if (ctx.staffIds && ctx.staffIds.length > 0) {
+      prevMovesConds.push(inArray(cashDrawerMoves.actorId, ctx.staffIds));
+    }
+    const prevMoves = db
+      .select({
+        kind: cashDrawerMoves.kind,
+        amount: cashDrawerMoves.amount,
+        createdAt: cashDrawerMoves.createdAt,
+      })
+      .from(cashDrawerMoves)
+      .where(and(...prevMovesConds))
+      .all()
+      .filter((m) => {
+        const bdate = getBusinessDate(m.createdAt, ctx.dayClosesAt, TIME_ZONE);
+        return (
+          bdate >= ctx.prevRange!.from &&
+          bdate <= ctx.prevRange!.to &&
+          matchesDaypart(m.createdAt, ctx.dayparts)
+        );
+      });
+    prevCashIn = prevMoves.filter((m) => m.kind === "cash_in").reduce((s, m) => s + m.amount, 0);
+    prevCashOut = prevMoves.filter((m) => m.kind === "cash_out").reduce((s, m) => s + m.amount, 0);
+    prevNoSale = prevMoves.filter((m) => m.kind === "no_sale").length;
+  }
+
+  return {
+    live: true,
+    kpis: [
+      {
+        id: "in",
+        label: "Cash in",
+        value: totalCashIn,
+        prev: prevCashIn,
+        fmt: "money",
+        good: "none",
+        sub: `${cashInEntries} entr${cashInEntries === 1 ? "y" : "ies"}`,
+      },
+      {
+        id: "out",
+        label: "Cash out / payouts",
+        value: totalCashOut,
+        prev: prevCashOut,
+        fmt: "money",
+        good: "down",
+        sub: `${cashOutEntries} entr${cashOutEntries === 1 ? "y" : "ies"}`,
+      },
+      {
+        id: "refunds",
+        label: "Cash refunds",
+        value: totalCashRefunds,
+        fmt: "money",
+        good: "down",
+        sub: `${matchedShiftCount} shift${matchedShiftCount === 1 ? "" : "s"}${openCount ? ` · ${openCount} open` : ""}`,
+      },
+      {
+        id: "short",
+        label: "Over / short",
+        value: totalOver,
+        fmt: "money",
+        good: "none",
+        sub: closedCount
+          ? `short Rs ${shortSum.toLocaleString("en-PK")} · over Rs ${excessSum.toLocaleString("en-PK")}`
+          : "no closed shifts yet",
+      },
+      {
+        id: "nosale",
+        label: "No-sale openings",
+        value: totalNoSale,
+        prev: prevNoSale,
+        fmt: "count",
+        good: "down",
+        sub: "drawer opened without a bill",
+      },
+    ],
+    firstCol: "When",
+    columns: [
+      { key: "kind", label: "Entry", fmt: "text", left: true },
+      { key: "status", label: "Status / By", fmt: "text", left: true },
+      { key: "float", label: "Float", fmt: "money", muted: true, optional: true },
+      { key: "cashSales", label: "Cash sales", fmt: "money", optional: true },
+      { key: "creditCash", label: "Credit cash", fmt: "money", optional: true },
+      { key: "cashIn", label: "Cash in", fmt: "money", optional: true },
+      { key: "cashOut", label: "Cash out", fmt: "money", minus: true, optional: true },
+      { key: "cashRefunds", label: "Cash refunds", fmt: "money", minus: true, optional: true },
+      { key: "expected", label: "Expected", fmt: "money", strong: true },
+      { key: "counted", label: "Counted", fmt: "money", optional: true },
+      { key: "over", label: "Over / short", fmt: "money" },
+      { key: "noSale", label: "No-sale", fmt: "count", optional: true },
+      { key: "detail", label: "Details / Reason", fmt: "text", left: true },
+    ],
+    rows,
+    total: matchedShiftCount
+      ? {
+          id: "total",
+          label: `${matchedShiftCount} shift${matchedShiftCount === 1 ? "" : "s"}`,
+          cells: {
+            kind: "",
+            status: `${moveDetailRows.length} move${moveDetailRows.length === 1 ? "" : "s"}`,
+            float: totalFloat,
+            cashSales: totalCashSales,
+            creditCash: totalCreditCash,
+            cashIn: totalCashIn,
+            cashOut: totalCashOut,
+            cashRefunds: totalCashRefunds,
+            expected: totalExpected,
+            counted: closedCount ? totalCounted : "",
+            over: closedCount ? totalOver : "",
+            noSale: totalNoSale,
+            detail: "",
+          },
+          tones: closedCount ? { over: totalOver < 0 ? "bad" : totalOver > 0 ? "warn" : "good" } : undefined,
+        }
+      : undefined,
+    note: `Expected = float + cash sales + cash credit collections + cash in − cash out − cash refunds. Drawer-move detail rows are listed under shifts and excluded from the shift total to prevent double-counting. Open shifts show blank counted cash until closed.${filterNoteSuffix(ctx, { shiftWhole: true })}`,
+  };
+}
+
+/* ------------------------------------------------------------ 10. staff-sales */
+
+const ROLE_LABEL: Record<string, string> = {
+  manager: "Manager",
+  cashier: "Cashier",
+  waiter: "Waiter",
+  host: "Host",
+  "kitchen-lead": "Kitchen lead",
+  kitchen: "Kitchen",
+  rider: "Rider",
+};
+
+function buildStaffSalesReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
+  const staffFilterSet = ctx.staffIds && ctx.staffIds.length > 0 ? new Set(ctx.staffIds) : null;
+
+  const ownerOfOrder = (o: {
+    serviceType: ReportChannel;
+    cashierId: string | null;
+    serverId: string | null;
+  }): string => {
+    const picked = o.serviceType === "dine-in" ? (o.serverId ?? o.cashierId) : (o.cashierId ?? o.serverId);
+    return picked ?? "unassigned";
+  };
+
+  const aggregate = (range: ReportDateRange) => {
+    const conds = [
+      eq(orders.branchId, ctx.branchId),
+      eq(orders.status, "closed"),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
+    const closed = db
+      .select({
+        id: orders.id,
+        serviceType: orders.serviceType,
+        subtotal: orders.subtotal,
+        discountAmount: orders.discountAmount,
+        tipAmount: orders.tipAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
+      })
+      .from(orders)
+      .where(and(...conds))
+      .all()
+      .filter(
+        (o) =>
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
+
+    const voidConds = [
+      eq(orders.branchId, ctx.branchId),
+      inArray(orders.status, ["voided", "cancelled"]),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) voidConds.push(inArray(orders.serviceType, ctx.channels));
+
+    const voidRows = db
+      .select({
+        subtotal: orders.subtotal,
+        total: orders.total,
+        voidedById: orders.voidedById,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        updatedAt: orders.updatedAt,
+      })
+      .from(orders)
+      .where(and(...voidConds))
+      .all()
+      .filter((o) => matchesDaypart(o.closedAt ?? o.updatedAt, ctx.dayparts));
+
+    const refundRows = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          dayparts: ctx.dayparts,
+        });
+
+    const map = new Map<
+      string,
+      {
+        orders: number;
+        net: number;
+        discounts: number;
+        voidCount: number;
+        voidValue: number;
+        refundCount: number;
+        refundAmount: number;
+        tips: number;
+      }
+    >();
+    const ensure = (id: string) => {
+      let row = map.get(id);
+      if (!row) {
+        row = {
+          orders: 0,
+          net: 0,
+          discounts: 0,
+          voidCount: 0,
+          voidValue: 0,
+          refundCount: 0,
+          refundAmount: 0,
+          tips: 0,
+        };
+        map.set(id, row);
+      }
+      return row;
+    };
+
+    for (const o of closed) {
+      const ownerId = ownerOfOrder(o);
+      if (staffFilterSet && !staffFilterSet.has(ownerId)) continue;
+      const scoped = catScope?.get(o.id);
+      const oGross = scoped ? scoped.gross : o.subtotal;
+      const oDisc = scoped ? scoped.discountShare : o.discountAmount;
+      const oTip = scoped ? Math.round(o.tipAmount * scoped.ratio) : o.tipAmount;
+      const entry = ensure(ownerId);
+      entry.orders += 1;
+      entry.net += oGross - oDisc;
+      entry.discounts += oDisc;
+      entry.tips += oTip;
+    }
+
+    for (const v of voidRows) {
+      const actorId = v.voidedById ?? v.cashierId ?? v.serverId ?? "unassigned";
+      if (staffFilterSet && !staffFilterSet.has(actorId)) continue;
+      const entry = ensure(actorId);
+      entry.voidCount += 1;
+      entry.voidValue += v.total > 0 ? v.total : v.subtotal;
+    }
+
+    for (const r of refundRows) {
+      const actorId = r.actorId || "unassigned";
+      if (staffFilterSet && !staffFilterSet.has(actorId)) continue;
+      const entry = ensure(actorId);
+      entry.refundCount += 1;
+      entry.refundAmount += r.amount;
+    }
+
+    return map;
+  };
+
+  const curMap = aggregate(ctx.range);
+  const prevMap = ctx.prevRange ? aggregate(ctx.prevRange) : null;
+
+  const staffIdsToLoad = [...curMap.keys()].filter((id) => id !== "unassigned");
+  const staffById = new Map<string, { name: string; role: string }>();
+  for (const chunk of chunkArray(staffIdsToLoad)) {
+    const members = db
+      .select({ id: staffMembers.id, name: staffMembers.name, role: staffMembers.role })
+      .from(staffMembers)
+      .where(inArray(staffMembers.id, chunk))
+      .all();
+    for (const m of members) staffById.set(m.id, { name: m.name, role: m.role });
+  }
+
+  const rows: Row[] = [...curMap.entries()]
+    .map(([id, v]) => {
+      const info = id === "unassigned" ? null : staffById.get(id);
+      const roleText = info ? (ROLE_LABEL[info.role] ?? info.role) : "Unassigned";
+      const prev = prevMap?.get(id);
+      return {
+        id,
+        label: info?.name ?? (id === "unassigned" ? "Unassigned" : "Former staff"),
+        sub: roleText,
+        cells: {
+          role: roleText,
+          orders: v.orders,
+          avg: v.orders > 0 ? Math.round(v.net / v.orders) : 0,
+          net: v.net,
+          discounts: v.discounts,
+          voidCount: v.voidCount,
+          voidValue: v.voidValue,
+          refundCount: v.refundCount,
+          refundAmount: v.refundAmount,
+          tips: v.tips,
+        },
+        prev: prevMap ? { net: prev?.net ?? 0, orders: prev?.orders ?? 0 } : null,
+        tones: {
+          ...(v.voidCount > 0 ? { voidCount: "warn" as Tone } : {}),
+          ...(v.refundCount > 0 ? { refundCount: "warn" as Tone } : {}),
+        },
+      };
+    })
+    .sort((a, b) => Number(b.cells.net) - Number(a.cells.net) || Number(b.cells.voidCount) - Number(a.cells.voidCount));
+
+  let totalOrders = 0;
+  let totalNet = 0;
+  let totalDiscounts = 0;
+  let totalVoidCount = 0;
+  let totalVoidValue = 0;
+  let totalRefundCount = 0;
+  let totalRefundAmount = 0;
+  let totalTips = 0;
+  for (const v of curMap.values()) {
+    totalOrders += v.orders;
+    totalNet += v.net;
+    totalDiscounts += v.discounts;
+    totalVoidCount += v.voidCount;
+    totalVoidValue += v.voidValue;
+    totalRefundCount += v.refundCount;
+    totalRefundAmount += v.refundAmount;
+    totalTips += v.tips;
+  }
+  const prevTotalNet = prevMap ? [...prevMap.values()].reduce((s, v) => s + v.net, 0) : null;
+  const topSeller = rows[0];
+
+  return {
+    live: true,
+    kpis: [
+      { id: "net", label: "Net sales (pre-refund)", value: totalNet, prev: prevTotalNet, fmt: "money", metric: "net" },
+      {
+        id: "top",
+        label: "Top seller",
+        value: Number(topSeller?.cells.net ?? 0),
+        fmt: "money",
+        good: "none",
+        sub: topSeller ? `${topSeller.label} · ${topSeller.cells.role}` : "No sales yet",
+      },
+      {
+        id: "disc",
+        label: "Discounts given",
+        value: totalDiscounts,
+        fmt: "money",
+        good: "down",
+        sub: `${(div(totalDiscounts, Math.max(1, totalNet + totalDiscounts)) * 100).toFixed(1)}% of gross`,
+      },
+      {
+        id: "voids",
+        label: "Voids",
+        value: totalVoidCount,
+        fmt: "count",
+        good: "down",
+        sub: `Rs ${totalVoidValue.toLocaleString("en-PK")} value`,
+      },
+      {
+        id: "refunds",
+        label: "Refunds",
+        value: totalRefundCount,
+        fmt: "count",
+        good: "down",
+        sub: `Rs ${totalRefundAmount.toLocaleString("en-PK")} refunded`,
+      },
+    ],
+    chart: {
+      labels: rows.slice(0, 12).map((r) => r.label.split(" ")[0]),
+      metrics: [
+        { key: "net", label: "Net sales", fmt: "money" },
+        { key: "orders", label: "Bills", fmt: "count" },
+      ],
+      cur: {
+        net: rows.slice(0, 12).map((r) => Number(r.cells.net)),
+        orders: rows.slice(0, 12).map((r) => Number(r.cells.orders)),
+      },
+      prev: prevMap
+        ? {
+            net: rows.slice(0, 12).map((r) => r.prev?.net ?? 0),
+            orders: rows.slice(0, 12).map((r) => r.prev?.orders ?? 0),
+          }
+        : null,
+      best: rows.length ? 0 : undefined,
+    },
+    firstCol: "Staff member",
+    columns: [
+      { key: "role", label: "Role", fmt: "text", left: true, optional: true },
+      { key: "orders", label: "Bills", fmt: "count" },
+      { key: "avg", label: "Avg bill", fmt: "money", optional: true },
+      { key: "net", label: "Net sales", fmt: "money", strong: true },
+      { key: "discounts", label: "Discounts", fmt: "money", minus: true, muted: true },
+      { key: "voidCount", label: "Voids", fmt: "count" },
+      { key: "voidValue", label: "Void value", fmt: "money", optional: true },
+      { key: "refundCount", label: "Refunds", fmt: "count" },
+      { key: "refundAmount", label: "Refunded", fmt: "money", optional: true },
+      { key: "tips", label: "Tips", fmt: "money", optional: true },
+      { key: "dNet", label: "vs before", fmt: "pct", delta: "net" },
+    ],
+    rows,
+    total: rows.length
+      ? {
+          id: "total",
+          label: `${rows.length} staff`,
+          cells: {
+            role: "",
+            orders: totalOrders,
+            avg: totalOrders > 0 ? Math.round(totalNet / totalOrders) : 0,
+            net: totalNet,
+            discounts: totalDiscounts,
+            voidCount: totalVoidCount,
+            voidValue: totalVoidValue,
+            refundCount: totalRefundCount,
+            refundAmount: totalRefundAmount,
+            tips: totalTips,
+          },
+          prev: prevTotalNet !== null ? { net: prevTotalNet } : null,
+        }
+      : undefined,
+    note: `Dine-in bills count for the waiter (serverId); takeaway, delivery and Foodpanda count for the cashier (cashierId). Net sales = subtotal − discounts rung up by that staff member; voids (by voidedById) and refunds (by actorId) sit beside performance. Rider attribution only applies via the Delivery report (not duplicated here).${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories })}`,
+  };
+}
+
+/* ------------------------------------------------------------ 11. pnl */
+
+const PNL_EXPENSE_CAT_LABEL: Record<CatId, string> = {
+  ing: "Ingredients",
+  bev: "Beverages",
+  sal: "Salaries & wages",
+  rent: "Rent",
+  util: "Electricity & water",
+  fuel: "Gas & fuel",
+  pack: "Packaging",
+  rep: "Repairs",
+  cln: "Cleaning",
+  mkt: "Marketing",
+  del: "Delivery",
+  oth: "Other",
+};
+
+const PNL_PURCHASE_CATS: ReadonlySet<CatId> = new Set<CatId>(["ing", "bev", "pack"]);
+
+function buildPnlReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
+  const hasCategories = Boolean(ctx.categories && ctx.categories.length > 0);
+  const categorySet = hasCategories ? new Set(ctx.categories!) : null;
+
+  const aggregate = (range: ReportDateRange) => {
+    const conds = [
+      eq(orders.branchId, ctx.branchId),
+      eq(orders.status, "closed"),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) conds.push(inArray(orders.serviceType, ctx.channels));
+    const catScope = loadCategoryOrderScope(db, ctx, range);
+
+    const closed = db
+      .select({
+        id: orders.id,
+        subtotal: orders.subtotal,
+        discountAmount: orders.discountAmount,
+        serviceCharge: orders.serviceCharge,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
+      })
+      .from(orders)
+      .where(and(...conds))
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts) &&
+          (!catScope || catScope.has(o.id)),
+      );
+
+    let grossSales = 0;
+    let discounts = 0;
+    let serviceCharge = 0;
+    for (const o of closed) {
+      const scoped = catScope?.get(o.id);
+      if (scoped) {
+        grossSales += scoped.gross;
+        discounts += scoped.discountShare;
+        serviceCharge += Math.round(o.serviceCharge * scoped.ratio);
+      } else {
+        grossSales += o.subtotal;
+        discounts += o.discountAmount;
+        serviceCharge += o.serviceCharge;
+      }
+    }
+
+    const refundRows = hasCategories
+      ? []
+      : loadRefundsByBusinessDate(db, ctx.branchId, range, ctx.dayClosesAt, {
+          channels: ctx.channels,
+          staffIds: ctx.staffIds,
+          dayparts: ctx.dayparts,
+        });
+    const refunds = refundRows.reduce((s, r) => s + r.amount, 0);
+    const netSales = grossSales - discounts - refunds;
+    const totalRevenue = netSales + serviceCharge;
+
+    // Sold order lines for recipe-based COGS
+    const lineRows = db
+      .select({
+        orderId: orderLines.orderId,
+        menuItemId: orderLines.menuItemId,
+        variantId: orderLines.variantId,
+        name: orderLines.name,
+        qty: orderLines.qty,
+        voidedQty: orderLines.voidedQty,
+        unitCost: orderLines.unitCost,
+        menuItemCostPrice: menuItems.costPrice,
+        sectionId: menuItems.sectionId,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
+      })
+      .from(orderLines)
+      .innerJoin(orders, eq(orderLines.orderId, orders.id))
+      .leftJoin(menuItems, eq(orderLines.menuItemId, menuItems.id))
+      .where(and(...conds))
+      .all()
+      .filter((l) => {
+        if (!matchesOrderStaff(l, ctx.staffIds) || !matchesDaypart(l.closedAt ?? l.openedAt, ctx.dayparts)) {
+          return false;
+        }
+        if (categorySet && (!l.sectionId || !categorySet.has(l.sectionId))) {
+          return false;
+        }
+        return l.qty - l.voidedQty > 0;
+      });
+
+    const menuIds = [...new Set(lineRows.flatMap((l) => (l.menuItemId ? [l.menuItemId] : [])))];
+    const recipesByMenu = new Map<
+      string,
+      Array<{ variantId: string | null; stockSku: string; qtyBasePerUnit: number }>
+    >();
+    const neededSkus = new Set<string>();
+    for (const chunk of chunkArray(menuIds)) {
+      const recs = db
+        .select({
+          menuItemId: dishRecipes.menuItemId,
+          variantId: dishRecipes.variantId,
+          stockSku: dishRecipes.stockSku,
+          qtyBasePerUnit: dishRecipes.qtyBasePerUnit,
+        })
+        .from(dishRecipes)
+        .where(inArray(dishRecipes.menuItemId, chunk))
+        .all();
+      for (const r of recs) {
+        neededSkus.add(r.stockSku);
+        const list = recipesByMenu.get(r.menuItemId);
+        if (list) list.push(r);
+        else recipesByMenu.set(r.menuItemId, [r]);
+      }
+    }
+
+    const stockBySku = new Map<string, { unitCost: number; baseScale: number }>();
+    for (const chunk of chunkArray([...neededSkus])) {
+      const items = db
+        .select({
+          sku: stockItems.sku,
+          unitCost: stockItems.unitCost,
+          baseScale: stockItems.baseScale,
+        })
+        .from(stockItems)
+        .where(and(eq(stockItems.branchId, ctx.branchId), inArray(stockItems.sku, chunk)))
+        .all();
+      for (const it of items) {
+        stockBySku.set(it.sku, { unitCost: it.unitCost, baseScale: it.baseScale });
+      }
+    }
+
+    let cogsFloat = 0;
+    const missingRecipeDishes = new Set<string>();
+    const soldDishes = new Set<string>();
+
+    for (const l of lineRows) {
+      const kept = Math.max(0, l.qty - l.voidedQty);
+      if (kept <= 0) continue;
+      const dishKey = l.menuItemId ?? `custom:${l.name}`;
+      soldDishes.add(dishKey);
+
+      const candidates = l.menuItemId ? (recipesByMenu.get(l.menuItemId) ?? []) : [];
+      const variantSpecific = l.variantId
+        ? candidates.filter((r) => r.variantId === l.variantId)
+        : [];
+      const activeRecipes =
+        variantSpecific.length > 0 ? variantSpecific : candidates.filter((r) => r.variantId === null);
+
+      let resolvedCount = 0;
+      let recipeUnitCost = 0;
+      for (const r of activeRecipes) {
+        const stock = stockBySku.get(r.stockSku);
+        if (!stock || stock.baseScale <= 0) continue;
+        resolvedCount += 1;
+        recipeUnitCost += (r.qtyBasePerUnit / stock.baseScale) * stock.unitCost;
+      }
+
+      if (resolvedCount > 0) {
+        cogsFloat += kept * recipeUnitCost;
+      } else {
+        missingRecipeDishes.add(dishKey);
+        const fallbackUnitCost = l.unitCost > 0 ? l.unitCost : (l.menuItemCostPrice ?? 0);
+        cogsFloat += kept * fallbackUnitCost;
+      }
+    }
+
+    const cogs = Math.round(cogsFloat);
+    const grossProfit = totalRevenue - cogs;
+
+    // Approved expenses: separate OpEx from ing/bev/pack purchases (never double-count!)
+    const expConds = [
+      eq(expenses.branchId, ctx.branchId),
+      eq(expenses.status, "approved"),
+      isNull(expenses.deletedAt),
+      gte(expenses.businessDate, range.from),
+      lte(expenses.businessDate, range.to),
+    ];
+    if (ctx.staffIds && ctx.staffIds.length > 0) {
+      expConds.push(inArray(expenses.submittedById, ctx.staffIds));
+    }
+    const expRows = db
+      .select({
+        category: expenses.category,
+        amount: expenses.amount,
+        spentAt: expenses.spentAt,
+      })
+      .from(expenses)
+      .where(and(...expConds))
+      .all()
+      .filter((e) => matchesDaypart(e.spentAt, ctx.dayparts));
+
+    const opexByCat = new Map<CatId, number>();
+    let totalOpex = 0;
+    let purchaseTotal = 0;
+    const purchaseByCat = new Map<CatId, number>();
+    for (const e of expRows) {
+      if (PNL_PURCHASE_CATS.has(e.category)) {
+        purchaseTotal += e.amount;
+        purchaseByCat.set(e.category, (purchaseByCat.get(e.category) ?? 0) + e.amount);
+      } else {
+        totalOpex += e.amount;
+        opexByCat.set(e.category, (opexByCat.get(e.category) ?? 0) + e.amount);
+      }
+    }
+
+    const netProfit = grossProfit - totalOpex;
+
+    return {
+      grossSales,
+      discounts,
+      refunds,
+      netSales,
+      serviceCharge,
+      totalRevenue,
+      cogs,
+      grossProfit,
+      opexByCat,
+      totalOpex,
+      purchaseTotal,
+      purchaseByCat,
+      netProfit,
+      missingRecipeCount: missingRecipeDishes.size,
+      soldDishCount: soldDishes.size,
+    };
+  };
+
+  const cur = aggregate(ctx.range);
+  const prev = ctx.prevRange ? aggregate(ctx.prevRange) : null;
+
+  const cogsSub =
+    cur.missingRecipeCount > 0
+      ? `Recipe-based estimate · ${cur.missingRecipeCount} sold ${cur.missingRecipeCount === 1 ? "dish has" : "dishes have"} no recipe`
+      : cur.soldDishCount > 0
+        ? "Recipe cost of sold order lines"
+        : "No sold dishes in period";
+
+  const opexCats = [
+    ...new Set([...cur.opexByCat.keys(), ...(prev ? prev.opexByCat.keys() : [])]),
+  ].sort((a, b) => (cur.opexByCat.get(b) ?? 0) - (cur.opexByCat.get(a) ?? 0));
+
+  const pctOfRev = (v: number) => div(v, cur.totalRevenue) * 100;
+
+  const rows: Row[] = [
+    {
+      id: "net",
+      label: "Net sales (ex-tax)",
+      sub:
+        cur.discounts > 0 || cur.refunds > 0
+          ? `Gross Rs ${cur.grossSales.toLocaleString("en-PK")} − Disc Rs ${cur.discounts.toLocaleString("en-PK")} − Refunds Rs ${cur.refunds.toLocaleString("en-PK")}`
+          : "Gross subtotal ex-tax",
+      cells: { amount: cur.netSales, pct: pctOfRev(cur.netSales) },
+      prev: prev ? { amount: prev.netSales } : null,
+    },
+    {
+      id: "service",
+      label: "Service charge",
+      cells: { amount: cur.serviceCharge, pct: pctOfRev(cur.serviceCharge) },
+      prev: prev ? { amount: prev.serviceCharge } : null,
+    },
+    {
+      id: "revenue",
+      label: "Total revenue",
+      best: true,
+      subtotal: true,
+      cells: { amount: cur.totalRevenue, pct: cur.totalRevenue ? 100 : 0 },
+      prev: prev ? { amount: prev.totalRevenue } : null,
+    },
+    {
+      id: "cogs",
+      label: "COGS (cost of goods sold)",
+      sub: cogsSub,
+      cells: { amount: -cur.cogs, pct: -pctOfRev(cur.cogs) },
+      prev: prev ? { amount: -prev.cogs } : null,
+      tones: cur.missingRecipeCount > 0 ? { amount: "warn" } : undefined,
+    },
+    {
+      id: "gross",
+      label: "Gross profit",
+      best: true,
+      subtotal: true,
+      cells: { amount: cur.grossProfit, pct: pctOfRev(cur.grossProfit) },
+      prev: prev ? { amount: prev.grossProfit } : null,
+      tones: {
+        amount: cur.grossProfit >= 0 ? "good" : "bad",
+        pct: cur.grossProfit >= 0 ? "good" : "bad",
+      },
+    },
+    ...opexCats.map<Row>((cat) => {
+      const amt = cur.opexByCat.get(cat) ?? 0;
+      const pAmt = prev?.opexByCat.get(cat) ?? 0;
+      return {
+        id: `opex:${cat}`,
+        label: PNL_EXPENSE_CAT_LABEL[cat] ?? cat,
+        sub: "Operating expense (approved)",
+        cells: { amount: -amt, pct: -pctOfRev(amt) },
+        prev: prev ? { amount: -pAmt } : null,
+      };
+    }),
+    {
+      id: "opex",
+      label: "Operating expenses",
+      best: true,
+      subtotal: true,
+      cells: { amount: -cur.totalOpex, pct: -pctOfRev(cur.totalOpex) },
+      prev: prev ? { amount: -prev.totalOpex } : null,
+    },
+    {
+      id: "profit",
+      label: "Net profit",
+      sub: "before income tax",
+      best: true,
+      subtotal: true,
+      cells: { amount: cur.netProfit, pct: pctOfRev(cur.netProfit) },
+      prev: prev ? { amount: prev.netProfit } : null,
+      tones: {
+        amount: cur.netProfit >= 0 ? "good" : "bad",
+        pct: cur.netProfit >= 0 ? "good" : "bad",
+      },
+    },
+  ];
+
+  const prevPurchaseTotal = prev?.purchaseTotal ?? 0;
+  if (cur.purchaseTotal > 0 || prevPurchaseTotal > 0) {
+    const parts = (["ing", "bev", "pack"] as const)
+      .filter((k) => (cur.purchaseByCat.get(k) ?? 0) > 0)
+      .map((k) => `${PNL_EXPENSE_CAT_LABEL[k]} Rs ${(cur.purchaseByCat.get(k) ?? 0).toLocaleString("en-PK")}`);
+    rows.push({
+      id: "memo-purchases",
+      label: "Stock purchases (memo · excluded)",
+      sub: `${parts.length ? `${parts.join(" · ")} — ` : ""}Excluded from operating expenses to avoid double-counting with COGS`,
+      subtotal: true,
+      cells: { amount: cur.purchaseTotal, pct: pctOfRev(cur.purchaseTotal) },
+      prev: prev ? { amount: prev.purchaseTotal } : null,
+      tones: { amount: "info" },
+    });
+  }
+
+  return {
+    live: true,
+    kpis: [
+      { id: "revenue", label: "Revenue (ex-tax)", value: cur.totalRevenue, prev: prev?.totalRevenue ?? null, fmt: "money" },
+      {
+        id: "cogs",
+        label: "COGS",
+        value: cur.cogs,
+        prev: prev?.cogs ?? null,
+        fmt: "money",
+        good: "down",
+        sub: cogsSub,
+      },
+      {
+        id: "gross",
+        label: "Gross profit",
+        value: cur.grossProfit,
+        prev: prev?.grossProfit ?? null,
+        fmt: "money",
+        sub: `${pctOfRev(cur.grossProfit).toFixed(1)}% margin`,
+      },
+      {
+        id: "opex",
+        label: "Operating expenses",
+        value: cur.totalOpex,
+        prev: prev?.totalOpex ?? null,
+        fmt: "money",
+        good: "down",
+        sub: `${pctOfRev(cur.totalOpex).toFixed(1)}% of revenue`,
+      },
+      {
+        id: "profit",
+        label: "Net profit",
+        value: cur.netProfit,
+        prev: prev?.netProfit ?? null,
+        fmt: "money",
+        sub: `${pctOfRev(cur.netProfit).toFixed(1)}% net margin`,
+      },
+    ],
+    chart: {
+      labels: ["Revenue", "COGS", "Gross profit", "OpEx", "Net profit"],
+      metrics: [{ key: "amount", label: "Rs", fmt: "money" }],
+      cur: { amount: [cur.totalRevenue, cur.cogs, cur.grossProfit, cur.totalOpex, cur.netProfit] },
+      prev: prev
+        ? { amount: [prev.totalRevenue, prev.cogs, prev.grossProfit, prev.totalOpex, prev.netProfit] }
+        : null,
+    },
+    firstCol: "Line",
+    columns: [
+      { key: "amount", label: "Amount", fmt: "money", strong: true },
+      { key: "pct", label: "% of revenue", fmt: "pct" },
+      { key: "dAmt", label: "vs before", fmt: "pct", delta: "amount" },
+    ],
+    rows,
+    note: `Net profit = Net sales (ex-tax) + Service charge − COGS − Approved operating expenses. Sales tax and tips are excluded from revenue. COGS uses dish_recipes × stock_items.unitCost/baseScale when recipes exist, falling back to order_lines.unitCost / menu_items.costPrice.${cur.purchaseTotal > 0 ? ` Approved ing/bev/pack purchases (Rs ${cur.purchaseTotal.toLocaleString("en-PK")}) are shown as memo only so stock is never double-counted.` : ""}${filterNoteSuffix(ctx, { refundsExcludedOnCat: hasCategories })}`,
   };
 }
 
@@ -1322,7 +2972,7 @@ export function runLiveReport(
   const todayBusinessDate = getBusinessDate(Date.now(), cfg.dayClosesAt, TIME_ZONE);
   const range = resolveDateRange(opts.query.from, opts.query.to, todayBusinessDate);
   const prevRange = resolvePrevRange(range, opts.query.compare);
-  const allowHour = opts.reportId === "sales-summary";
+  const allowHour = opts.reportId === "sales-summary" || opts.reportId === "sales-by-hour";
   const groupBy = chooseGroupBy(range, opts.query.groupBy, allowHour);
   const buckets = buildBuckets(range, groupBy);
   const prevBuckets = prevRange ? buildBuckets(prevRange, groupBy) : [];
@@ -1335,6 +2985,9 @@ export function runLiveReport(
     prevRange,
     groupBy,
     channels: opts.query.channels,
+    staffIds: opts.query.staffIds,
+    categories: opts.query.categories,
+    dayparts: opts.query.dayparts,
     days: dayCountStr(range.from, range.to),
     prevDays: prevRange ? dayCountStr(prevRange.from, prevRange.to) : 0,
     buckets,
@@ -1345,6 +2998,12 @@ export function runLiveReport(
   switch (opts.reportId) {
     case "sales-summary":
       result = buildSalesSummaryReport(db, ctx);
+      break;
+    case "sales-by-hour":
+      result = buildSalesByHourReport(db, ctx);
+      break;
+    case "sales-by-type":
+      result = buildSalesByTypeReport(db, ctx);
       break;
     case "payment-methods":
       result = buildPaymentMethodsReport(db, ctx);
@@ -1357,6 +3016,9 @@ export function runLiveReport(
       break;
     case "z-report":
       result = buildZReport(db, ctx);
+      break;
+    case "cash-drawer":
+      result = buildCashDrawerReport(db, ctx);
       break;
     case "tax-summary":
       result = buildTaxSummaryReport(db, ctx, cfg);
@@ -1376,9 +3038,16 @@ export function runLiveReport(
     case "consumption":
       result = buildConsumptionReport(db, ctx);
       break;
+    case "staff-sales":
+      result = buildStaffSalesReport(db, ctx);
+      break;
     case "expenses":
       result = buildExpensesReport(db, ctx);
       break;
+    case "pnl":
+      result = buildPnlReport(db, ctx);
+      break;
+    // TODO(wave3-merge): import buildItemSalesReport, buildCategorySalesReport, buildTopSlowReport from ./reports-menu
     default:
       throw new ApiError(501, "NOT_CONNECTED", `Report "${opts.reportId}" is not yet connected to live data`);
   }
