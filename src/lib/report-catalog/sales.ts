@@ -1,4 +1,4 @@
-import { CHANNELS, HOUR_COUNT, hourLabel, BRANCH_META, TERMINALS, type Channel, type Totals } from "../reports-data";
+import { CHANNELS, HOUR_COUNT, hourLabel, type Totals } from "../reports-data";
 import { ALL_GROUPS, bestIndex, div, gross, overTime, periodName, sumBy, type Fmt, type ReportDef, type Row } from "../report-core";
 
 const itemCost = (t: Totals) => sumBy([...t.items.values()], (x) => x.cost);
@@ -231,62 +231,6 @@ export const SALES: ReportDef[] = [
         rows,
         total: { id: "total", label: "Total", cells: { orders: t.orders, avg: div(t.net, t.orders), net: t.net }, prev: b ? { orders: b.orders, net: b.net } : null },
         note: "Foodpanda sales are shown before Foodpanda takes its commission.",
-      };
-    },
-  },
-  {
-    id: "branch-terminal",
-    title: "Branch, counter & terminal",
-    category: "sales",
-    description: "Sales for every branch, counter and till or tablet that rang them up.",
-    build(ctx) {
-      const t = ctx.cur, b = ctx.before;
-      const of = (tt: Totals, term: (typeof TERMINALS)[number]) => {
-        let net = 0, orders = 0;
-        for (const [ch, share] of Object.entries(term.takes) as [Channel, number][]) {
-          net += tt.branch[term.branch].chNet[ch] * share;
-          orders += tt.branch[term.branch].chOrders[ch] * share;
-        }
-        return { net, orders };
-      };
-      const terms = TERMINALS.filter((x) => ctx.filter.branches.includes(x.branch));
-      const rows: Row[] = terms.map((term) => {
-        const c = of(t, term), p = b ? of(b, term) : null;
-        return { id: term.id, label: term.label, sub: `${BRANCH_META[term.branch].name} · ${term.counter}`, cells: { branch: BRANCH_META[term.branch].name, counter: term.counter, orders: c.orders, avg: div(c.net, c.orders), net: c.net }, prev: p ? { net: p.net, orders: p.orders } : null };
-      });
-      const br = ctx.filter.branches.map((k) => ({ k, net: t.branch[k].net }));
-      const topB = [...br].sort((a, z) => z.net - a.net)[0];
-      const topT = [...rows].sort((a, z) => Number(z.cells.net) - Number(a.cells.net))[0];
-      const floor = sumBy(rows.filter((r) => r.cells.counter === "Floor"), (r) => Number(r.cells.net));
-      return {
-        kpis: [
-          { id: "net", label: ctx.filter.branches.length > 1 ? "All branches" : BRANCH_META[ctx.filter.branches[0]].name, value: t.net, prev: b?.net, fmt: "money" },
-          { id: "topb", label: "Top branch", value: topB?.net ?? 0, fmt: "money", good: "none", sub: topB ? `${BRANCH_META[topB.k].name} · ${(div(topB.net, t.net) * 100).toFixed(0)}% of sales` : "—" },
-          { id: "topt", label: "Busiest till", value: Number(topT?.cells.net ?? 0), fmt: "money", good: "none", sub: topT ? `${topT.label} · ${topT.sub}` : "—" },
-          { id: "floor", label: "Rung up on the floor", value: div(floor, t.net) * 100, fmt: "pct", good: "none", sub: "waiter tablets, not the counter" },
-        ],
-        chart: {
-          labels: rows.map((r) => `${String(r.cells.branch).split(" ")[0]} ${r.label.split(" · ")[0]}`),
-          metrics: [
-            { key: "net", label: "Net sales", fmt: "money" },
-            { key: "orders", label: "Orders", fmt: "count" },
-          ],
-          cur: { net: rows.map((r) => Number(r.cells.net)), orders: rows.map((r) => Number(r.cells.orders)) },
-          prev: b ? { net: rows.map((r) => r.prev?.net ?? 0), orders: rows.map((r) => r.prev?.orders ?? 0) } : null,
-        },
-        firstCol: "Terminal",
-        columns: [
-          { key: "branch", label: "Branch", fmt: "text", left: true, optional: true },
-          { key: "counter", label: "Counter", fmt: "text", left: true },
-          { key: "orders", label: "Orders", fmt: "count" },
-          { key: "avg", label: "Avg bill", fmt: "money", optional: true },
-          { key: "net", label: "Net sales", fmt: "money", strong: true },
-          { key: "dNet", label: "vs before", fmt: "pct", delta: "net" },
-          { key: "share", label: "Share", fmt: "pct", share: "net" },
-        ],
-        rows,
-        total: { id: "total", label: "Total", cells: { branch: "", counter: "", orders: t.orders, avg: div(t.net, t.orders), net: t.net }, prev: b ? { net: b.net, orders: b.orders } : null },
-        note: "Each bill counts for the till or tablet that closed it. Foodpanda orders arrive on the branch's Foodpanda tablet.",
       };
     },
   },

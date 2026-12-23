@@ -171,10 +171,10 @@ afterEach(() => {
   }
 });
 
-describe("SLICE-11 Live SQL Reports (41 IDs preserved, 12 live), RBAC & Slim Overview", () => {
-  it("1. Preserves all 41 report IDs and matches exact rupee totals on sales-summary, payment-methods, tax-summary, z-report, and shift-report", async () => {
-    expect(REPORTS.length).toBe(41);
-    expect(LIVE_REPORT_IDS.size).toBe(12);
+describe("SLICE-11 Live SQL Reports (40 IDs preserved, 20 live), RBAC & Slim Overview", () => {
+  it("1. Preserves all 40 report IDs and matches exact rupee totals on sales-summary, payment-methods, tax-summary, z-report, and shift-report", async () => {
+    expect(REPORTS.length).toBe(40);
+    expect(LIVE_REPORT_IDS.size).toBe(20);
 
     const managerCookie = await loginAs("S-02", "1234");
     const today = getBusinessDate(Date.now(), "04:00", "Asia/Karachi");
@@ -468,10 +468,10 @@ describe("SLICE-11 Live SQL Reports (41 IDs preserved, 12 live), RBAC & Slim Ove
     ).toBe(403);
   });
 
-  it("4. Returns 501 NOT_CONNECTED (never fake data) for unconnected report IDs and 404 for unknown IDs", async () => {
+  it("4. Returns 501 NOT_CONNECTED (never fake data) for unconnected report IDs and 404 for removed/unknown IDs", async () => {
     const managerCookie = await loginAs("S-02", "1234");
 
-    for (const id of ["pnl", "item-sales", "staff-sales", "kpi-dashboard", "top-customers"]) {
+    for (const id of ["kpi-dashboard", "top-customers", "deal-sales", "modifiers", "attendance"]) {
       const res = await queryReport(managerCookie, id);
       expect(res.status).toBe(501);
       const json = (await res.json()) as { ok: false; error: { code: string } };
@@ -485,11 +485,13 @@ describe("SLICE-11 Live SQL Reports (41 IDs preserved, 12 live), RBAC & Slim Ove
       expect(expRes.status).toBe(501);
     }
 
-    const unknownRes = await queryReport(managerCookie, "does-not-exist");
-    expect(unknownRes.status).toBe(404);
-    expect(((await unknownRes.json()) as { error: { code: string } }).error.code).toBe(
-      "REPORT_NOT_FOUND",
-    );
+    for (const id of ["branch-terminal", "does-not-exist"]) {
+      const unknownRes = await queryReport(managerCookie, id);
+      expect(unknownRes.status).toBe(404);
+      expect(((await unknownRes.json()) as { error: { code: string } }).error.code).toBe(
+        "REPORT_NOT_FOUND",
+      );
+    }
   });
 
   it("5. Returns live Overview SQL metrics and valid XLSX / CSV exports", async () => {

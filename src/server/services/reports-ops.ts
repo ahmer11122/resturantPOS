@@ -24,6 +24,15 @@ import {
 
 export type ReportChannel = "dine-in" | "takeaway" | "delivery" | "foodpanda";
 
+export type ReportDaypart = "lunch" | "afternoon" | "dinner" | "late";
+
+export const DAYPART_HOURS: Record<ReportDaypart, readonly number[]> = {
+  lunch: [12, 13, 14],
+  afternoon: [15, 16, 17],
+  dinner: [18, 19, 20, 21],
+  late: [22, 23, 0, 1, 2, 3],
+};
+
 export interface ReportDateRange {
   from: string;
   to: string;
@@ -45,6 +54,9 @@ export interface LiveReportCtx {
   prevRange: ReportDateRange | null;
   groupBy: Exclude<GroupBy, "bill">;
   channels: ReportChannel[];
+  staffIds?: string[];
+  categories?: string[];
+  dayparts?: ReportDaypart[];
   days: number;
   prevDays: number;
   buckets: ReportBucket[];
@@ -53,6 +65,39 @@ export interface LiveReportCtx {
 
 const DAY_MS = 86_400_000;
 const TIME_ZONE = "Asia/Karachi";
+
+const HOUR_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: TIME_ZONE,
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+export function localHourKarachi(tsMs: number): number {
+  const raw = HOUR_FORMATTER.format(new Date(tsMs));
+  const h = Number(raw);
+  return Number.isFinite(h) ? h % 24 : 0;
+}
+
+export function matchesDaypart(
+  tsMs: number,
+  dayparts?: readonly ReportDaypart[],
+): boolean {
+  if (!dayparts || dayparts.length === 0) return true;
+  const h = localHourKarachi(tsMs);
+  return dayparts.some((dp) => DAYPART_HOURS[dp].includes(h));
+}
+
+export function matchesOrderStaff(
+  order: { cashierId: string | null; serverId: string | null; voidedById?: string | null },
+  staffIds?: readonly string[],
+): boolean {
+  if (!staffIds || staffIds.length === 0) return true;
+  return Boolean(
+    (order.cashierId && staffIds.includes(order.cashierId)) ||
+      (order.serverId && staffIds.includes(order.serverId)) ||
+      (order.voidedById && staffIds.includes(order.voidedById)),
+  );
+}
 
 const EXPENSE_CAT_LABEL: Record<CatId, string> = {
   ing: "Ingredients",
@@ -118,6 +163,8 @@ function loadNetSalesForRange(
   range: ReportDateRange,
   dayClosesAt: string,
   channels: ReportChannel[],
+  staffIds?: readonly string[],
+  dayparts?: readonly ReportDaypart[],
 ): number {
   const conds = [
     eq(orders.branchId, branchId),
@@ -129,29 +176,55 @@ function loadNetSalesForRange(
     conds.push(inArray(orders.serviceType, channels));
   }
   const closed = db
-    .select({ subtotal: orders.subtotal, discountAmount: orders.discountAmount })
+    .select({
+      subtotal: orders.subtotal,
+      discountAmount: orders.discountAmount,
+      cashierId: orders.cashierId,
+      serverId: orders.serverId,
+      closedAt: orders.closedAt,
+      openedAt: orders.openedAt,
+    })
     .from(orders)
     .where(and(...conds))
-    .all();
+    .all()
+    .filter(
+      (o) =>
+        matchesOrderStaff(o, staffIds) &&
+        matchesDaypart(o.closedAt ?? o.openedAt, dayparts),
+    );
 
   const windowStart = parseUtcDate(range.from) - DAY_MS;
   const windowEnd = parseUtcDate(range.to) + 2 * DAY_MS;
+  const refundConds = [
+    eq(orderRefunds.branchId, branchId),
+    gte(orderRefunds.createdAt, windowStart),
+    lte(orderRefunds.createdAt, windowEnd),
+  ];
+  if (channels.length > 0) {
+    refundConds.push(inArray(orders.serviceType, channels));
+  }
   const refundRows = db
-    .select({ amount: orderRefunds.amount, createdAt: orderRefunds.createdAt })
+    .select({
+      amount: orderRefunds.amount,
+      createdAt: orderRefunds.createdAt,
+      cashierId: orders.cashierId,
+      serverId: orders.serverId,
+      voidedById: orders.voidedById,
+    })
     .from(orderRefunds)
-    .where(
-      and(
-        eq(orderRefunds.branchId, branchId),
-        gte(orderRefunds.createdAt, windowStart),
-        lte(orderRefunds.createdAt, windowEnd),
-      ),
-    )
+    .innerJoin(orders, eq(orderRefunds.orderId, orders.id))
+    .where(and(...refundConds))
     .all();
 
   let refundTotal = 0;
   for (const r of refundRows) {
     const bdate = getBusinessDate(r.createdAt, dayClosesAt, TIME_ZONE);
-    if (bdate >= range.from && bdate <= range.to) {
+    if (
+      bdate >= range.from &&
+      bdate <= range.to &&
+      matchesOrderStaff(r, staffIds) &&
+      matchesDaypart(r.createdAt, dayparts)
+    ) {
       refundTotal += r.amount;
     }
   }
@@ -205,7 +278,12 @@ export function buildDiscountsCompsReport(db: PosDb, ctx: LiveReportCtx): Report
     .from(orders)
     .where(and(...conds))
     .orderBy(desc(orders.closedAt))
-    .all();
+    .all()
+    .filter(
+      (o) =>
+        matchesOrderStaff(o, ctx.staffIds) &&
+        matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts),
+    );
 
   const discounted = closedRows.filter((o) => o.discountAmount > 0);
   const gross = closedRows.reduce((s, o) => s + o.subtotal, 0);
@@ -220,10 +298,21 @@ export function buildDiscountsCompsReport(db: PosDb, ctx: LiveReportCtx): Report
     ];
     if (ctx.channels.length > 0) pConds.push(inArray(orders.serviceType, ctx.channels));
     const prevRows = db
-      .select({ discountAmount: orders.discountAmount })
+      .select({
+        discountAmount: orders.discountAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
+      })
       .from(orders)
       .where(and(...pConds))
-      .all();
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts),
+      );
     prevDisc = prevRows.reduce((s, o) => s + o.discountAmount, 0);
   }
 
@@ -384,7 +473,12 @@ export function buildVoidOrdersReport(db: PosDb, ctx: LiveReportCtx): ReportResu
     .from(orders)
     .where(and(...conds))
     .orderBy(desc(orders.updatedAt))
-    .all();
+    .all()
+    .filter(
+      (o) =>
+        matchesOrderStaff(o, ctx.staffIds) &&
+        matchesDaypart(o.closedAt ?? o.updatedAt, ctx.dayparts),
+    );
 
   let prevValue: number | null = null;
   let prevCount: number | null = null;
@@ -397,26 +491,50 @@ export function buildVoidOrdersReport(db: PosDb, ctx: LiveReportCtx): ReportResu
     ];
     if (ctx.channels.length > 0) pConds.push(inArray(orders.serviceType, ctx.channels));
     const prevRows = db
-      .select({ subtotal: orders.subtotal, total: orders.total })
+      .select({
+        subtotal: orders.subtotal,
+        total: orders.total,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        voidedById: orders.voidedById,
+        closedAt: orders.closedAt,
+        updatedAt: orders.updatedAt,
+      })
       .from(orders)
       .where(and(...pConds))
-      .all();
+      .all()
+      .filter(
+        (o) =>
+          matchesOrderStaff(o, ctx.staffIds) &&
+          matchesDaypart(o.closedAt ?? o.updatedAt, ctx.dayparts),
+      );
     prevValue = prevRows.reduce((s, o) => s + (o.total > 0 ? o.total : o.subtotal), 0);
     prevCount = prevRows.length;
   }
 
+  const closedConds = [
+    eq(orders.branchId, ctx.branchId),
+    eq(orders.status, "closed"),
+    gte(orders.businessDate, ctx.range.from),
+    lte(orders.businessDate, ctx.range.to),
+  ];
+  if (ctx.channels.length > 0) closedConds.push(inArray(orders.serviceType, ctx.channels));
   const closedCount = db
-    .select({ id: orders.id })
+    .select({
+      id: orders.id,
+      cashierId: orders.cashierId,
+      serverId: orders.serverId,
+      closedAt: orders.closedAt,
+      openedAt: orders.openedAt,
+    })
     .from(orders)
-    .where(
-      and(
-        eq(orders.branchId, ctx.branchId),
-        eq(orders.status, "closed"),
-        gte(orders.businessDate, ctx.range.from),
-        lte(orders.businessDate, ctx.range.to),
-      ),
-    )
-    .all().length;
+    .where(and(...closedConds))
+    .all()
+    .filter(
+      (o) =>
+        matchesOrderStaff(o, ctx.staffIds) &&
+        matchesDaypart(o.closedAt ?? o.openedAt, ctx.dayparts),
+    ).length;
 
   const orderIds = voidRows.map((o) => o.id);
   const auditRows =
@@ -531,51 +649,85 @@ export function buildRefundsReport(db: PosDb, ctx: LiveReportCtx): ReportResult 
     const windowStart = parseUtcDate(range.from) - DAY_MS;
     const windowEnd = parseUtcDate(range.to) + 2 * DAY_MS;
 
+    const refundConds = [
+      eq(orderRefunds.branchId, ctx.branchId),
+      gte(orderRefunds.createdAt, windowStart),
+      lte(orderRefunds.createdAt, windowEnd),
+    ];
+    if (ctx.channels.length > 0) refundConds.push(inArray(orders.serviceType, ctx.channels));
+
     const refundRows = db
-      .select({ amount: orderRefunds.amount, createdAt: orderRefunds.createdAt })
+      .select({
+        amount: orderRefunds.amount,
+        createdAt: orderRefunds.createdAt,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        voidedById: orders.voidedById,
+      })
       .from(orderRefunds)
-      .where(
-        and(
-          eq(orderRefunds.branchId, ctx.branchId),
-          gte(orderRefunds.createdAt, windowStart),
-          lte(orderRefunds.createdAt, windowEnd),
-        ),
-      )
-      .all();
+      .innerJoin(orders, eq(orderRefunds.orderId, orders.id))
+      .where(and(...refundConds))
+      .all()
+      .filter(
+        (r) =>
+          matchesOrderStaff(r, ctx.staffIds) &&
+          matchesDaypart(r.createdAt, ctx.dayparts),
+      );
+
+    const voidConds = [
+      eq(orders.branchId, ctx.branchId),
+      inArray(orders.status, ["voided", "cancelled"]),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) voidConds.push(inArray(orders.serviceType, ctx.channels));
 
     const voidRows = db
       .select({
         businessDate: orders.businessDate,
         subtotal: orders.subtotal,
         total: orders.total,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        voidedById: orders.voidedById,
+        closedAt: orders.closedAt,
+        updatedAt: orders.updatedAt,
       })
       .from(orders)
-      .where(
-        and(
-          eq(orders.branchId, ctx.branchId),
-          inArray(orders.status, ["voided", "cancelled"]),
-          gte(orders.businessDate, range.from),
-          lte(orders.businessDate, range.to),
-        ),
-      )
-      .all();
+      .where(and(...voidConds))
+      .all()
+      .filter(
+        (v) =>
+          matchesOrderStaff(v, ctx.staffIds) &&
+          matchesDaypart(v.closedAt ?? v.updatedAt, ctx.dayparts),
+      );
+
+    const closedConds = [
+      eq(orders.branchId, ctx.branchId),
+      eq(orders.status, "closed"),
+      gte(orders.businessDate, range.from),
+      lte(orders.businessDate, range.to),
+    ];
+    if (ctx.channels.length > 0) closedConds.push(inArray(orders.serviceType, ctx.channels));
 
     const closedRows = db
       .select({
         businessDate: orders.businessDate,
         subtotal: orders.subtotal,
         discountAmount: orders.discountAmount,
+        cashierId: orders.cashierId,
+        serverId: orders.serverId,
+        closedAt: orders.closedAt,
+        openedAt: orders.openedAt,
       })
       .from(orders)
-      .where(
-        and(
-          eq(orders.branchId, ctx.branchId),
-          eq(orders.status, "closed"),
-          gte(orders.businessDate, range.from),
-          lte(orders.businessDate, range.to),
-        ),
-      )
-      .all();
+      .where(and(...closedConds))
+      .all()
+      .filter(
+        (c) =>
+          matchesOrderStaff(c, ctx.staffIds) &&
+          matchesDaypart(c.closedAt ?? c.openedAt, ctx.dayparts),
+      );
 
     const perBucket = buckets.map((b) => {
       let refunds = 0;
@@ -893,9 +1045,25 @@ export function buildConsumptionReport(db: PosDb, ctx: LiveReportCtx): ReportRes
 
   const curMap = aggregateRange(ctx.range);
   const prevMap = ctx.prevRange ? aggregateRange(ctx.prevRange) : null;
-  const curNet = loadNetSalesForRange(db, ctx.branchId, ctx.range, ctx.dayClosesAt, ctx.channels);
+  const curNet = loadNetSalesForRange(
+    db,
+    ctx.branchId,
+    ctx.range,
+    ctx.dayClosesAt,
+    ctx.channels,
+    ctx.staffIds,
+    ctx.dayparts,
+  );
   const prevNet = ctx.prevRange
-    ? loadNetSalesForRange(db, ctx.branchId, ctx.prevRange, ctx.dayClosesAt, ctx.channels)
+    ? loadNetSalesForRange(
+        db,
+        ctx.branchId,
+        ctx.prevRange,
+        ctx.dayClosesAt,
+        ctx.channels,
+        ctx.staffIds,
+        ctx.dayparts,
+      )
     : null;
 
   const rows: Row[] = [...curMap.entries()]
@@ -978,22 +1146,27 @@ export function buildConsumptionReport(db: PosDb, ctx: LiveReportCtx): ReportRes
 
 export function buildExpensesReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
   const aggregateExpenses = (range: ReportDateRange) => {
+    const expConds = [
+      eq(expenses.branchId, ctx.branchId),
+      eq(expenses.status, "approved"),
+      isNull(expenses.deletedAt),
+      gte(expenses.businessDate, range.from),
+      lte(expenses.businessDate, range.to),
+    ];
+    if (ctx.staffIds && ctx.staffIds.length > 0) {
+      expConds.push(inArray(expenses.submittedById, ctx.staffIds));
+    }
+
     const expRows = db
       .select({
         category: expenses.category,
         amount: expenses.amount,
+        spentAt: expenses.spentAt,
       })
       .from(expenses)
-      .where(
-        and(
-          eq(expenses.branchId, ctx.branchId),
-          eq(expenses.status, "approved"),
-          isNull(expenses.deletedAt),
-          gte(expenses.businessDate, range.from),
-          lte(expenses.businessDate, range.to),
-        ),
-      )
-      .all();
+      .where(and(...expConds))
+      .all()
+      .filter((e) => matchesDaypart(e.spentAt, ctx.dayparts));
 
     const byCat = new Map<CatId, { amount: number; count: number }>();
     let total = 0;
@@ -1012,9 +1185,25 @@ export function buildExpensesReport(db: PosDb, ctx: LiveReportCtx): ReportResult
 
   const cur = aggregateExpenses(ctx.range);
   const prev = ctx.prevRange ? aggregateExpenses(ctx.prevRange) : null;
-  const curNet = loadNetSalesForRange(db, ctx.branchId, ctx.range, ctx.dayClosesAt, ctx.channels);
+  const curNet = loadNetSalesForRange(
+    db,
+    ctx.branchId,
+    ctx.range,
+    ctx.dayClosesAt,
+    ctx.channels,
+    ctx.staffIds,
+    ctx.dayparts,
+  );
   const prevNet = ctx.prevRange
-    ? loadNetSalesForRange(db, ctx.branchId, ctx.prevRange, ctx.dayClosesAt, ctx.channels)
+    ? loadNetSalesForRange(
+        db,
+        ctx.branchId,
+        ctx.prevRange,
+        ctx.dayClosesAt,
+        ctx.channels,
+        ctx.staffIds,
+        ctx.dayparts,
+      )
     : null;
 
   const rows: Row[] = [...cur.byCat.entries()]

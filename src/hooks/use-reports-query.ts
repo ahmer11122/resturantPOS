@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { apiGet } from "@/lib/api-client";
-import type { Compare, GroupBy, ReportResult } from "@/lib/report-core";
+import type { Compare, GroupBy, ReportDaypart, ReportResult } from "@/lib/report-core";
 import { canAccessOverview, canAccessReport, LIVE_REPORT_IDS } from "@/lib/report-defs";
 import { useSession } from "@/lib/session";
 
@@ -97,6 +97,9 @@ export interface LiveReportQueryInput {
   compare: Compare;
   groupBy?: GroupBy;
   channels?: string[];
+  staffIds?: string[];
+  categories?: string[];
+  dayparts?: ReportDaypart[];
 }
 
 function buildReportSearchParams(input: Omit<LiveReportQueryInput, "reportId">): string {
@@ -106,6 +109,9 @@ function buildReportSearchParams(input: Omit<LiveReportQueryInput, "reportId">):
   if (input.compare) sp.set("compare", input.compare);
   if (input.groupBy && input.groupBy !== "bill") sp.set("groupBy", input.groupBy);
   if (input.channels && input.channels.length > 0) sp.set("channels", input.channels.join(","));
+  if (input.staffIds && input.staffIds.length > 0) sp.set("staffIds", input.staffIds.join(","));
+  if (input.categories && input.categories.length > 0) sp.set("categories", input.categories.join(","));
+  if (input.dayparts && input.dayparts.length > 0) sp.set("dayparts", input.dayparts.join(","));
   return sp.toString();
 }
 
@@ -128,6 +134,9 @@ export function useLiveReport(input: LiveReportQueryInput) {
   const isLive = LIVE_REPORT_IDS.has(input.reportId);
   const permitted = canAccessReport(session?.perms, input.reportId);
   const channelsKey = input.channels?.slice().sort().join(",") ?? "";
+  const staffIdsKey = input.staffIds?.slice().sort().join(",") ?? "";
+  const categoriesKey = input.categories?.slice().sort().join(",") ?? "";
+  const daypartsKey = input.dayparts?.slice().sort().join(",") ?? "";
   const enabled = Boolean(
     session &&
       !session.locked &&
@@ -148,6 +157,9 @@ export function useLiveReport(input: LiveReportQueryInput) {
       input.compare,
       input.groupBy ?? "",
       channelsKey,
+      staffIdsKey,
+      categoriesKey,
+      daypartsKey,
     ],
     queryFn: () => {
       const qs = buildReportSearchParams(input);
