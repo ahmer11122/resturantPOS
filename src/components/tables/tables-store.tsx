@@ -3,16 +3,20 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api-client";
-import { tabTotal } from "@/lib/bills-data";
-import { clampSpot, findSpot } from "@/lib/floor-layout";
+import { OPEN_TABS } from "@/lib/bills-data";
+import { canvasHeightFor, clampSpot, findSpot } from "@/lib/floor-layout";
 import { loadCachedTablesSnapshot, saveCachedTablesSnapshot } from "@/lib/offline/db";
-import { areas as seedAreas, tables as seed, type Area, type AreaId, type DiningTable, type TableStatus } from "@/lib/pos-data";
+import { FLOOR_H, areas as seedAreas, tables as seed, type Area, type AreaId, type DiningTable, type TableStatus } from "@/lib/pos-data";
+import { priceOrder } from "@/lib/pricing";
 import { useSession } from "@/lib/session";
+import { DEFAULT_SETTINGS } from "@/lib/settings";
 import { toast } from "@/lib/toast";
 
 export interface StoredTable extends Omit<DiningTable, "mins"> {
   /** DB primary key when backed by SQLite */
   id?: string;
+  /** whether the table currently has an active order on the server */
+  hasActiveOrder?: boolean;
   /** the party paid before eating: still seated, nothing left to collect */
   prepaid?: boolean;
   /** epoch ms when the party sat down */
@@ -71,6 +75,12 @@ interface TablesState {
   tables: LiveTable[];
   /** floors / dining areas, in display order */
   areas: Area[];
+  /** true on initial authenticated load before cache or server responds */
+  isLoading: boolean;
+  /** true if initial authenticated load failed before cache or server responded */
+  isError: boolean;
+  /** re-fetch floor plan data from the server */
+  refetch: () => void;
   /** `index` is where the floor goes in the tab order (default: last) */
   addArea: (name: string, index?: number) => AreaId;
   renameArea: (id: AreaId, name: string) => void;
@@ -83,13 +93,18 @@ interface TablesState {
   editTable: (no: string, t: TableDraft) => void;
   /** drag a table to a new spot on its floor */
   placeTable: (no: string, cx: number, cy: number) => void;
+  /** reposition multiple tables on a floor in one save; returns previous coordinates for undo */
+  arrangeTables: (
+    area: AreaId,
+    placements: Array<{ no: string; cx: number; cy: number }>,
+  ) => Array<{ no: string; cx: number; cy: number }>;
   /** returns the removed table so the delete can be undone */
   removeTable: (no: string) => StoredTable | undefined;
   restoreTable: (t: StoredTable) => void;
   /** next free number for a floor, e.g. "T13" */
   nextNumber: (area: AreaId) => string;
   byNo: (no: string) => LiveTable | undefined;
-  seat: (no: string, guests: number, server?: string) => void;
+  seat: (no: string, guests: number, server?: string, serverId?: string | null) => void;
   /** POS sent a dine-in order — seat the table if nobody is there yet */
   occupyFromOrder: (no: string, guests: number, server?: string) => void;
   reserve: (no: string, r: NonNullable<DiningTable["reservation"]>) => void;
@@ -111,7 +126,9 @@ const TICK_MS = 15_000;
 
 const INITIAL_FALLBACK: StoredTable[] = seed.map(({ mins, ...t }) => ({
   ...t,
-  bill: tabTotal(t.no) ?? t.bill,
+  bill: OPEN_TABS[t.no]
+    ? priceOrder(OPEN_TABS[t.no].lines, "dine-in", 0, { s: DEFAULT_SETTINGS }).total
+    : t.bill,
   seatedAt: mins !== undefined ? Date.now() - mins * 60_000 : undefined,
 }));
 
@@ -126,6 +143,7 @@ function mapServerTables(data: ServerFloorResponse): { areas: Area[]; tables: St
       cx: t.cx,
       cy: t.cy,
       status: t.status,
+      hasActiveOrder: Boolean(t.activeOrderId),
       guests: t.guests ?? undefined,
       bill: t.activeOrderTotal ?? undefined,
       server: t.assignedServerName ?? undefined,
@@ -149,30 +167,41 @@ export function TablesProvider({ children }: { children: ReactNode }) {
     staleTime: 15_000,
   });
 
-  const [localAreas, setLocalAreas] = useState<Area[]>(seedAreas);
-  const [localTables, setLocalTables] = useState<StoredTable[]>(INITIAL_FALLBACK);
+  const { refetch: queryRefetch } = query;
+  const [localState, setLocalState] = useState<{
+    areas: Area[];
+    tables: StoredTable[];
+    hydrated: boolean;
+  }>(() => {
+    if (query.data) {
+      const mapped = mapServerTables(query.data);
+      return { areas: mapped.areas, tables: mapped.tables, hydrated: true };
+    }
+    return { areas: seedAreas, tables: INITIAL_FALLBACK, hydrated: false };
+  });
   const [nowMs, setNowMs] = useState<number>(0);
   const layoutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasServerDataRef = useRef(Boolean(query.data));
 
   useEffect(() => {
+    if (hasServerDataRef.current) return;
     let active = true;
     void loadCachedTablesSnapshot<ServerFloorResponse>().then((snap) => {
-      if (!active || !snap || query.data) return;
+      if (!active || !snap || hasServerDataRef.current) return;
       const mapped = mapServerTables(snap);
-      setLocalAreas(mapped.areas);
-      setLocalTables(mapped.tables);
+      setLocalState({ areas: mapped.areas, tables: mapped.tables, hydrated: true });
     });
     return () => {
       active = false;
     };
-  }, [query.data]);
+  }, []);
 
   useEffect(() => {
     if (!query.data) return;
+    hasServerDataRef.current = true;
     const mapped = mapServerTables(query.data);
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setLocalAreas(mapped.areas);
-    setLocalTables(mapped.tables);
+    setLocalState({ areas: mapped.areas, tables: mapped.tables, hydrated: true });
     void saveCachedTablesSnapshot(query.data);
   }, [query.data]);
 
@@ -183,18 +212,22 @@ export function TablesProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(id);
   }, []);
 
-  const areaRef = useRef(localAreas);
-  const listRef = useRef(localTables);
+  const areaRef = useRef(localState.areas);
+  const listRef = useRef(localState.tables);
   useEffect(() => {
-    areaRef.current = localAreas;
-  }, [localAreas]);
+    areaRef.current = localState.areas;
+  }, [localState.areas]);
   useEffect(() => {
-    listRef.current = localTables;
-  }, [localTables]);
+    listRef.current = localState.tables;
+  }, [localState.tables]);
 
   const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: TABLES_QUERY_KEY });
   }, [queryClient]);
+
+  const refetch = useCallback(() => {
+    void queryRefetch();
+  }, [queryRefetch]);
 
   const scheduleLayoutSave = useCallback(
     (nextAreas: Area[], nextTables: StoredTable[]) => {
@@ -225,28 +258,42 @@ export function TablesProvider({ children }: { children: ReactNode }) {
   );
 
   const persistStatus = useCallback(
-    (no: string, status: TableStatus, guests?: number | null) => {
+    (
+      no: string,
+      status: TableStatus,
+      guests?: number | null,
+      assignedServerId?: string | null,
+    ) => {
       if (!enabled) return;
       const match = listRef.current.find((t) => t.no === no);
       const id = match?.id ?? no;
       void apiPatch(`/api/tables/${encodeURIComponent(id)}/status`, {
         status,
         ...(guests !== undefined ? { guests } : {}),
+        ...(assignedServerId !== undefined ? { assignedServerId } : {}),
       })
         .then(() => invalidate())
-        .catch(() => invalidate());
+        .catch((err) => {
+          toast.error("Could not update table status", {
+            description: err instanceof Error ? err.message : undefined,
+          });
+          invalidate();
+        });
     },
     [enabled, invalidate],
   );
 
   const update = useCallback(
     (no: string, fn: (t: StoredTable) => StoredTable) =>
-      setLocalTables((l) => l.map((t) => (t.no === no ? fn(t) : t))),
+      setLocalState((prev) => ({
+        ...prev,
+        tables: prev.tables.map((t) => (t.no === no ? fn(t) : t)),
+      })),
     [],
   );
 
   const seat = useCallback(
-    (no: string, guests: number, server = "Ayesha") => {
+    (no: string, guests: number, server = "Ayesha", serverId?: string | null) => {
       update(no, (t) => ({
         ...t,
         status: "occupied",
@@ -257,7 +304,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
         reservation: undefined,
         prepaid: false,
       }));
-      persistStatus(no, "occupied", guests);
+      persistStatus(no, "occupied", guests, serverId);
     },
     [update, persistStatus],
   );
@@ -359,35 +406,38 @@ export function TablesProvider({ children }: { children: ReactNode }) {
     (from: string, to: string) => {
       const src = listRef.current.find((t) => t.no === from);
       const dst = listRef.current.find((t) => t.no === to);
-      setLocalTables((l) => {
-        const s = l.find((t) => t.no === from);
-        if (!s) return l;
-        return l.map((t) => {
-          if (t.no === to) {
-            return {
-              ...t,
-              status: s.status,
-              guests: s.guests,
-              bill: s.bill,
-              server: s.server,
-              seatedAt: s.seatedAt,
-              reservation: undefined,
-              prepaid: s.prepaid,
-            };
-          }
-          if (t.no === from) {
-            return {
-              ...t,
-              status: "cleaning",
-              guests: undefined,
-              bill: undefined,
-              server: undefined,
-              seatedAt: undefined,
-              prepaid: false,
-            };
-          }
-          return t;
-        });
+      setLocalState((prev) => {
+        const s = prev.tables.find((t) => t.no === from);
+        if (!s) return prev;
+        return {
+          ...prev,
+          tables: prev.tables.map((t) => {
+            if (t.no === to) {
+              return {
+                ...t,
+                status: s.status,
+                guests: s.guests,
+                bill: s.bill,
+                server: s.server,
+                seatedAt: s.seatedAt,
+                reservation: undefined,
+                prepaid: s.prepaid,
+              };
+            }
+            if (t.no === from) {
+              return {
+                ...t,
+                status: "cleaning",
+                guests: undefined,
+                bill: undefined,
+                server: undefined,
+                seatedAt: undefined,
+                prepaid: false,
+              };
+            }
+            return t;
+          }),
+        };
       });
 
       if (enabled) {
@@ -454,7 +504,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
         { id, name: name.trim(), prefix, decor: [] },
         ...currentAreas.slice(at),
       ];
-      setLocalAreas(nextAreas);
+      setLocalState((prev) => ({ ...prev, areas: nextAreas }));
       scheduleLayoutSave(nextAreas, listRef.current);
       return id;
     },
@@ -464,7 +514,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
   const renameArea = useCallback(
     (id: AreaId, name: string) => {
       const nextAreas = areaRef.current.map((a) => (a.id === id ? { ...a, name: name.trim() } : a));
-      setLocalAreas(nextAreas);
+      setLocalState((prev) => ({ ...prev, areas: nextAreas }));
       scheduleLayoutSave(nextAreas, listRef.current);
     },
     [scheduleLayoutSave],
@@ -482,8 +532,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
       };
       const nextAreas = currentAreas.filter((a) => a.id !== id);
       const nextTables = listRef.current.filter((t) => t.area !== id);
-      setLocalAreas(nextAreas);
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, areas: nextAreas, tables: nextTables }));
       scheduleLayoutSave(nextAreas, nextTables);
       return removed;
     },
@@ -499,8 +548,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
         ...listRef.current,
         ...r.tables.filter((t) => !listRef.current.some((x) => x.no === t.no)),
       ];
-      setLocalAreas(nextAreas);
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, areas: nextAreas, tables: nextTables }));
       scheduleLayoutSave(nextAreas, nextTables);
     },
     [scheduleLayoutSave],
@@ -513,7 +561,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
         ...listRef.current,
         { no: no.trim().toUpperCase(), seats, area, ...spot, status: "available" },
       ];
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, tables: nextTables }));
       scheduleLayoutSave(areaRef.current, nextTables);
     },
     [scheduleLayoutSave],
@@ -524,12 +572,13 @@ export function TablesProvider({ children }: { children: ReactNode }) {
       const nextTables = listRef.current.map((t) => {
         if (t.no !== no) return t;
         const moved = area !== t.area;
+        const sameArea = listRef.current.filter((x) => x.area === area);
         const spot = moved
-          ? findSpot(seats, listRef.current.filter((x) => x.area === area))
-          : clampSpot(t.cx, t.cy, seats);
+          ? findSpot(seats, sameArea)
+          : clampSpot(t.cx, t.cy, seats, Math.max(FLOOR_H, canvasHeightFor(sameArea) + 200));
         return { ...t, no: next.trim().toUpperCase(), seats, area, ...spot };
       });
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, tables: nextTables }));
       scheduleLayoutSave(areaRef.current, nextTables);
     },
     [scheduleLayoutSave],
@@ -537,11 +586,33 @@ export function TablesProvider({ children }: { children: ReactNode }) {
 
   const placeTable = useCallback(
     (no: string, cx: number, cy: number) => {
+      const target = listRef.current.find((t) => t.no === no);
+      if (!target) return;
+      const sameArea = listRef.current.filter((t) => t.area === target.area);
+      const floorH = Math.max(FLOOR_H, canvasHeightFor(sameArea) + 200);
       const nextTables = listRef.current.map((t) =>
-        t.no === no ? { ...t, ...clampSpot(cx, cy, t.seats) } : t,
+        t.no === no ? { ...t, ...clampSpot(cx, cy, t.seats, floorH) } : t,
       );
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, tables: nextTables }));
       scheduleLayoutSave(areaRef.current, nextTables);
+    },
+    [scheduleLayoutSave],
+  );
+
+  const arrangeTables = useCallback(
+    (area: AreaId, placements: Array<{ no: string; cx: number; cy: number }>) => {
+      const byId = new Map(placements.map((p) => [p.no, p]));
+      const previous: Array<{ no: string; cx: number; cy: number }> = [];
+      const nextTables = listRef.current.map((t) => {
+        if (t.area !== area) return t;
+        const next = byId.get(t.no);
+        if (!next) return t;
+        previous.push({ no: t.no, cx: t.cx, cy: t.cy });
+        return { ...t, cx: Math.round(next.cx), cy: Math.round(next.cy) };
+      });
+      setLocalState((prev) => ({ ...prev, tables: nextTables }));
+      scheduleLayoutSave(areaRef.current, nextTables);
+      return previous;
     },
     [scheduleLayoutSave],
   );
@@ -551,7 +622,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
       const found = listRef.current.find((t) => t.no === no);
       if (!found) return undefined;
       const nextTables = listRef.current.filter((t) => t.no !== no);
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, tables: nextTables }));
       scheduleLayoutSave(areaRef.current, nextTables);
       return found;
     },
@@ -562,29 +633,38 @@ export function TablesProvider({ children }: { children: ReactNode }) {
     (t: StoredTable) => {
       if (listRef.current.some((x) => x.no === t.no)) return;
       const nextTables = [...listRef.current, t];
-      setLocalTables(nextTables);
+      setLocalState((prev) => ({ ...prev, tables: nextTables }));
       scheduleLayoutSave(areaRef.current, nextTables);
     },
     [scheduleLayoutSave],
   );
 
+  const hasLoadedOnce = localState.hydrated;
+  const isLoading = enabled && query.isLoading && !hasLoadedOnce;
+  const isError = enabled && query.isError && !hasLoadedOnce;
+
   const tables = useMemo<LiveTable[]>(
     () =>
-      localTables.map((t) => ({
-        ...t,
-        mins:
-          t.seatedAt !== undefined && nowMs > 0
-            ? Math.max(0, Math.floor((nowMs - t.seatedAt) / 60_000))
-            : 0,
-      })),
-    [localTables, nowMs],
+      enabled && !hasLoadedOnce
+        ? []
+        : localState.tables.map((t) => ({
+            ...t,
+            mins:
+              t.seatedAt !== undefined && nowMs > 0
+                ? Math.max(0, Math.floor((nowMs - t.seatedAt) / 60_000))
+                : 0,
+          })),
+    [enabled, hasLoadedOnce, localState.tables, nowMs],
   );
 
   const byNo = useCallback((no: string) => tables.find((t) => t.no === no), [tables]);
 
   const value: TablesState = {
     tables,
-    areas: localAreas,
+    areas: localState.areas,
+    isLoading,
+    isError,
+    refetch,
     addArea,
     renameArea,
     removeArea,
@@ -592,6 +672,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
     addTable,
     editTable,
     placeTable,
+    arrangeTables,
     removeTable,
     restoreTable,
     nextNumber,

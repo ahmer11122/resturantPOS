@@ -29,7 +29,7 @@ export const floorTableInputSchema = z.object({
   tableNo: z.string().trim().min(1).max(20),
   seats: z.number().int().min(1).max(40),
   cx: z.number().int().min(0).max(2000),
-  cy: z.number().int().min(0).max(2000),
+  cy: z.number().int().min(0).max(8000),
 });
 
 export const saveFloorLayoutSchema = z.object({
