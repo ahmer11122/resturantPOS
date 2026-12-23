@@ -25,6 +25,7 @@ import { shortDuration, StateChip, timeTone, titleOf } from "./bill-bits";
 import { EditOrderDialog } from "./edit-order-dialog";
 import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 import { ScreenHeading } from "@/components/screen-heading";
+import { ShiftBanner } from "@/components/shifts/shift-dialogs";
 
 type Tab = "all" | "open" | "paid" | "refunded" | "voided";
 const TABS: { id: Tab; label: string }[] = [
@@ -243,6 +244,8 @@ export function BillsScreen() {
       <div className="space-y-5 p-4 sm:p-6 md:px-px md:pt-px">
         <ScreenHeading trail={[{ label: "Sales" }, { label: "Bills" }]} title="Bills" description="Every bill from today: open, paid, refunded and voided" className="mb-4" />
 
+        <ShiftBanner />
+
         {session && !session.locked && !canReadBills ? (
           <div className="grid place-items-center rounded-[20px] bg-white py-16 text-center ring-1 ring-[#ece8e4] dark:bg-card dark:ring-white/[0.07]">
             <span className="grid size-12 place-items-center rounded-2xl bg-muted text-muted-foreground">
@@ -325,7 +328,7 @@ export function BillsScreen() {
               </SelectTrigger>
               <SelectContent className="rounded-xl">
                 <SelectItem value="all">Any payment</SelectItem>
-                {(["Cash", "Card", "JazzCash", "Easypaisa", "Foodpanda"] as BillMethod[]).map((m) => (
+                {(["Cash", "Card", "JazzCash", "Easypaisa", "Bank", "Account", "Foodpanda", "Coupon"] as BillMethod[]).map((m) => (
                   <SelectItem key={m} value={m}>
                     {m}
                   </SelectItem>
@@ -398,7 +401,17 @@ export function BillsScreen() {
                                 <span className="block truncate text-[14px] leading-5 text-foreground/85">{dishesOf(b)}</span>
                                 <span className="mt-0.5 block truncate text-[12.5px] leading-[18px] text-muted-foreground tabular-nums">
                                   {b.totals.items} item{b.totals.items === 1 ? "" : "s"}
-                                  {b.changes?.length ? " · edited" : ""}
+                                  {b.changes?.length ||
+                                  b.auditChanges?.some(
+                                    (c) =>
+                                      c.kind === "order_line_voided" ||
+                                      c.kind === "order_round_sent" ||
+                                      c.kind === "order_discount" ||
+                                      c.kind === "order_discount_applied" ||
+                                      c.kind === "order_updated",
+                                  )
+                                    ? " · edited"
+                                    : ""}
                                 </span>
                               </td>
                               <td>

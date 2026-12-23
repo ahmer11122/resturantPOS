@@ -3,18 +3,50 @@
    "Deals" section, so the POS, Items and bills treat it like any dish. The kitchen gets the dishes
    inside it, each at its own station. */
 
+import { ApiClientError, apiGet } from "./api-client";
 import type { DealPart, MenuItem } from "./menu-data";
-import { addSection, getSections, sectionNamed, type MenuSection } from "./menu-sections";
+import {
+  addSection,
+  getSections,
+  hydrateSectionsFromServer,
+  sectionNamed,
+  type MenuSection,
+  type ServerMenuSectionSnapshot,
+} from "./menu-sections";
 
 export const DEALS_LABEL = "Deals";
 
-/** The Deals section, made the first time a deal is saved. */
-export function ensureDealsSection(): MenuSection {
+function findDealsSection(): MenuSection | undefined {
   return (
     getSections().find((s) => s.custom && s.label.toLowerCase() === DEALS_LABEL.toLowerCase()) ??
-    sectionNamed(DEALS_LABEL) ??
-    addSection({ label: DEALS_LABEL, emoji: "🎁", foodType: "desi", station: "Kitchen", costRatio: 0.38, sizes: [], tint: "#ea580c", note: "A set of dishes at one price" })
+    sectionNamed(DEALS_LABEL)
   );
+}
+
+/** Ensures the server-backed Deals section exists before saving a deal (avoids 404 SECTION_NOT_FOUND races). */
+export async function ensureDealsSectionAsync(): Promise<MenuSection> {
+  const existing = findDealsSection();
+  if (existing) return existing;
+  try {
+    return await addSection({
+      label: DEALS_LABEL,
+      emoji: "🎁",
+      foodType: "desi",
+      station: "Kitchen",
+      costRatio: 0.38,
+      sizes: [],
+      tint: "#ea580c",
+      note: "A set of dishes at one price",
+    });
+  } catch (err) {
+    if (err instanceof ApiClientError && err.status === 409) {
+      const fresh = await apiGet<{ sections: ServerMenuSectionSnapshot[] }>("/api/menu");
+      hydrateSectionsFromServer(fresh.sections);
+      const found = findDealsSection();
+      if (found) return found;
+    }
+    throw err;
+  }
 }
 
 export interface ResolvedPart {

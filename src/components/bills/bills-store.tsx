@@ -18,6 +18,7 @@ import {
 import { isLikelyNetworkError } from "@/lib/offline/queue";
 import { useSession } from "@/lib/session";
 import { getSettings } from "@/lib/settings";
+import { type PrintOutcomeEntry } from "@/lib/use-settings";
 import { toast } from "@/lib/toast";
 import {
   billTotals,
@@ -41,7 +42,35 @@ interface ServerBillLineDto {
   detail: string;
   unitPrice: number;
   qty: number;
+  voidedQty?: number;
+  voidReason?: string | null;
   roundNo: number;
+}
+
+export interface BillChangeLogDto {
+  id: string;
+  kind: string;
+  summary: string;
+  reason: string | null;
+  amount: number | null;
+  actorId: string | null;
+  actorName: string | null;
+  approvedById: string | null;
+  approvedByName: string | null;
+  createdAt: number;
+}
+
+export interface RemovedBillLine {
+  name: string;
+  detail?: string;
+  qty: number;
+  reason?: string;
+}
+
+export interface SettleResult {
+  no: number;
+  printWarnings?: string[];
+  printResults?: PrintOutcomeEntry[];
 }
 
 interface ServerPaymentDto {
@@ -71,13 +100,24 @@ interface ServerBillDto {
   cashierName: string | null;
   voidedByName: string | null;
   voidReason: string | null;
+  subtotal: number;
   discountPct: number;
+  discountAmount: number;
+  serviceCharge: number;
+  packagingFee: number;
+  deliveryFee: number;
+  taxBps: number;
+  taxAmount: number;
+  roundOff: number;
+  total: number;
+  tipAmount?: number;
   prepaid: boolean;
   openedAt: number;
   closedAt: number | null;
   lines: ServerBillLineDto[];
   payments: ServerPaymentDto[];
   refunds: ServerRefundDto[];
+  changes?: BillChangeLogDto[];
 }
 
 function fmtClock(ms: number): string {
@@ -97,8 +137,60 @@ function mapServiceType(t: ServerBillDto["serviceType"]): ServiceType {
   return t === "foodpanda" ? "delivery" : t;
 }
 
-function serverToClosedBill(b: ServerBillDto): ClosedBill {
+function buildFrozenTotals(b: ServerBillDto): BillTotals {
+  const items = b.lines.reduce((acc, l) => acc + l.qty, 0);
+  const serviceBase = Math.max(0, b.subtotal - b.discountAmount);
+  const servicePct =
+    b.serviceCharge > 0 && serviceBase > 0
+      ? Math.round((b.serviceCharge / serviceBase) * 1000) / 10
+      : 0;
+  return {
+    items,
+    subtotal: b.subtotal,
+    discount: b.discountAmount,
+    service: b.serviceCharge,
+    servicePct,
+    packaging: b.packagingFee,
+    delivery: b.deliveryFee,
+    freeDelivery: false,
+    tax: b.taxAmount,
+    taxPct: b.taxBps / 100,
+    inclusive: false,
+    roundOff: b.roundOff,
+    total: b.total,
+  };
+}
+
+function extractRemovedLines(lines: ServerBillLineDto[]): RemovedBillLine[] {
+  return lines
+    .filter((l) => (l.voidedQty ?? 0) > 0)
+    .map((l) => ({
+      name: l.name,
+      detail: l.detail || undefined,
+      qty: l.voidedQty!,
+      reason: l.voidReason ?? undefined,
+    }));
+}
+
+interface ExtendedClosedBill extends ClosedBill {
+  frozenTotals?: BillTotals;
+  removedLines?: RemovedBillLine[];
+  auditChanges?: BillChangeLogDto[];
+}
+
+function serverToClosedBill(b: ServerBillDto): ExtendedClosedBill {
   const closedMs = b.closedAt ?? b.openedAt;
+  const activeLines = b.lines
+    .filter((l) => l.qty > 0)
+    .map((l) => ({
+      serverLineId: l.id,
+      name: l.name,
+      detail: l.detail || undefined,
+      qty: l.qty,
+      unit: l.unitPrice,
+      round: l.roundNo,
+    }));
+  const removedLines = extractRemovedLines(b.lines);
   return {
     no: b.billNo,
     type: mapServiceType(b.serviceType),
@@ -106,18 +198,15 @@ function serverToClosedBill(b: ServerBillDto): ClosedBill {
     customer: b.customerName.trim() || undefined,
     guests: b.serviceType === "dine-in" ? b.guests : undefined,
     server: b.serverName ?? undefined,
-    cashier: b.cashierName ?? CASHIER,
+    cashier: b.cashierName ?? "",
     openedAt: fmtClock(b.openedAt),
     closedAt: fmtClock(closedMs),
     sortAt: minutesOfDay(closedMs),
-    lines: b.lines.map((l) => ({
-      name: l.name,
-      detail: l.detail || undefined,
-      qty: l.qty,
-      unit: l.unitPrice,
-      round: l.roundNo,
-    })),
+    lines: activeLines,
     discountPct: b.discountPct,
+    frozenTotals: buildFrozenTotals(b),
+    removedLines: removedLines.length > 0 ? removedLines : undefined,
+    auditChanges: b.changes?.length ? b.changes : undefined,
     payments: b.payments.map((p) => ({
       method: mapServerMethod(p.method),
       amount: p.amount,
@@ -127,11 +216,11 @@ function serverToClosedBill(b: ServerBillDto): ClosedBill {
       amount: r.amount,
       reason: r.reason,
       at: fmtClock(r.createdAt),
-      by: r.actorName ?? CASHIER,
+      by: r.actorName ?? "",
     })),
     voided:
       b.status === "voided" || b.status === "cancelled"
-        ? { reason: b.voidReason ?? "Voided", by: b.voidedByName ?? CASHIER }
+        ? { reason: b.voidReason ?? "Voided", by: b.voidedByName ?? "" }
         : undefined,
     prepaid: b.prepaid || undefined,
   };
@@ -140,7 +229,7 @@ function serverToClosedBill(b: ServerBillDto): ClosedBill {
 /* ------------------------------------------------------------ closed bills (shared state) */
 
 interface BillsState {
-  closed: ClosedBill[];
+  closed: ExtendedClosedBill[];
   /** Live open/parked server bills from `GET /api/bills` */
   openBills: BillView[];
   /** True once `GET /api/bills` has answered with authoritative server data */
@@ -170,7 +259,8 @@ interface BillsState {
 
 const Ctx = createContext<BillsState | null>(null);
 
-export const CASHIER = "Ali";
+/** @deprecated Kept temporarily for external `use-order-actions.ts` until Wave 2 merge removes it. */
+export const CASHIER = "";
 
 export const clockTime = () => new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 const nowMinutes = () => {
@@ -189,6 +279,7 @@ function serverToOpenBillView(b: ServerBillDto): BillView {
       unit: l.unitPrice,
       round: l.roundNo,
     }));
+  const removedLines = extractRemovedLines(b.lines);
   const type = mapServiceType(b.serviceType);
   const minutesOpen = Math.max(0, Math.floor((Date.now() - b.openedAt) / 60_000));
   return {
@@ -205,8 +296,10 @@ function serverToOpenBillView(b: ServerBillDto): BillView {
     opened: fmtClock(b.openedAt),
     sortAt: -minutesOpen,
     lines,
+    removedLines: removedLines.length > 0 ? removedLines : undefined,
+    auditChanges: b.changes?.length ? b.changes : undefined,
     discountPct: b.discountPct,
-    totals: billTotals(lines, type, b.discountPct),
+    totals: buildFrozenTotals(b),
     payments: [],
     refunds: [],
     minutesOpen,
@@ -274,7 +367,7 @@ export function BillsProvider({ children }: { children: ReactNode }) {
     async (no: number, amount: number, reason: string): Promise<boolean> => {
       const cfg = getSettings();
       const serverId = serverIdByBillNo[no];
-      const actor = session?.member?.name ?? CASHIER;
+      const actor = session?.member?.name ?? "";
 
       if (!serverId) {
         const needsLocalPin = cfg.refundsNeedManager && session?.member?.role !== "manager";
@@ -450,6 +543,10 @@ export interface BillView {
   voided?: ClosedBill["voided"];
   /** items added or taken off after the first order */
   changes?: BillChange[];
+  /** persisted server voided lines (qty removed + reason) so they remain visible after reload */
+  removedLines?: RemovedBillLine[];
+  /** persisted server audit trail for this bill */
+  auditChanges?: BillChangeLogDto[];
   /** closed bills only: paid before the meal */
   prepaid?: boolean;
   /** open bills only */
@@ -472,7 +569,7 @@ export function stateOf(b: ClosedBill): BillState {
   return refunded >= paidAmount(b) ? "refunded" : "part-refunded";
 }
 
-function fromClosed(b: ClosedBill, serverId?: string): BillView {
+function fromClosed(b: ExtendedClosedBill, serverId?: string): BillView {
   return {
     key: `c-${b.no}`,
     serverId,
@@ -489,11 +586,13 @@ function fromClosed(b: ClosedBill, serverId?: string): BillView {
     sortAt: b.sortAt,
     lines: b.lines,
     discountPct: b.discountPct,
-    totals: billTotals(b.lines, b.type, b.discountPct, payKindOf(b)),
+    totals: b.frozenTotals ?? billTotals(b.lines, b.type, b.discountPct, payKindOf(b)),
     payments: b.payments,
     refunds: b.refunds,
     voided: b.voided,
     changes: b.changes,
+    removedLines: b.removedLines,
+    auditChanges: b.auditChanges,
     prepaid: b.prepaid,
   };
 }
@@ -615,8 +714,8 @@ export function useBillActions() {
   const { state, dispatch } = usePos();
   const { items } = useMenu();
   const tables = useTables();
-  const { recordSale } = useDashboard();
-  const actorName = session?.member?.name ?? CASHIER;
+  const { branch, recordSale } = useDashboard();
+  const actorName = session?.member?.name ?? "";
 
   /** Apply or remove a discount on an open bill, persisting to SQLite with scoped manager approval when needed. */
   const applyDiscount = async (b: BillView, value: number): Promise<boolean> => {
@@ -681,10 +780,12 @@ export function useBillActions() {
   };
 
   /** Take payment for an open bill (supports multi-tender split payments). Awaits server before updating local state. */
-  const settle = async (b: BillView, payments: BillPayment[]): Promise<number | null> => {
+  const settle = async (b: BillView, payments: BillPayment[]): Promise<SettleResult | null> => {
     const no = b.no ?? b.posNumber ?? Math.floor(Date.now() / 1000) % 100000;
     const at = clockTime();
     const serverId = b.serverId ?? (b.no ? serverIdByBillNo[b.no] : undefined);
+    let printWarnings: string[] | undefined;
+    let printResults: PrintOutcomeEntry[] | undefined;
 
     if (serverId && payments.length > 0) {
       if (payments.some((p) => p.method === "Coupon")) {
@@ -731,11 +832,16 @@ export function useBillActions() {
       const payScope = `bills_pay:${serverId}`;
       const payIdemKey = getStableIdemKey(payScope, payBody);
       try {
-        await apiPost(
+        const res = await apiPost<{
+          printWarnings?: string[];
+          printResults?: PrintOutcomeEntry[];
+        }>(
           `/api/orders/${encodeURIComponent(serverId)}/pay`,
           payBody,
           { idempotencyKey: payIdemKey, approvalToken },
         );
+        printWarnings = res.printWarnings;
+        printResults = res.printResults;
         clearStableIdemKey(payScope, payBody);
         void queryClient.invalidateQueries({ queryKey: ["bills"] });
         void queryClient.invalidateQueries({ queryKey: ["tables"] });
@@ -778,13 +884,20 @@ export function useBillActions() {
       b.table,
     );
     if (b.posNumber) dispatch({ type: "close", number: b.posNumber });
-    if (b.table) tables.settle(b.table);
+    // Server `/pay` already transitions the dining table per `autoFreeTable`; avoid overwriting it to "cleaning".
+    if (b.table && !serverId) tables.settle(b.table);
     setDiscount(b.key, null);
     clearEdit(b.key);
     const main = payments[0]?.method ?? "Cash";
     const collected = payments.length ? payments.reduce((a, p) => a + p.amount, 0) : b.totals.total;
-    recordSale({ cashier: actorName, where: b.table ? `Table ${b.table}` : b.type === "takeaway" ? "Takeaway" : "Delivery", amount: collected, pay: main === "Foodpanda" ? "Online" : main, branch: "gulberg" });
-    return no;
+    recordSale({
+      cashier: actorName,
+      where: b.table ? `Table ${b.table}` : b.type === "takeaway" ? "Takeaway" : "Delivery",
+      amount: collected,
+      pay: main === "Foodpanda" ? "Online" : main,
+      branch: branch.id,
+    });
+    return { no, printWarnings, printResults };
   };
 
   /** Cancel an open bill before any payment. Awaits server confirmation before clearing local state. */
@@ -859,7 +972,8 @@ export function useBillActions() {
       b.table,
     );
     if (b.posNumber) dispatch({ type: "close", number: b.posNumber });
-    if (b.table) tables.settle(b.table);
+    // Server `/void` already updates table status ("cleaning" if sent items else "available").
+    if (b.table && !serverId) tables.settle(b.table);
     setDiscount(b.key, null);
     clearEdit(b.key);
     return no;
@@ -940,7 +1054,7 @@ export function timeAgo(mins: number) {
 }
 
 /** A paid order from the POS terminal, written into today's bills. */
-export function closedFromOrder(o: Order, payments: BillPayment[], cashierName = CASHIER): ClosedBill {
+export function closedFromOrder(o: Order, payments: BillPayment[], cashierName = ""): ClosedBill {
   const at = clockTime();
   return {
     no: o.number,

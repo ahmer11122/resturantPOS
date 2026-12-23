@@ -1,9 +1,60 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { OpenShiftDialog, useCurrentShiftQuery } from "@/components/shifts/shift-dialogs";
 import { lockSession, useSession } from "@/lib/session";
 import { useSettings } from "@/lib/use-settings";
 import { LoginScreen } from "./login-screen";
+
+function shiftPromptStorageKey(memberId: string, branchId?: string): string {
+  const now = new Date();
+  const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return `pos:shift-prompt-dismissed:${branchId ?? "default"}:${memberId}:${day}`;
+}
+
+function PostLoginShiftPrompt({ memberId, branchId }: { memberId: string; branchId?: string }) {
+  const shiftQuery = useCurrentShiftQuery();
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const key = shiftPromptStorageKey(memberId, branchId);
+
+  let storedDismissed = false;
+  if (typeof window !== "undefined") {
+    try {
+      storedDismissed = window.sessionStorage.getItem(key) === "1";
+    } catch {
+      storedDismissed = false;
+    }
+  }
+
+  const shouldPrompt =
+    shiftQuery.isSuccess &&
+    !shiftQuery.data.shift &&
+    dismissedKey !== key &&
+    !storedDismissed;
+
+  const dismiss = () => {
+    setDismissedKey(key);
+    try {
+      window.sessionStorage.setItem(key, "1");
+    } catch {
+      // sessionStorage unavailable; in-memory dismissal still prevents re-opening
+    }
+  };
+
+  if (!shouldPrompt) return null;
+
+  return (
+    <OpenShiftDialog
+      open
+      allowSkip
+      onSkip={dismiss}
+      onOpened={dismiss}
+      onOpenChange={(next) => {
+        if (!next) dismiss();
+      }}
+    />
+  );
+}
 
 /**
  * Keeps the till behind the sign-in screen based strictly on the server-verified `/api/auth/me` session:
@@ -54,7 +105,11 @@ export function LoginGate() {
       </div>
     );
   }
-  if (!open) return null;
+  if (!open) {
+    return session ? (
+      <PostLoginShiftPrompt memberId={session.memberId} branchId={session.branchId} />
+    ) : null;
+  }
 
   return (
     <LoginScreen

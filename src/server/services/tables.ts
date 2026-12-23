@@ -34,6 +34,8 @@ export interface DiningTableDto {
   cy: number;
   status: DiningTableRow["status"];
   activeOrderId: string | null;
+  activeOrderBillNo: number | null;
+  activeOrderStatus: "open" | "parked" | "closed" | "cancelled" | "voided" | null;
   activeOrderTotal: number | null;
   activeOrderPrepaid: boolean;
   mergedIntoTableId: string | null;
@@ -112,7 +114,13 @@ export function getFloorLayout(db: PosDb, branchId: string): {
   const orderIds = tableRows.flatMap((t) => (t.activeOrderId ? [t.activeOrderId] : []));
   const openOrders = orderIds.length
     ? db
-        .select({ id: orders.id, total: orders.total, prepaid: orders.prepaid })
+        .select({
+          id: orders.id,
+          billNo: orders.billNo,
+          status: orders.status,
+          total: orders.total,
+          prepaid: orders.prepaid,
+        })
         .from(orders)
         .where(inArray(orders.id, orderIds))
         .all()
@@ -143,6 +151,8 @@ export function getFloorLayout(db: PosDb, branchId: string): {
         cy: t.cy,
         status: t.status,
         activeOrderId: t.activeOrderId,
+        activeOrderBillNo: ord?.billNo ?? null,
+        activeOrderStatus: ord?.status ?? null,
         activeOrderTotal: ord?.total ?? null,
         activeOrderPrepaid: ord ? ord.prepaid === 1 : false,
         mergedIntoTableId: t.mergedIntoTableId,
@@ -285,6 +295,30 @@ export function updateTableStatus(
     const now = Date.now();
     const s = opts.input.status;
     const isFree = s === "available" || s === "cleaning";
+    if (isFree && table.activeOrderId) {
+      const activeOrder = tx
+        .select({
+          id: orders.id,
+          billNo: orders.billNo,
+          status: orders.status,
+          total: orders.total,
+        })
+        .from(orders)
+        .where(and(eq(orders.id, table.activeOrderId), eq(orders.branchId, opts.branchId)))
+        .get();
+      if (activeOrder && (activeOrder.status === "open" || activeOrder.status === "parked")) {
+        throw new ApiError(
+          409,
+          "UNPAID_ORDER_EXISTS",
+          `Table ${table.tableNo} has an unpaid order (#${activeOrder.billNo}, Rs ${activeOrder.total}). Settle or cancel it before clearing.`,
+          {
+            orderId: activeOrder.id,
+            billNo: activeOrder.billNo,
+            total: activeOrder.total,
+          },
+        );
+      }
+    }
     const values: Partial<typeof diningTables.$inferInsert> = {
       status: s,
       updatedAt: now,

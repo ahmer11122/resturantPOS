@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { PRIMARY } from "@/components/tables/layout-editor";
 import { billTotals, paidAmount, refundedAmount, REFUND_REASONS, VOID_REASONS, type BillMethod } from "@/lib/bills-data";
 import type { Settings } from "@/lib/settings";
-import { billCode, useSettings } from "@/lib/use-settings";
+import { billCode, formatPrintOutcome, useSettings } from "@/lib/use-settings";
 import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useBillActions, type BillView } from "./bills-store";
@@ -52,7 +52,10 @@ export function Chips({ options, value, onChange }: { options: string[]; value: 
           type="button"
           aria-pressed={value === o}
           onClick={() => onChange(o)}
-          className={cn("h-8 rounded-full border px-3 text-[12.5px] font-medium transition-colors", value === o ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground")}
+          className={cn(
+            "h-8 rounded-full border px-3 text-[12.5px] font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
+            value === o ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+          )}
         >
           {o}
         </button>
@@ -103,11 +106,18 @@ export function SplitDialog({ bill, onClose, onDone }: { bill: BillView; onClose
     if (submitting) return;
     setSubmitting(true);
     try {
-      const no = await settle(bill, parts.map((amount, i) => ({ method: methods[i], amount })));
-      if (no === null) return;
+      const settled = await settle(bill, parts.map((amount, i) => ({ method: methods[i], amount })));
+      if (!settled) return;
       const used = methods.slice(0, n).filter((m, i, a) => a.indexOf(m) === i).join(" + ");
-      toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} split ${n} ways · ${used}` });
-      onDone(no);
+      toast.success(`${billTitle({ no: settled.no })} paid`, { description: `${rs(due)} split ${n} ways · ${used}` });
+      if (settled.printResults && settled.printResults.length > 0) {
+        const out = formatPrintOutcome(settled.printResults);
+        if (out.failed.length > 0) toast.error("Receipt print issue", { description: out.summary });
+        else if (out.sentNames.length > 0) toast.success("Receipt sent", { description: out.summary });
+      } else if (settled.printWarnings && settled.printWarnings.length > 0) {
+        toast.error("Receipt print issue", { description: settled.printWarnings[0] });
+      }
+      onDone(settled.no);
     } finally {
       setSubmitting(false);
     }

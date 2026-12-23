@@ -41,11 +41,12 @@ export function AddStockDialog({
   onAddSupplier,
   issued,
   receiveId,
+  lowStockPct = 20,
 }: {
   stock: LiveStockItem[];
   onClose: () => void;
-  onCreate: (n: NewStockItem) => void;
-  onReceive: (id: string, qty: number, note?: string) => void;
+  onCreate: (n: NewStockItem) => Promise<void> | void;
+  onReceive: (id: string, qty: number, note?: string) => Promise<void> | void;
   /** categories the manager made, kept for the next item */
   customCats: string[];
   onAddCategory: (name: string) => void;
@@ -59,6 +60,7 @@ export function AddStockDialog({
   issued: number;
   /** open straight on "Receive existing stock" with this item chosen */
   receiveId?: string;
+  lowStockPct?: number;
 }) {
   const mode = receiveId ? "receive" : "new";
   return (
@@ -85,7 +87,7 @@ export function AddStockDialog({
         {mode === "new" ? (
           <NewItemForm stock={stock} onClose={onClose} onCreate={onCreate} customCats={customCats} onAddCategory={onAddCategory} customUnits={customUnits} onAddUnit={onAddUnit} customLocs={customLocs} onAddLocation={onAddLocation} suppliers={suppliers} onAddSupplier={onAddSupplier} issued={issued} />
         ) : (
-          <ReceiveForm stock={stock} onClose={onClose} onReceive={onReceive} initialId={receiveId} />
+          <ReceiveForm stock={stock} onClose={onClose} onReceive={onReceive} initialId={receiveId} lowStockPct={lowStockPct} />
         )}
       </DialogContent>
     </Dialog>
@@ -99,6 +101,7 @@ type Draft = {
   category: string;
   unit: string;
   loc: string;
+  opening: string;
   min: string;
   reorder: string;
   packCost: string;
@@ -109,12 +112,13 @@ type Draft = {
 
 const num = (v: string) => (v.trim() === "" ? NaN : Number(v));
 
-function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, customUnits, onAddUnit, customLocs, onAddLocation, suppliers, onAddSupplier, issued }: { issued: number; stock: LiveStockItem[]; onClose: () => void; onCreate: (n: NewStockItem) => void; customCats: string[]; onAddCategory: (name: string) => void; customUnits: CustomUnit[]; onAddUnit: (u: CustomUnit) => void; customLocs: string[]; onAddLocation: (name: string) => void; suppliers: CustomSupplier[]; onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
+function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, customUnits, onAddUnit, customLocs, onAddLocation, suppliers, onAddSupplier, issued }: { issued: number; stock: LiveStockItem[]; onClose: () => void; onCreate: (n: NewStockItem) => Promise<void> | void; customCats: string[]; onAddCategory: (name: string) => void; customUnits: CustomUnit[]; onAddUnit: (u: CustomUnit) => void; customLocs: string[]; onAddLocation: (name: string) => void; suppliers: CustomSupplier[]; onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
   const [d, setD] = useState<Draft>({
     name: "",
     category: "",
     unit: "kg",
     loc: "Dry store",
+    opening: "",
     min: "",
     reorder: "",
     packCost: "",
@@ -123,16 +127,20 @@ function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, cust
     shelfDays: "",
   });
   const [tried, setTried] = useState(false);
+  const [saving, setSaving] = useState(false);
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD((p) => ({ ...p, [k]: v }));
 
   // issued by the system: the next number after every item that exists, never typed in
   const autoSku = skuOf(issued + 1);
+  const openingRaw = d.opening.trim();
+  const openingVal = openingRaw === "" ? 0 : Number(openingRaw);
   const [min, reorder, packCost, shelf] = [num(d.min), num(d.reorder), num(d.packCost), num(d.shelfDays)];
 
   const dupe = d.name.trim() && stock.some((s) => s.name.toLowerCase() === d.name.trim().toLowerCase());
   const err = {
     name: !d.name.trim() ? "Give the item a name." : dupe ? "An item with this name already exists." : "",
     category: d.category ? "" : "Pick a category.",
+    opening: openingRaw !== "" && (!Number.isFinite(openingVal) || openingVal < 0) ? "Enter 0 or higher." : "",
     min: !(min >= 0) ? "Enter 0 if none." : "",
     reorder: !(reorder >= 0) ? "Required." : reorder < min ? "Not below the minimum." : "",
     packCost: !(packCost > 0) ? "Enter the cost." : "",
@@ -142,26 +150,33 @@ function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, cust
   const bad = (k: keyof typeof err) => tried && !!err[k];
   const ok = Object.values(err).every((e) => !e);
 
-  const save = () => {
+  const save = async () => {
+    if (saving) return;
     setTried(true);
     if (!ok) return;
-    onCreate({
-      name: d.name.trim(),
-      sku: autoSku,
-      category: d.category,
-      unit: d.unit,
-      loc: d.loc,
-      // stock arrives through "Receive"; the top-up target is worked out from the reorder level
-      opening: 0,
-      min,
-      max: Math.max(reorder, min) * 2 || 1,
-      reorder,
-      packCost,
-      supplierId: d.supplierId,
-      track: d.track,
-      shelfDays: d.track ? shelf : 0,
-    });
-    onClose();
+    setSaving(true);
+    try {
+      await onCreate({
+        name: d.name.trim(),
+        sku: autoSku,
+        category: d.category,
+        unit: d.unit,
+        loc: d.loc,
+        opening: openingVal,
+        min,
+        max: Math.max(reorder, min, openingVal) * 2 || 1,
+        reorder,
+        packCost,
+        supplierId: d.supplierId,
+        track: d.track,
+        shelfDays: d.track ? shelf : 0,
+      });
+      onClose();
+    } catch {
+      // Keep dialog open so the user sees the error toast
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -195,7 +210,12 @@ function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, cust
         </Group>
 
         <Group icon={Thermometer} title="Stock levels">
-          <div className="grid gap-4 sm:col-span-2 sm:grid-cols-2 lg:grid-cols-2">
+          <div className="grid gap-4 sm:col-span-2 sm:grid-cols-3">
+            <Field label="Opening stock" hint="optional" error={bad("opening") ? err.opening : ""}>
+              <Suffix unit={d.unit}>
+                <input type="number" min={0} step="any" value={d.opening} onChange={(e) => set("opening", e.target.value)} placeholder="0" className={cn(FIELD, "pr-12 tabular-nums", bad("opening") && BAD)} />
+              </Suffix>
+            </Field>
             <Field label="Minimum level" error={bad("min") ? err.min : ""}>
               <Suffix unit={d.unit}>
                 <input type="number" min={0} step="any" value={d.min} onChange={(e) => set("min", e.target.value)} placeholder="0" className={cn(FIELD, "pr-12 tabular-nums", bad("min") && BAD)} />
@@ -207,7 +227,7 @@ function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, cust
               </Suffix>
             </Field>
           </div>
-          <p className="-mt-1 text-[12px] text-muted-foreground sm:col-span-2">Below the reorder level the item goes on the order list. Add the first stock with “Receive stock” on the item once it arrives.</p>
+          <p className="-mt-1 text-[12px] text-muted-foreground sm:col-span-2">Enter an opening balance if stock is already on the shelf (booked as an initial movement), or leave blank to add it via “Receive stock”.</p>
         </Group>
 
         <Group icon={CircleDollarSign} title="Cost & supplier">
@@ -234,15 +254,15 @@ function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, cust
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#efebe6] px-6 py-4 dark:border-white/[0.06]">
-        <p className="text-[12.5px] text-muted-foreground">
-          New items start at zero until the first delivery is received.
+        <p className="text-[12.5px] text-muted-foreground tabular-nums">
+          {openingVal > 0 ? `Starts with ${fmtQty(openingVal, d.unit)} opening stock.` : "Starts at zero until the first delivery is received."}
         </p>
         <div className="flex items-center gap-2.5">
-          <button type="button" onClick={onClose} className={OUTLINE}>
+          <button type="button" onClick={onClose} disabled={saving} className={cn(OUTLINE, "transition-[transform,background-color] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}>
             Cancel
           </button>
-          <button type="button" onClick={save} className={cn(PRIMARY, "shadow-none")}>
-            <Check className="size-4" strokeWidth={2.4} /> Save
+          <button type="button" disabled={saving} onClick={() => void save()} className={cn(PRIMARY, "shadow-none transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-60")}>
+            <Check className="size-4" strokeWidth={2.4} /> {saving ? "Saving…" : "Save"}
           </button>
         </div>
       </div>
@@ -660,12 +680,13 @@ function Select({ value, onChange, options, placeholder, bad }: { value: string;
 
 /* ------------------------------------------------------------------ receive */
 
-function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: LiveStockItem[]; onClose: () => void; onReceive: (id: string, qty: number, note?: string) => void; initialId?: string }) {
+function ReceiveForm({ stock, onClose, onReceive, initialId, lowStockPct = 20 }: { stock: LiveStockItem[]; onClose: () => void; onReceive: (id: string, qty: number, note?: string) => Promise<void> | void; initialId?: string; lowStockPct?: number }) {
   const sorted = [...stock].sort((a, b) => a.name.localeCompare(b.name));
   const [id, setId] = useState(initialId && stock.some((s) => s.id === initialId) ? initialId : (sorted[0]?.id ?? ""));
   const [qty, setQty] = useState("");
   const [note, setNote] = useState("");
   const [tried, setTried] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const item = stock.find((s) => s.id === id) ?? sorted[0];
   if (!item) {
@@ -682,13 +703,29 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: LiveStoc
   const valid = qty !== "" && Number.isFinite(n) && n > 0;
   const after = valid ? item.on + n : item.on;
   const quick = item.unit === "pcs" ? [50, 100, 500] : item.par >= 20 ? [5, 10, 25] : [1, 2, 5];
-  const afterStatus = after <= 0 ? "out" : after < item.par * 0.5 ? "low" : after > item.par * 1.15 ? "over" : "ok";
+  const lowThreshold = item.par > 0 && lowStockPct > 0 ? item.par * (lowStockPct / 100) : 0;
+  const afterStatus =
+    after <= 0
+      ? "out"
+      : (item.minLevel > 0 && after <= item.minLevel) || (lowThreshold > 0 && after <= lowThreshold)
+        ? "low"
+        : item.par > 0 && after > item.par * 1.15
+          ? "over"
+          : "ok";
 
-  const save = () => {
+  const save = async () => {
+    if (saving) return;
     setTried(true);
     if (!valid) return;
-    onReceive(item.id, n, note.trim() || undefined);
-    onClose();
+    setSaving(true);
+    try {
+      await onReceive(item.id, n, note.trim() || undefined);
+      onClose();
+    } catch {
+      // Keep dialog open so the user sees the error toast
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -712,7 +749,7 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: LiveStoc
             autoFocus
             value={qty}
             onChange={(e) => setQty(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && save()}
+            onKeyDown={(e) => e.key === "Enter" && void save()}
             placeholder="0"
             aria-invalid={tried && !valid}
             className={cn(FIELD, "pr-14 text-[16px] font-semibold tabular-nums", tried && !valid && BAD)}
@@ -755,11 +792,11 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: LiveStoc
       </div>
 
       <div className="flex items-center justify-end gap-2.5 border-t border-[#efebe6] px-6 py-4 dark:border-white/[0.06]">
-        <button type="button" onClick={onClose} className={OUTLINE}>
+        <button type="button" onClick={onClose} disabled={saving} className={cn(OUTLINE, "transition-[transform,background-color] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}>
           Cancel
         </button>
-        <button type="button" onClick={save} className={cn(PRIMARY, "shadow-none")}>
-          <Check className="size-4" strokeWidth={2.4} /> Add to stock
+        <button type="button" disabled={saving} onClick={() => void save()} className={cn(PRIMARY, "shadow-none transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-60")}>
+          <Check className="size-4" strokeWidth={2.4} /> {saving ? "Saving…" : "Add to stock"}
         </button>
       </div>
     </>

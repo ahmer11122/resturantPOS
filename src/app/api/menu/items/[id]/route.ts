@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { updateMenuItemSchema } from "@/lib/validators/menu";
 import { requireAuth, requirePerm } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { ok, parseJson, withHandler } from "@/server/http";
 import { deleteMenuItem, updateMenuItem } from "@/server/services/menu";
 
@@ -18,6 +19,10 @@ export const PATCH = withHandler(
       id,
       input,
     });
+    publishPosEvent(auth.branchId, "menu.updated", {
+      action: "item_updated",
+      itemId: updated.id,
+    });
     return ok(updated);
   },
 );
@@ -32,6 +37,10 @@ export const DELETE = withHandler(
       branchId: auth.branchId,
       actorId: auth.member.id,
       id,
+    });
+    publishPosEvent(auth.branchId, "menu.updated", {
+      action: "item_deleted",
+      itemId: data.id,
     });
     return ok(data);
   },

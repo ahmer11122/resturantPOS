@@ -204,9 +204,19 @@ const snapOf = (f: {
   ]);
 
 export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => void; onSaved: (item: MenuItem) => void; /** the dish to edit; leave out to add a new one */ editing?: MenuItem }) {
-  const { items, save } = useMenu();
+  const { items, save, getImageUrl } = useMenu();
+  const [saving, setSaving] = useState(false);
   // the form's starting point (fixed for this screen's life) and its snapshot
-  const [start] = useState(() => startFrom(editing));
+  const [start] = useState(() => {
+    const base = startFrom(editing);
+    if (editing) {
+      const serverUrl = getImageUrl(editing.id);
+      if (serverUrl) {
+        return { ...base, photo: serverUrl, photoSource: serverUrl };
+      }
+    }
+    return base;
+  });
   const [startSnap] = useState(() => snapOf(start));
   const fileRef = useRef<HTMLInputElement>(null);
   const titleRef = useRef<HTMLTextAreaElement>(null);
@@ -318,9 +328,9 @@ export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => vo
   const takeFile = async (file?: File | null) => {
     if (!file) return;
     if (!file.type.startsWith("image/")) return toast.error("Choose a JPG, PNG or WebP image.");
-    if (file.size > 8 * 1024 * 1024) return toast.error("That photo is over 8 MB. Pick a smaller one.");
+    if (file.size > 5 * 1024 * 1024) return toast.error("That photo is over 5 MB. Pick a smaller one.");
     try {
-      // keep a sharp original to crop from; the editor opens straight away
+      // keep a sharp original to crop from; PhotoEditor uploads the cropped WebP via /api/uploads
       setEditingPhoto({ src: await imageFileToDataUrl(file, 2200) });
     } catch {
       toast.error("Couldn't read that photo. Try another file.");
@@ -345,31 +355,42 @@ export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => vo
     setSizes((l) => l.map((s, i) => (i === 0 ? s : { ...s, price: suggestPrice(firstPrice, template.sizes[i]?.ratio ?? 1) })));
   };
 
-  const submit = () => {
+  const submit = async () => {
+    if (saving) return;
     setTried(true);
     if (!valid) {
       if (problems.name) titleRef.current?.focus();
       toast.error("A couple of things are missing", { description: [problems.name, problems.category, problems.price].filter(Boolean).join(" ") });
       return;
     }
-    if (editing) {
-      if (!dirty) return onClose();
-      // option groups the form doesn't edit (e.g. a choice of meat) are kept as they were
-      const kept = editing.modifiers?.filter((g) => g.type === "single" && g.id !== "spice") ?? [];
-      const modifiers = [...kept, ...(draft.modifiers ?? [])];
-      const item: MenuItem = { ...editing, ...draft, id: editing.id, name: trimmedName, emoji: editing.emoji, modifiers: modifiers.length ? modifiers : undefined };
-      if (photo !== start.photo) setCustomPhoto(editing.id, photo ?? undefined);
-      save(item);
-      toast.success("Changes saved", { description: `${trimmedName} · ${cat?.label}` });
-      return onSaved(item);
+    const safeImageUrl =
+      photo && !photo.startsWith("data:") && !photo.startsWith("blob:")
+        ? photo
+        : "";
+    setSaving(true);
+    try {
+      if (editing) {
+        if (!dirty) return onClose();
+        // option groups the form doesn't edit (e.g. a choice of meat) are kept as they were
+        const kept = editing.modifiers?.filter((g) => g.type === "single" && g.id !== "spice") ?? [];
+        const modifiers = [...kept, ...(draft.modifiers ?? [])];
+        const item: MenuItem = { ...editing, ...draft, id: editing.id, name: trimmedName, emoji: editing.emoji, modifiers: modifiers.length ? modifiers : undefined };
+        const saved = await save(item, { imageUrl: photo !== start.photo ? safeImageUrl : undefined });
+        toast.success("Changes saved", { description: `${saved.name} · ${cat?.label}` });
+        onSaved(saved);
+        return;
+      }
+      const slug = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "item";
+      const id = `${slug}-${Date.now().toString(36).slice(-4)}`;
+      const item: MenuItem = { ...draft, id, name: trimmedName };
+      const saved = await save(item, { imageUrl: safeImageUrl });
+      toast.success(`${saved.name} is on the menu`, { description: `${cat?.label} · ${available ? "available now" : "saved as sold out"}` });
+      onSaved(saved);
+    } catch (err) {
+      toast.error("Could not save item", { description: err instanceof Error ? err.message : "Check permissions and try again." });
+    } finally {
+      setSaving(false);
     }
-    const slug = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "item";
-    const id = `${slug}-${Date.now().toString(36).slice(-4)}`;
-    const item: MenuItem = { ...draft, id, name: trimmedName };
-    if (photo) setCustomPhoto(id, photo);
-    save(item);
-    toast.success(`${trimmedName} is on the menu`, { description: `${cat?.label} · ${available ? "available now" : "saved as sold out"}` });
-    onSaved(item);
   };
 
   const leave = () => (dirty ? setConfirmLeave(true) : onClose());
@@ -379,7 +400,7 @@ export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => vo
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        submit();
+        void submit();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -502,7 +523,7 @@ export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => vo
                   <ImagePlus className="size-5" />
                 </span>
                 <span className="text-[14.5px] font-medium text-[#1c1917] dark:text-white">Add a photo</span>
-                <span className="text-[12.5px] text-[#a8a29e]">Drag it here or click · JPG, PNG or WebP up to 8 MB</span>
+                <span className="text-[12.5px] text-[#a8a29e]">Drag it here or click · JPG, PNG or WebP up to 5 MB</span>
               </button>
             )}
 
@@ -784,10 +805,11 @@ export function AddItemScreen({ onClose, onSaved, editing }: { onClose: () => vo
               <div className="flex items-center justify-end gap-3 border-t border-[#f0eeec] pt-6 dark:border-white/[0.07]">
                 <button
                   type="button"
-                  onClick={submit}
-                  className={cn("flex h-12 items-center justify-center rounded-full px-8 text-[14px] font-semibold text-white transition-colors", valid ? "bg-[#ea580c] shadow-[0_8px_20px_-10px_rgba(234,88,12,0.9)] hover:bg-[#c2410c]" : "bg-[#ea580c]/45")}
+                  disabled={saving}
+                  onClick={() => void submit()}
+                  className={cn("flex h-12 items-center justify-center rounded-full px-8 text-[14px] font-semibold text-white transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-60", valid ? "bg-[#ea580c] shadow-[0_8px_20px_-10px_rgba(234,88,12,0.9)] hover:bg-[#c2410c]" : "bg-[#ea580c]/45")}
                 >
-                  {editing ? "Save changes" : "Save item"}
+                  {saving ? "Saving…" : editing ? "Save changes" : "Save item"}
                 </button>
               </div>
             </div>

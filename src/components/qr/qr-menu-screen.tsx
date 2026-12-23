@@ -26,13 +26,51 @@ import { cn } from "@/lib/utils";
 import { QrCode } from "./qr-code";
 import { useQr } from "./qr-store";
 
+/* ------------------------------------------------------------------ URL helper */
+
+const VALID_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+function normalizeWebsiteAddress(
+  raw: string,
+): { ok: true; origin: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, origin: "" };
+  if (/^https?:\/\/\d+(?::\d+)?(?:\/|$)/i.test(trimmed)) {
+    return { ok: false, error: "Enter a valid hostname or IPv4 address" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Enter a full http:// or https:// address" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "Use http:// or https://" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Remove credentials from the address" };
+  }
+  const host = parsed.hostname;
+  const isBracketedIpv6 = host.startsWith("[") && host.endsWith("]");
+  if (!host || (!isBracketedIpv6 && !VALID_HOSTNAME_RE.test(host))) {
+    return { ok: false, error: "Enter a valid hostname or IP address" };
+  }
+  if (!parsed.origin || parsed.origin === "null") {
+    return { ok: false, error: "Enter a valid web address" };
+  }
+  return { ok: true, origin: parsed.origin };
+}
+
 /* ------------------------------------------------------------------ printed cards */
 
 function PrintCard({ name, link, table, area }: { name: string; link: string; table?: string; area?: string }) {
   return (
     <div className="flex break-inside-avoid flex-col items-center rounded-[14px] border border-[#d6d3d1] px-8 pb-8 pt-9 text-center text-[#1c1917]">
       <p className="text-[22px] font-bold tracking-tight">{name}</p>
-      <p className="mt-1 text-[13px] text-[#57534e]">Scan to see the menu and order</p>
+      <p className="mt-1 text-[13px] text-[#57534e]">
+        {table ? `Scan to order at Table ${table}` : "Scan to see the menu"}
+      </p>
       <QrCode value={link} size={210} className="mt-5" />
       {table ? (
         <>
@@ -56,6 +94,7 @@ export function QrMenuScreen() {
   const [previewing, setPreviewing] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [savingAddress, setSavingAddress] = useState(false);
   const { tables, areas } = useTables();
   const settings = useSettings();
   const [printing, setPrinting] = useState<PrintTarget>(null);
@@ -93,12 +132,28 @@ export function QrMenuScreen() {
     };
   }, [orders, accepted]);
 
-  const saveAddress = () => {
-    const v = draft.trim().replace(/\/+$/, "");
-    if (v && !/^https?:\/\/[^\s/]+\.[^\s]+$/i.test(v)) return toast.error("Enter a full web address", { description: "For example https://order.spiceroute.pk" });
-    setPrefs({ address: v });
-    setEditing(false);
-    toast.success(v ? "The code now opens your web address" : "The code opens this computer on the Wi-Fi again", { description: "Print the table cards again so they carry the new code." });
+  const saveAddress = async () => {
+    if (savingAddress) return;
+    const normalized = normalizeWebsiteAddress(draft);
+    if (!normalized.ok) {
+      toast.error("Enter a valid web address", {
+        description: `${normalized.error}. For example https://order.spiceroute.pk or http://192.168.1.5:3000`,
+      });
+      return;
+    }
+    setSavingAddress(true);
+    try {
+      const ok = await setPrefs({ address: normalized.origin });
+      if (!ok) return;
+      setEditing(false);
+      toast.success(normalized.origin ? "Address saved" : "Address cleared", {
+        description: normalized.origin
+          ? `The code now opens ${normalized.origin}/m. Print the table cards again so they carry the new code.`
+          : "The code opens this computer on the Wi-Fi again. Print the table cards again so they carry the new code.",
+      });
+    } finally {
+      setSavingAddress(false);
+    }
   };
 
   const copyLink = async (url: string, label = "Menu link") => {
@@ -280,7 +335,7 @@ export function QrMenuScreen() {
             {/* ---------------- the code */}
             <aside className="rounded-2xl border bg-card px-6 pb-6 pt-7 text-center lg:sticky lg:top-[1px]">
               <p className="text-[21px] font-bold tracking-tight">{name}</p>
-              <p className="mt-0.5 text-[13px] text-muted-foreground">Scan to see the menu and order</p>
+              <p className="mt-0.5 text-[13px] text-muted-foreground">Scan to see the menu</p>
               <div className="mx-auto mt-5 w-fit rounded-2xl border bg-white p-4">
                 {link ? <QrCode value={link} size={220} title={`QR code for ${link}`} /> : <div className="size-[220px] animate-pulse rounded-lg bg-muted" />}
               </div>
@@ -292,18 +347,18 @@ export function QrMenuScreen() {
                 type="button"
                 disabled={!link}
                 onClick={() => setPrinting("all")}
-                className="mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-brand text-[14px] font-semibold text-brand-foreground transition-colors hover:bg-[#c2410c] disabled:opacity-60"
+                className="mt-5 flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-brand text-[14px] font-semibold text-brand-foreground transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#c2410c] active:scale-[0.97] disabled:opacity-60"
               >
                 <Printer className="size-4" /> Print a card for every table ({tables.length})
               </button>
               <div className="mt-2.5 grid grid-cols-3 gap-2 text-[13.5px] font-medium">
-                <button type="button" disabled={!link} onClick={() => setPrinting("one")} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
+                <button type="button" disabled={!link} onClick={() => setPrinting("one")} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97] disabled:opacity-50">
                   <Printer className="size-4" /> One
                 </button>
-                <button type="button" disabled={!link} onClick={() => void copyLink(link)} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
+                <button type="button" disabled={!link} onClick={() => void copyLink(link)} className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97] disabled:opacity-50">
                   <Copy className="size-4" /> Link
                 </button>
-                <a href={link ? `${link}` : undefined} target="_blank" rel="noreferrer" className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-colors hover:bg-muted">
+                <a href={link ? `${link}` : undefined} target="_blank" rel="noreferrer" className="flex h-10 items-center justify-center gap-1.5 rounded-xl border transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97]">
                   <ExternalLink className="size-4" /> Menu
                 </a>
               </div>
@@ -311,7 +366,7 @@ export function QrMenuScreen() {
                 type="button"
                 disabled={!link}
                 onClick={() => setPreviewing(true)}
-                className="mt-2 flex h-10 w-full items-center justify-center gap-2 rounded-xl border text-[13.5px] font-medium transition-colors hover:bg-muted"
+                className="mt-2 flex h-10 w-full items-center justify-center gap-2 rounded-xl border text-[13.5px] font-medium transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97] disabled:opacity-50"
               >
                 <Smartphone className="size-4" /> See it on a phone
               </button>
@@ -338,23 +393,33 @@ export function QrMenuScreen() {
                     className="mt-2"
                     onSubmit={(e) => {
                       e.preventDefault();
-                      saveAddress();
+                      void saveAddress();
                     }}
                   >
                     <input
                       autoFocus
                       value={draft}
+                      disabled={savingAddress}
                       onChange={(e) => setDraft(e.target.value)}
                       placeholder="https://order.spiceroute.pk"
-                      className="h-10 w-full rounded-xl border bg-background px-3 text-[13.5px] outline-none focus:border-foreground/40"
+                      className="h-10 w-full rounded-xl border bg-background px-3 text-[13.5px] outline-none focus:border-foreground/40 disabled:opacity-60"
                     />
-                    <p className="mt-1.5 text-muted-foreground">Leave it empty to use this computer on the restaurant Wi-Fi.</p>
+                    <p className="mt-1.5 text-muted-foreground">Accepts http:// or https:// (including LAN hosts like http://pos:3000 or IPv4). Leave empty for this computer on Wi-Fi.</p>
                     <div className="mt-2 flex justify-end gap-2 text-[13px] font-medium">
-                      <button type="button" onClick={() => setEditing(false)} className="h-9 rounded-xl border px-3.5 hover:bg-muted">
+                      <button
+                        type="button"
+                        disabled={savingAddress}
+                        onClick={() => setEditing(false)}
+                        className="h-9 rounded-xl border px-3.5 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.97] disabled:opacity-50"
+                      >
                         Cancel
                       </button>
-                      <button type="submit" className="h-9 rounded-xl bg-foreground px-3.5 text-background">
-                        Save
+                      <button
+                        type="submit"
+                        disabled={savingAddress}
+                        className="h-9 rounded-xl bg-foreground px-3.5 text-background transition-[opacity,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-60"
+                      >
+                        {savingAddress ? "Saving…" : "Save"}
                       </button>
                     </div>
                   </form>

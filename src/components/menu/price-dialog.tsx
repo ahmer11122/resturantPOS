@@ -9,7 +9,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { adjustedPrice, useMenu } from "./menu-store";
-import { categories, type CategoryId } from "@/lib/menu-data";
+import { type CategoryId } from "@/lib/menu-data";
+import { useSections } from "@/lib/menu-sections";
 import { fmt } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -17,9 +18,11 @@ const QUICK = [5, 10, 15, -5];
 
 export function PriceDialog() {
   const { items, adjustPrices } = useMenu();
+  const sections = useSections();
   const [open, setOpen] = useState(false);
   const [cat, setCat] = useState<CategoryId | "all">("all");
   const [pct, setPct] = useState(10);
+  const [saving, setSaving] = useState(false);
 
   const hit = items.filter((i) => cat === "all" || i.category === cat);
   const preview = hit.slice(0, 5);
@@ -47,13 +50,11 @@ export function PriceDialog() {
               </SelectTrigger>
               <SelectContent className="rounded-xl">
                 <SelectItem value="all">🍽️ Whole menu</SelectItem>
-                {categories
-                  .filter((c) => c.id !== "all" && c.id !== "popular")
-                  .map((c) => (
-                    <SelectItem key={c.id} value={c.id}>
-                      {c.emoji} {c.label}
-                    </SelectItem>
-                  ))}
+                {sections.map((c) => (
+                  <SelectItem key={c.id} value={c.id}>
+                    {c.emoji} {c.label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -106,15 +107,22 @@ export function PriceDialog() {
             Cancel
           </Button>
           <Button
-            className="rounded-full bg-brand text-brand-foreground hover:bg-brand/90"
-            disabled={!valid || !hit.length}
+            className="rounded-full bg-brand text-brand-foreground transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] hover:bg-brand/90 active:scale-[0.97] disabled:opacity-60"
+            disabled={!valid || !hit.length || saving}
             onClick={() => {
-              const n = adjustPrices(cat, pct);
-              toast.success(`${n} prices ${pct > 0 ? "raised" : "lowered"} by ${Math.abs(pct)}%`, { description: "New orders on the POS use them right away." });
-              setOpen(false);
+              setSaving(true);
+              void adjustPrices(cat, pct)
+                .then((n) => {
+                  toast.success(`${n} prices ${pct > 0 ? "raised" : "lowered"} by ${Math.abs(pct)}%`, { description: "New orders on the POS use them right away." });
+                  setOpen(false);
+                })
+                .catch((err) => {
+                  toast.error("Could not adjust prices", { description: err instanceof Error ? err.message : undefined });
+                })
+                .finally(() => setSaving(false));
             }}
           >
-            Apply to {hit.length} dishes
+            {saving ? "Applying…" : `Apply to ${hit.length} dishes`}
           </Button>
         </DialogFooter>
       </DialogContent>

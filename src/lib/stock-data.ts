@@ -154,8 +154,21 @@ function fromNew(item: NewStockItem, i: number, more: number): StockItem {
   };
 }
 
-/** What the manager can change on an existing item. Name, SKU and category stay as issued. */
-export type ItemEdit = { name: string; unit?: string; category?: string; loc: string; supplierId: string; cost: number; par: number; track: boolean; shelfDays: number };
+/** What the manager can change on an existing item. SKU stays as issued. */
+export type ItemEdit = {
+  name: string;
+  unit?: string;
+  category?: string;
+  loc: string;
+  supplierId: string;
+  cost: number;
+  par: number;
+  min?: number;
+  reorder?: number;
+  perishable?: boolean;
+  track: boolean;
+  shelfDays: number;
+};
 
 /** Lays the manager's edits over an item and works status, days and the suggested order out again. */
 export function applyEdit(s: StockItem, e: ItemEdit): StockItem {

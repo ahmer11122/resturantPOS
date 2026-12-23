@@ -33,6 +33,9 @@ export const PATCH = withHandler(
         station: ticket.station,
         status: ticket.status,
         tableNo: orderRow?.tableNo ?? null,
+        claimedById: ticket.claimedById,
+        claimedByName: ticket.claimedByName,
+        claimedAt: ticket.claimedAt,
       },
       { station: ticket.station },
     );

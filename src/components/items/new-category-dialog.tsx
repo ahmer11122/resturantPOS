@@ -55,6 +55,7 @@ function Form({ initialName, onCancel, onCreated }: { initialName: string; onCan
   const [cropping, setCropping] = useState<{ src: string; edit?: PhotoEdit } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [tried, setTried] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const label = name.trim().replace(/\s+/g, " ");
   const taken = label ? sectionNamed(label) : undefined;
@@ -65,9 +66,9 @@ function Form({ initialName, onCancel, onCreated }: { initialName: string; onCan
   const takeFile = async (file?: File | null) => {
     if (!file) return;
     if (!file.type.startsWith("image/")) return toast.error("Choose a JPG, PNG or WebP image.");
-    if (file.size > 8 * 1024 * 1024) return toast.error("That photo is over 8 MB. Pick a smaller one.");
+    if (file.size > 5 * 1024 * 1024) return toast.error("That photo is over 5 MB. Pick a smaller one.");
     try {
-      // keep a sharp original to crop from; the editor opens straight away
+      // keep a sharp original to crop from; PhotoEditor uploads the cropped WebP via /api/uploads
       setCropping({ src: await imageFileToDataUrl(file, 1600) });
       setLook("photo");
     } catch {
@@ -75,24 +76,34 @@ function Form({ initialName, onCancel, onCreated }: { initialName: string; onCan
     }
   };
 
-  const submit = () => {
+  const submit = async () => {
+    if (saving) return;
     setTried(true);
     if (error) {
       document.getElementById("cat-name")?.focus();
       return;
     }
-    // dishes start on the standard setup; sizes and prep station are chosen per dish on Add item
-    const s = addSection({
-      label,
-      emoji: draft.emoji,
-      photo: draft.photo,
-      tint: draft.tint,
-      foodType: "desi",
-      station: "Kitchen",
-      costRatio: COST_RATIO_FOR.desi,
-    });
-    toast.success(`${s.label} added`, { description: "It's on the POS and on Menu now." });
-    onCreated(s);
+    setSaving(true);
+    try {
+      // dishes start on the standard setup; sizes and prep station are chosen per dish on Add item
+      const s = await addSection({
+        label,
+        emoji: draft.emoji,
+        photo: draft.photo && !draft.photo.startsWith("data:") && !draft.photo.startsWith("blob:") ? draft.photo : undefined,
+        tint: draft.tint,
+        foodType: "desi",
+        station: "Kitchen",
+        costRatio: COST_RATIO_FOR.desi,
+      });
+      toast.success(`${s.label} added`, { description: "It's on the POS and on Menu now." });
+      onCreated(s);
+    } catch (err) {
+      toast.error("Category not saved", {
+        description: err instanceof Error ? err.message : "Check permissions and try again.",
+      });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const showError = (tried && !!error) || !!taken;
@@ -117,12 +128,12 @@ function Form({ initialName, onCancel, onCreated }: { initialName: string; onCan
         className="flex min-h-0 flex-1 flex-col"
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
-            submit();
+            void submit();
           }
         }}
       >
@@ -304,9 +315,10 @@ function Form({ initialName, onCancel, onCreated }: { initialName: string; onCan
             </button>
             <button
               type="submit"
-              className="flex h-11 items-center gap-2 rounded-full bg-[#ea580c] px-6 text-[13.5px] font-semibold text-white transition-colors hover:bg-[#c2410c] active:translate-y-px"
+              disabled={saving}
+              className="flex h-11 items-center gap-2 rounded-full bg-[#ea580c] px-6 text-[13.5px] font-semibold text-white transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] hover:bg-[#c2410c] active:scale-[0.97] disabled:opacity-60"
             >
-              Add
+              {saving ? "Adding…" : "Add"}
             </button>
           </div>
         </footer>

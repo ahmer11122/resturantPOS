@@ -48,6 +48,35 @@ export interface ServerStockItemDto {
   updatedAt: number;
   status: Status;
   value: number;
+  use7: number[];
+  use7Dates: string[];
+  dailyAvg: number | null;
+  daysLeft: number | null;
+  varPct: number | null;
+  deliveryEveryDays: number | null;
+  unitScaleLocked: boolean;
+}
+
+export interface ServerStockMovementDto {
+  id: string;
+  branchId: string;
+  stockItemId: string;
+  kind: "purchase" | "sale_deduct" | "waste" | "return_to_stock" | "count_adjust";
+  qtyDeltaBase: number;
+  qtyDelta: number;
+  unit: string;
+  unitCost: number;
+  refType: string | null;
+  refId: string | null;
+  reason: string;
+  actorId: string | null;
+  actorName: string | null;
+  createdAt: number;
+}
+
+export interface ServerStockDetailDto {
+  item: ServerStockItemDto;
+  movements: ServerStockMovementDto[];
 }
 
 export interface ServerPurchaseOrderLineDto {
@@ -80,6 +109,7 @@ export interface ServerStockBoardDto {
   items: ServerStockItemDto[];
   suppliers: ServerSupplierDto[];
   purchaseOrders: ServerPurchaseOrderDto[];
+  lowStockPct: number;
   summary: {
     totalItems: number;
     totalValue: number;
@@ -107,14 +137,23 @@ export type LiveStockItem = Omit<StockItem, "daily" | "days" | "varPct" | "use7"
   daily: number | null;
   days: number | null;
   varPct: number | null;
-  use7: number[] | null;
+  use7: number[];
+  use7Dates: string[];
   counted: string | null;
   lastCountedAt: number | null;
   deliveryEveryDays: number | null;
+  minLevel: number;
+  maxLevel: number;
+  reorderQty: number;
+  perishable: boolean;
+  track: boolean;
+  shelfDays: number;
+  unitScaleLocked: boolean;
 };
 
 function fmtCounted(ms: number): string {
   return new Date(ms).toLocaleString("en-GB", {
+    timeZone: "Asia/Karachi",
     day: "numeric",
     month: "short",
     hour: "numeric",
@@ -122,12 +161,22 @@ function fmtCounted(ms: number): string {
   });
 }
 
-function toUiStockItem(row: ServerStockItemDto, deliveryEveryDays: number | null): LiveStockItem {
+function toUiStockItem(row: ServerStockItemDto, fallbackDeliveryEveryDays: number | null): LiveStockItem {
   const step = row.unit === "pcs" ? 1 : 0.5;
+  const target = row.parLevel > 0 ? row.parLevel : row.reorderQty;
   const need =
-    row.parLevel > row.onHand
-      ? Math.max(step, Math.ceil((row.parLevel - row.onHand) / step) * step)
+    target > row.onHand
+      ? Math.max(step, Math.ceil((target - row.onHand) / step) * step)
       : 0;
+  const deliveryEveryDays = row.deliveryEveryDays ?? fallbackDeliveryEveryDays;
+  const daily = row.dailyAvg;
+  const days = row.daysLeft;
+  const short =
+    daily !== null &&
+    daily > 0 &&
+    days !== null &&
+    deliveryEveryDays !== null &&
+    days < deliveryEveryDays;
 
   return {
     id: row.id,
@@ -141,18 +190,53 @@ function toUiStockItem(row: ServerStockItemDto, deliveryEveryDays: number | null
     loc: row.location,
     on: row.onHand,
     par: row.parLevel,
-    daily: null,
+    minLevel: row.minLevel,
+    maxLevel: row.maxLevel,
+    reorderQty: row.reorderQty,
+    perishable: row.perishable,
+    track: row.track,
+    shelfDays: row.shelfDays,
+    unitScaleLocked: row.unitScaleLocked,
+    daily,
     exp: row.expiresInDays ?? undefined,
-    varPct: null,
+    varPct: row.varPct,
     counted: row.lastCountedAt ? fmtCounted(row.lastCountedAt) : null,
     lastCountedAt: row.lastCountedAt,
     deliveryEveryDays,
-    days: null,
+    days,
     status: row.status,
-    short: false,
+    short,
     orderQty: row.status === "out" || row.status === "low" || row.status === "expired" ? need : 0,
     value: row.value,
-    use7: null,
+    use7: row.use7 ?? [0, 0, 0, 0, 0, 0, 0],
+    use7Dates: row.use7Dates ?? [],
+  };
+}
+
+export function useStockItemDetailQuery(itemId: string | null) {
+  const session = useSession();
+  const canRead = Boolean(
+    session &&
+      !session.locked &&
+      (session.perms?.includes("menu") || session.perms?.includes("reports")),
+  );
+
+  const query = useQuery({
+    queryKey: ["stock", "detail", session?.branchId ?? "default", itemId],
+    queryFn: () => apiGet<ServerStockDetailDto>(`/api/stock/${encodeURIComponent(itemId!)}`),
+    enabled: Boolean(canRead && itemId),
+    staleTime: 10_000,
+    retry: (failureCount, err) =>
+      !(err instanceof ApiClientError && (err.status === 401 || err.status === 403 || err.status === 404)) &&
+      failureCount < 2,
+  });
+
+  return {
+    data: query.data ?? null,
+    isLoading: Boolean(canRead && itemId && query.isLoading),
+    isError: query.isError,
+    error: query.error instanceof Error ? query.error : null,
+    refetch: query.refetch,
   };
 }
 
@@ -253,6 +337,10 @@ export function useStockQuery() {
         supplierId?: string | null;
         unitCost?: number;
         parLevel?: number;
+        minLevel?: number;
+        maxLevel?: number;
+        reorderQty?: number;
+        perishable?: boolean;
         shelfDays?: number;
         track?: boolean;
         expiresInDays?: number | null;
@@ -356,6 +444,7 @@ export function useStockQuery() {
     items,
     suppliers: serverSuppliers,
     purchaseOrders,
+    lowStockPct: query.data?.lowStockPct ?? 20,
     createItem,
     updateItem,
     deleteItem,

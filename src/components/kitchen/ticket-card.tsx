@@ -110,6 +110,13 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
             <span className={cn("inline-block -rotate-6 rounded-md border-2 px-1.5 py-px text-[14px] font-bold tracking-[0.1em] opacity-90", stamp.cls)}>{stamp.text}</span>
           </span>
         )}
+        {t.claimedByName && !isVoid && (
+          <span className="mt-2 text-center">
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#231d19]/8 px-2 py-0.5 font-sans text-[11px] font-medium text-kot-ink dark:bg-white/10">
+              <HandPlatter className="size-3 shrink-0" /> Picked by {t.claimedByName}
+            </span>
+          </span>
+        )}
 
         <span className="-mx-0.5 my-2.5 border-t-[1.5px] border-dashed border-kot-rule" />
         <ul className="-mx-1.5">
@@ -154,23 +161,23 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
 
       <div className="mt-2.5">
         {isVoid ? (
-          <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#dc2626] hover:bg-[#b91c1c]")}>
+          <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#dc2626] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#b91c1c] active:scale-[0.97]")}>
             <AlertTriangle className="size-[15px]" strokeWidth={2.2} /> Acknowledge void
           </button>
         ) : (
           <>
             {t.status === "new" && (
-              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#ea580c] hover:bg-[#c2410c]")}>
+              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#ea580c] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#c2410c] active:scale-[0.97]")}>
                 <Flame className="size-[15px]" strokeWidth={2.2} /> Start cooking
               </button>
             )}
             {t.status === "preparing" && (
-              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#1c1917] hover:bg-[#292524] dark:bg-[#292524] dark:hover:bg-[#3f3a36]")}>
+              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#1c1917] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#292524] active:scale-[0.97] dark:bg-[#292524] dark:hover:bg-[#3f3a36]")}>
                 <ChefHat className="size-[15px]" strokeWidth={2.2} /> Mark ready
               </button>
             )}
             {t.status === "ready" && (
-              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#16a34a] hover:bg-[#15803d]")}>
+              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#16a34a] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#15803d] active:scale-[0.97]")}>
                 <HandPlatter className="size-[15px]" strokeWidth={2.2} /> Serve · send to waiter
               </button>
             )}

@@ -18,7 +18,7 @@ import { newId } from "@/lib/id";
 import type { PayKind } from "@/lib/pricing";
 import { useSession } from "@/lib/session";
 import type { Settings } from "@/lib/settings";
-import { billCode, dateText, drawerOpens, orderCode, receiptPrintText, timeText, useSettings } from "@/lib/use-settings";
+import { billCode, dateText, formatPrintOutcome, orderCode, timeText, useServerSettings, useSettings, type PrintOutcomeEntry } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
 
 const rs = (n: number) => `Rs ${fmt(n)}`;
@@ -32,7 +32,7 @@ type Wallet = "JazzCash" | "Easypaisa";
 const METHODS: { id: Method; label: string; sub: string; icon: typeof Banknote }[] = [
   { id: "cash", label: "Cash", sub: "Notes & coins", icon: Banknote },
   { id: "card", label: "Bank card", sub: "Debit / credit", icon: CreditCard },
-  { id: "wallet", label: "Wallet", sub: "JazzCash · Easypaisa", icon: Smartphone },
+  { id: "wallet", label: "Wallet", sub: "Manual record", icon: Smartphone },
   { id: "bank", label: "Bank transfer", sub: "IBFT / Raast", icon: Landmark },
   { id: "account", label: "On account", sub: "Pay later", icon: BookUser },
   { id: "coupon", label: "Coupon", sub: "Code or voucher", icon: Ticket },
@@ -149,28 +149,90 @@ function OrderSlip({ order, totals, voucher, tip, tipPct }: { order: Order; tota
   );
 }
 
+/* ---------------------------------------------------------------- browser pre-bill */
+
+interface ActiveBranchInfo {
+  name: string;
+  address: string;
+  phone: string;
+  isOpen: boolean;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function openBrowserPreBill(order: Order, totals: Totals, s: Settings, branch: ActiveBranchInfo): boolean {
+  if (typeof document === "undefined") return false;
+  const now = new Date();
+  const title = s.receiptName || s.name || "Restaurant";
+  const where = order.type === "dine-in" ? (order.table ? `Table ${order.table}` : "Dine-in") : orderLabel(order);
+  const rowsHtml = order.lines
+    .map((l) => {
+      const detail = [l.variant, ...l.modifiers].filter(Boolean).join(" · ");
+      return `<tr><td style="padding:2px 0;vertical-align:top;">${l.qty}× ${escapeHtml(l.name)}${detail ? `<div style="font-size:10px;color:#555;">${escapeHtml(detail)}</div>` : ""}${l.note ? `<div style="font-size:10px;color:#555;">Note: ${escapeHtml(l.note)}</div>` : ""}</td><td style="padding:2px 0;text-align:right;vertical-align:top;white-space:nowrap;">${escapeHtml(fmt(l.qty * l.unitPrice))}</td></tr>`;
+    })
+    .join("");
+  const chargesHtml = chargeLines(totals, order, s)
+    .map((r) => `<div style="display:flex;justify-content:space-between;font-size:11px;"><span>${escapeHtml(r.label)}</span><span>${escapeHtml(r.value)}</span></div>`)
+    .join("");
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"/><title>Pre-bill ${escapeHtml(billCode(order.number, s))}</title><style>@page{margin:6mm}body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#111;margin:0;padding:8px;width:${s.paper === "58" ? "58mm" : "76mm"}}hr{border:0;border-top:1px dashed #666;margin:6px 0}.banner{text-align:center;font-weight:700;font-size:11px;border:1px solid #111;padding:4px 6px;margin:6px 0;letter-spacing:.04em}</style></head><body><div class="banner">PRE-BILL · NOT A TAX RECEIPT</div><div style="text-align:center;font-size:13px;font-weight:700;">${escapeHtml(title.toUpperCase())}</div>${branch.name ? `<div style="text-align:center;font-size:11px;">${escapeHtml(branch.name)}</div>` : ""}${s.showAddress && branch.address ? `<div style="text-align:center;font-size:10px;color:#555;">${escapeHtml(branch.address)}${branch.phone ? ` · Tel ${escapeHtml(branch.phone)}` : ""}</div>` : ""}<hr/><div style="font-size:11px;"><div>Check: <strong>${escapeHtml(billCode(order.number, s))}</strong></div><div>Order: ${escapeHtml(where)}</div><div>Date: ${escapeHtml(`${dateText(now, s)} ${timeText(now, s)}`)}</div></div><hr/><table style="width:100%;border-collapse:collapse;font-size:11px;"><tbody>${rowsHtml}</tbody></table><hr/><div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;"><span>Subtotal</span><span>${escapeHtml(fmt(totals.subtotal))}</span></div>${chargesHtml}<div style="display:flex;justify-content:space-between;font-size:14px;font-weight:700;border-top:2px double #111;border-bottom:2px double #111;padding:4px 0;margin-top:6px;"><span>EST. TOTAL</span><span>${escapeHtml(rs(totals.total))}</span></div><div class="banner" style="margin-top:10px;">PRE-BILL · NOT A TAX RECEIPT</div></body></html>`;
+
+  const iframe = document.createElement("iframe");
+  iframe.style.position = "fixed";
+  iframe.style.right = "0";
+  iframe.style.bottom = "0";
+  iframe.style.width = "0";
+  iframe.style.height = "0";
+  iframe.style.border = "0";
+  iframe.setAttribute("aria-hidden", "true");
+  document.body.appendChild(iframe);
+  const win = iframe.contentWindow;
+  if (!win) {
+    iframe.remove();
+    return false;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  setTimeout(() => {
+    try {
+      win.focus();
+      win.print();
+    } finally {
+      setTimeout(() => iframe.remove(), 1000);
+    }
+  }, 50);
+  return true;
+}
+
 /* ---------------------------------------------------------------- receipt */
 
 const URDU_THANKS = "تشریف آوری کا شکریہ! دوبارہ ضرور آئیں";
 
-/** The receipt as Settings › Billing & receipt lays it out: name, address, tax numbers, lines, QR and footer — drawn as the printed paper slip. */
-function Receipt({ paid }: { paid: Paid }) {
+/** The receipt as Settings › Billing & receipt lays it out: name, address, tax numbers, lines and footer — drawn as the printed paper slip. */
+function Receipt({ paid, branch }: { paid: Paid; branch: ActiveBranchInfo }) {
   const s = useSettings();
   const { order, totals } = paid;
   const voucherUsed = paid.voucher ? Math.min(paid.voucher.value, totals.total) : 0;
-  const branch = s.branches.gulberg;
   const rule = "border-t border-dashed border-[#bdb5ad]";
   return (
     <div className="[filter:drop-shadow(0_1px_1px_rgba(35,29,25,0.08))_drop-shadow(0_6px_14px_rgba(35,29,25,0.08))] print:[filter:none]">
       <div className={cn("receipt bg-white px-5 pt-6 pb-4 font-mono text-[11.5px] leading-[1.55] text-[#231d19]", s.paper === "58" ? "w-[236px]" : "w-[300px]")}>
         <div className="text-center">
           <p className="text-[14px] font-bold tracking-wide uppercase">{s.receiptName || s.name}</p>
-          <p>Gulberg branch</p>
-          {s.showAddress && (
+          {branch.name && <p>{branch.name}</p>}
+          {s.showAddress && (branch.address || branch.phone) && (
             <p className="text-[#5e554d]">
               {branch.address}
-              <br />
-              Tel {branch.phone}
+              {branch.address && branch.phone && <br />}
+              {branch.phone ? `Tel ${branch.phone}` : ""}
             </p>
           )}
           {s.showNtn && (
@@ -390,6 +452,15 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const { dispatch, awaitSync } = usePos();
   const { order, completePayment } = useOrderActions();
   const s = useSettings();
+  const serverSettings = useServerSettings();
+  const activeBranchCfg = session?.branchId ? s.branches[session.branchId] : undefined;
+  const branch: ActiveBranchInfo = {
+    name: serverSettings.data?.branch?.name ?? "",
+    address: serverSettings.data?.branch?.address ?? activeBranchCfg?.address ?? "",
+    phone: serverSettings.data?.branch?.phone ?? activeBranchCfg?.phone ?? s.phone ?? "",
+    isOpen: serverSettings.data?.branch?.isOpen ?? activeBranchCfg?.open ?? true,
+  };
+  const branchPaused = isAuthed && branch.isOpen === false && !order.serverId;
   const shiftQuery = useQuery({
     queryKey: ["shift", "current"],
     queryFn: () => apiGet<{ shift: { id: string; status: string } | null }>("/api/shifts/current"),
@@ -450,7 +521,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     (creditCustomers.length > 0
       ? Boolean(matchedCustomer && due <= matchedCustomer.availableCredit)
       : Boolean(order.customer.name.trim()) && due <= s.creditLimit);
-  const ready = !submitting && shiftOpen && method !== null && (via !== "cash" || cash >= due) && accountOk;
+  const ready = !submitting && shiftOpen && !branchPaused && method !== null && (via !== "cash" || cash >= due) && accountOk;
   const walletName: Wallet = wallets.includes(wallet as never) ? wallet : (wallets[0] ?? "JazzCash");
 
   const applyCode = async () => {
@@ -520,14 +591,84 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     setPromo(null);
   };
 
-  const printBill = () => {
-    toast.success(`Bill ${billCode(order.number, s)} printed for the guest to check`, { description: receiptPrintText(s) });
+  const printBill = async () => {
+    const serverId = order.serverId;
+    if (!serverId) {
+      const opened = openBrowserPreBill(order, totals, s, branch);
+      if (opened) {
+        toast("Order not sent yet — opened browser pre-bill", {
+          description: "Marked PRE-BILL · NOT A TAX RECEIPT.",
+        });
+      } else {
+        toast.error("Could not open browser pre-bill");
+      }
+      return;
+    }
+
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        error?: string;
+        results?: PrintOutcomeEntry[];
+        warnings?: string[];
+      }>(`/api/bills/${encodeURIComponent(serverId)}/print`, {});
+      const results = res.results ?? [];
+      const noConfiguredPrinter =
+        results.length === 0 ||
+        results.every(
+          (r) =>
+            !r.ok &&
+            /no enabled receipt printer/i.test(r.error ?? ""),
+        );
+      if (noConfiguredPrinter) {
+        const opened = openBrowserPreBill(order, totals, s, branch);
+        if (opened) {
+          toast("No receipt printer configured — opened browser pre-bill", {
+            description: "Marked PRE-BILL · NOT A TAX RECEIPT.",
+          });
+        } else {
+          toast.error("No receipt printer configured");
+        }
+        return;
+      }
+
+      const outcome = formatPrintOutcome(results);
+      if (!res.ok) {
+        toast.error("Pre-bill print failed", {
+          description: outcome.summary || res.error || res.warnings?.[0],
+          action: {
+            label: "Retry",
+            onClick: () => {
+              void printBill();
+            },
+          },
+        });
+        return;
+      }
+      toast.success(`Pre-bill ${billCode(order.number, s)} sent`, {
+        description: outcome.summary,
+      });
+    } catch (err) {
+      toast.error("Pre-bill print failed", {
+        description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
+        action: {
+          label: "Retry",
+          onClick: () => {
+            void printBill();
+          },
+        },
+      });
+    }
   };
 
   const pay = async () => {
     if (!ready) return;
     if (!shiftOpen) {
       toast.error("Open a shift before taking payment");
+      return;
+    }
+    if (branchPaused) {
+      toast.error("Branch is paused — reopen it in Settings before creating new orders");
       return;
     }
 
@@ -546,6 +687,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     let finalOrder = order;
     let finalTotals = totals;
     let payPrintWarnings: string[] = [];
+    let payPrintResults: PrintOutcomeEntry[] | undefined;
     let paidServerOrderId: string | undefined = order.serverId;
 
     if (isAuthed) {
@@ -723,6 +865,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             total: number;
           };
           printWarnings?: string[];
+          printResults?: PrintOutcomeEntry[];
         }>(`/api/orders/${encodeURIComponent(serverOrderId)}/pay`, payPayload, {
           idempotencyKey: payKey,
           approvalToken: payApprovalToken,
@@ -731,6 +874,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
         activeIdem = null;
 
         payPrintWarnings = payRes.printWarnings ?? [];
+        payPrintResults = payRes.printResults;
         paidServerOrderId = payRes.order.id;
 
         finalTotals = {
@@ -798,82 +942,123 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
       tip,
       rest: via ? { label, amount: Math.max(0, finalTotals.total - voucherValue), tendered: via === "cash" ? cash : Math.max(0, finalTotals.total - voucherValue) + tip } : null,
       time: timeText(new Date(), s),
-      cashierName: session?.member?.name ?? "Ali",
+      cashierName: session?.member?.name ?? "Staff",
     });
-    // Settings › Payments / Printers & devices: the drawer, and explicit print-failure warning with 1-tap Retry
-    if (via && drawerOpens(via === "cash" ? "cash" : via === "card" ? "card" : via === "wallet" ? "wallet" : "other", s)) {
-      toast("Cash drawer opened", { description: "Close it after giving change." });
-    }
+    // Report only confirmed server print outcomes; never fake drawer-open or receipt-printed toasts.
+    const requestReprint = async (billIdForRetry: string, approvalToken?: string): Promise<void> => {
+      try {
+        const r = await apiPost<{
+          printOk: boolean;
+          printError?: string;
+          printWarnings?: string[];
+          printResults?: PrintOutcomeEntry[];
+        }>(
+          `/api/bills/${encodeURIComponent(billIdForRetry)}/reprint`,
+          { reason: "Retry print after payment" },
+          { approvalToken },
+        );
+        const outcome = r.printResults?.length ? formatPrintOutcome(r.printResults) : null;
+        if (!r.printOk) {
+          toast.error("Receipt print failed", {
+            description: outcome?.summary ?? r.printError ?? r.printWarnings?.[0] ?? "Check the counter printer.",
+            action: { label: "Retry", onClick: () => void requestReprint(billIdForRetry) },
+          });
+        } else {
+          toast.success("Receipt sent to printer", outcome ? { description: outcome.summary } : undefined);
+        }
+      } catch (err) {
+        if (err instanceof ApiClientError && err.code === "APPROVAL_REQUIRED" && !approvalToken) {
+          const approved = await askManagerToken({
+            title: "Approve receipt reprint",
+            detail: billCode(finalOrder.number, s),
+            action: "reprint",
+            entityId: billIdForRetry,
+          });
+          if (approved) await requestReprint(billIdForRetry, approved.approvalToken);
+          return;
+        }
+        toast.error("Receipt print failed", {
+          description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
+          action: { label: "Retry", onClick: () => void requestReprint(billIdForRetry) },
+        });
+      }
+    };
     if (payPrintWarnings.length > 0 && paidServerOrderId) {
       const billIdForRetry = paidServerOrderId;
-      const retryReceipt = async () => {
-        try {
-          const r = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
-            `/api/bills/${encodeURIComponent(billIdForRetry)}/print`,
-            {},
-          );
-          if (!r.ok) {
-            toast.error("Receipt print failed", {
-              description: r.error ?? r.warnings?.[0] ?? "Check the counter printer.",
-              action: { label: "Retry", onClick: () => void retryReceipt() },
-            });
-          } else {
-            toast.success("Receipt printed");
-          }
-        } catch (err) {
-          toast.error("Receipt print failed", {
-            description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
-            action: { label: "Retry", onClick: () => void retryReceipt() },
-          });
-        }
-      };
       toast.error("Receipt print failed (payment saved)", {
         description: payPrintWarnings.join(" · "),
         action: {
           label: "Retry",
           onClick: () => {
-            void retryReceipt();
+            void requestReprint(billIdForRetry);
           },
         },
       });
-    } else if (s.autoPrint) {
-      toast.success("Receipt printed", { description: receiptPrintText(s) });
+    } else if (payPrintResults && payPrintResults.length > 0) {
+      const outcome = formatPrintOutcome(payPrintResults);
+      if (outcome.failed.length > 0) {
+        toast.error("Receipt print failed (payment saved)", {
+          description: outcome.summary,
+          action: paidServerOrderId
+            ? { label: "Retry", onClick: () => void requestReprint(paidServerOrderId!) }
+            : undefined,
+        });
+      } else {
+        toast.success("Receipt sent to printer", { description: outcome.summary });
+      }
     }
   };
 
   if (paid) {
     const change = paid.rest && paid.rest.tendered > paid.rest.amount + paid.tip ? paid.rest.tendered - paid.rest.amount - paid.tip : 0;
-    const handleManualPrint = async () => {
+    const handleManualReprint = async (approvalToken?: string): Promise<void> => {
       const serverId = paid.order.serverId;
       if (!serverId) {
         window.print();
         return;
       }
       try {
-        const res = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
-          `/api/bills/${encodeURIComponent(serverId)}/print`,
-          {},
+        const res = await apiPost<{
+          printOk: boolean;
+          printError?: string;
+          printWarnings?: string[];
+          printResults?: PrintOutcomeEntry[];
+        }>(
+          `/api/bills/${encodeURIComponent(serverId)}/reprint`,
+          { reason: "Receipt reprint from POS" },
+          { approvalToken },
         );
-        if (!res.ok) {
+        const outcome = res.printResults?.length ? formatPrintOutcome(res.printResults) : null;
+        if (!res.printOk) {
           toast.error("Receipt print failed", {
-            description: res.error ?? res.warnings?.[0] ?? "Check the counter printer.",
+            description: outcome?.summary ?? res.printError ?? res.printWarnings?.[0] ?? "Check the counter printer.",
             action: {
               label: "Retry",
               onClick: () => {
-                void handleManualPrint();
+                void handleManualReprint();
               },
             },
           });
           return;
         }
-        toast.success("Receipt sent to printer");
+        toast.success("Receipt sent to printer", outcome ? { description: outcome.summary } : undefined);
       } catch (err) {
+        if (err instanceof ApiClientError && err.code === "APPROVAL_REQUIRED" && !approvalToken) {
+          const approved = await askManagerToken({
+            title: "Approve receipt reprint",
+            detail: billCode(paid.order.number, s),
+            action: "reprint",
+            entityId: serverId,
+          });
+          if (approved) await handleManualReprint(approved.approvalToken);
+          return;
+        }
         toast.error("Receipt print failed", {
           description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
           action: {
             label: "Retry",
             onClick: () => {
-              void handleManualPrint();
+              void handleManualReprint();
             },
           },
         });
@@ -886,14 +1071,14 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           {rs(paid.totals.total + paid.tip)} paid{change > 0 ? `, give ${rs(change)} change` : ""}
         </DialogDescription>
         <FitSlip reserve={140}>
-          <Receipt paid={paid} />
+          <Receipt paid={paid} branch={branch} />
         </FitSlip>
         <div className={cn("mx-auto mt-5 grid grid-cols-2 gap-2", s.paper === "58" ? "w-[236px]" : "w-[300px]")}>
-          <button type="button" onClick={() => void handleManualPrint()} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#ddd5cc] bg-white text-[13.5px] font-medium transition-colors hover:border-[#c9bfb5] dark:border-white/10 dark:bg-white/5">
+          <button type="button" onClick={() => void handleManualReprint()} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#ddd5cc] bg-white text-[13.5px] font-medium transition-[border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[#c9bfb5] active:scale-[0.97] dark:border-white/10 dark:bg-white/5">
             <Printer className="size-4" /> {s.autoPrint ? "Print again" : "Print"}
             {s.copies > 1 ? ` × ${s.copies}` : ""}
           </button>
-          <button type="button" autoFocus onClick={onClose} className="h-11 rounded-xl bg-[#ea580c] text-[13.5px] font-semibold text-white transition-colors hover:bg-[#dc520b]">
+          <button type="button" autoFocus onClick={onClose} className="h-11 rounded-xl bg-[#ea580c] text-[13.5px] font-semibold text-white transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#dc520b] active:scale-[0.97]">
             New order
           </button>
         </div>
@@ -918,7 +1103,9 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
 
   const cta = !shiftOpen
     ? "Open a shift first"
-    : submitting
+    : branchPaused
+      ? "Branch is paused"
+      : submitting
       ? "Recording payment…"
       : method === null
         ? "No payment method is switched on"
@@ -1066,8 +1253,12 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                 {method === "card" && <CardPanel due={charge} brand={brand} setBrand={setBrand} approval={approval} setApproval={setApproval} />}
                 {method === "wallet" && (
                   <Prompt icon={Smartphone} title={`Ask for ${rs(charge)} on ${walletName}`} grow>
-                    The guest sends it to the restaurant&apos;s {walletName} account or scans the till QR. Confirm once the payment message arrives.
-                    {!(walletName === "JazzCash" ? s.connected.jazzcash : s.connected.easypaisa) && <span className="mt-1 block text-[#b45309] dark:text-[#fcd34d]">{walletName} is not connected in Settings, so check the payment on your phone.</span>}
+                    <span className="mb-1.5 inline-flex items-center rounded-full border border-[#d6ccc1] bg-[#f8f5f1] px-2 py-0.5 text-[11px] font-semibold tracking-wide text-[#5e554d] uppercase dark:border-white/15 dark:bg-white/10 dark:text-white/80">
+                      Manual record
+                    </span>
+                    <span className="block">
+                      The guest sends it to the restaurant&apos;s {walletName} account or scans the till QR. Confirm the transfer in your {walletName} app before completing.
+                    </span>
                   </Prompt>
                 )}
                 {method === "bank" && (
@@ -1159,10 +1350,15 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                 )}
                 {/* Settings › Billing › print the bill before payment */}
                 {s.printBeforePay && (
-                  <button type="button" onClick={printBill} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#e7e1da] text-[13.5px] font-medium transition-colors hover:border-[#cfc6bc] dark:border-white/10">
+                  <button type="button" onClick={() => void printBill()} className="flex h-11 items-center justify-center gap-2 rounded-xl border border-[#e7e1da] text-[13.5px] font-medium transition-[border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[#cfc6bc] active:scale-[0.97] dark:border-white/10">
                     <Printer className="size-4" /> Print bill
                   </button>
                 )}
+              </div>
+            )}
+            {branchPaused && (
+              <div className="rounded-lg border border-red-300/70 bg-red-50 px-3 py-2 text-[12.5px] text-red-900 dark:border-red-500/30 dark:bg-red-950/40 dark:text-red-200">
+                Branch is paused. Reopen it in Settings before creating new orders.
               </div>
             )}
             {!shiftOpen && (

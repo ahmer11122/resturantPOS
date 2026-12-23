@@ -36,6 +36,7 @@ export const marginOf = (i: MenuItem) => {
 export interface Removed {
   item: MenuItem;
   index: number;
+  imageUrl?: string;
 }
 
 interface MenuState {
@@ -44,16 +45,17 @@ interface MenuState {
   isError: boolean;
   error: Error | null;
   refetch: () => void;
-  save: (item: MenuItem) => void;
-  remove: (id: string) => void;
+  getImageUrl: (id: string) => string;
+  save: (item: MenuItem, opts?: { imageUrl?: string }) => Promise<MenuItem>;
+  remove: (id: string) => Promise<boolean>;
   /** delete several items; returns them with their places so the delete can be undone */
   removeMany: (ids: string[]) => Removed[];
   /** put deleted items back where they were */
   restore: (removed: Removed[]) => void;
-  toggleSoldOut: (id: string) => void;
-  togglePopular: (id: string) => void;
+  toggleSoldOut: (id: string) => Promise<boolean>;
+  togglePopular: (id: string) => Promise<boolean>;
   /** raise (or lower) every price in a category by a percentage, rounded to Rs 5 / Rs 10 */
-  adjustPrices: (category: CategoryId | "all", pct: number) => number;
+  adjustPrices: (category: CategoryId | "all", pct: number) => Promise<number>;
 }
 
 interface ServerMenuItem {
@@ -101,8 +103,18 @@ function fromServerItem(s: ServerMenuItem): MenuItem {
   };
 }
 
-function toServerItemPayload(item: MenuItem) {
-  const imageUrl = getCustomPhoto(item.id) ?? "";
+function isSafeImageUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (lower.startsWith("blob:") || lower.startsWith("data:") || lower.startsWith("javascript:")) {
+    return false;
+  }
+  return true;
+}
+
+function toServerItemPayload(item: MenuItem, explicitImageUrl?: string) {
+  const candidate = explicitImageUrl !== undefined ? explicitImageUrl : getCustomPhoto(item.id);
+  const imageUrl = isSafeImageUrl(candidate) ? candidate : "";
   return {
     id: item.id,
     sectionId: item.category,
@@ -150,11 +162,15 @@ export function MenuProvider({ children }: { children: ReactNode }) {
   const effectiveData = query.data ?? cachedMenu;
   const isLoading = enabled && query.isLoading && !effectiveData;
   const isError = enabled && query.isError && !effectiveData;
-  const error = isError
-    ? query.error instanceof Error
-      ? query.error
-      : new Error("Could not load menu from the server.")
-    : null;
+  const error = useMemo(
+    () =>
+      isError
+        ? query.error instanceof Error
+          ? query.error
+          : new Error("Could not load menu from the server.")
+        : null,
+    [isError, query.error],
+  );
   const refetch = useCallback(() => {
     void queryRefetch();
   }, [queryRefetch]);
@@ -164,8 +180,10 @@ export function MenuProvider({ children }: { children: ReactNode }) {
     hydrateSectionsFromServer(effectiveData.sections);
     hydrateFoodTypesFromServer(effectiveData.foodTypes);
     for (const s of effectiveData.items) {
-      if (s.imageUrl && s.imageUrl.startsWith("/api/uploads/")) {
+      if (isSafeImageUrl(s.imageUrl)) {
         setCustomPhoto(s.id, s.imageUrl);
+      } else {
+        setCustomPhoto(s.id, undefined);
       }
     }
     if (query.data) {
@@ -178,10 +196,27 @@ export function MenuProvider({ children }: { children: ReactNode }) {
     [effectiveData],
   );
 
+  const imageUrlMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (effectiveData) {
+      for (const s of effectiveData.items) {
+        if (s.imageUrl) map.set(s.id, s.imageUrl);
+      }
+    }
+    return map;
+  }, [effectiveData]);
+
   const itemsRef = useRef(items);
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
+
+  const imageUrlMapRef = useRef(imageUrlMap);
+  useEffect(() => {
+    imageUrlMapRef.current = imageUrlMap;
+  }, [imageUrlMap]);
+
+  const getImageUrl = useCallback((id: string) => imageUrlMap.get(id) ?? "", [imageUrlMap]);
 
   const updateCache = useCallback(
     (updater: (prev: ServerMenuItem[]) => ServerMenuItem[]) => {
@@ -197,14 +232,19 @@ export function MenuProvider({ children }: { children: ReactNode }) {
   }, [queryClient]);
 
   const save = useCallback(
-    (item: MenuItem) => {
+    async (item: MenuItem, opts?: { imageUrl?: string }): Promise<MenuItem> => {
       const fixed: MenuItem = item.variants?.length
         ? { ...item, price: Math.min(...item.variants.map((v) => v.price)) }
         : { ...item, variants: undefined };
 
       const exists = itemsRef.current.some((x) => x.id === fixed.id);
-      const payload = toServerItemPayload(fixed);
+      const preservedUrl =
+        opts?.imageUrl !== undefined
+          ? opts.imageUrl
+          : imageUrlMapRef.current.get(fixed.id) ?? (isSafeImageUrl(getCustomPhoto(fixed.id)) ? getCustomPhoto(fixed.id) : "");
+      const payload = toServerItemPayload(fixed, preservedUrl);
 
+      const snapshot = queryClient.getQueryData<ServerMenuResponse>(MENU_QUERY_KEY);
       const optimistic: ServerMenuItem = {
         id: payload.id,
         sectionId: payload.sectionId,
@@ -229,92 +269,138 @@ export function MenuProvider({ children }: { children: ReactNode }) {
           : [optimistic, ...prev],
       );
 
-      const req = exists
-        ? apiPatch(`/api/menu/items/${encodeURIComponent(fixed.id)}`, payload)
-        : apiPost("/api/menu/items", payload);
-
-      void req
-        .then(() => invalidate())
-        .catch((err) => {
-          toast.error("Could not save menu item", { description: err instanceof Error ? err.message : undefined });
-          invalidate();
-        });
+      try {
+        const savedServer = exists
+          ? await apiPatch<ServerMenuItem>(`/api/menu/items/${encodeURIComponent(fixed.id)}`, payload)
+          : await apiPost<ServerMenuItem>("/api/menu/items", payload);
+        updateCache((prev) =>
+          prev.some((x) => x.id === savedServer.id)
+            ? prev.map((x) => (x.id === savedServer.id ? savedServer : x))
+            : [savedServer, ...prev],
+        );
+        setCustomPhoto(savedServer.id, isSafeImageUrl(savedServer.imageUrl) ? savedServer.imageUrl : undefined);
+        invalidate();
+        return fromServerItem(savedServer);
+      } catch (err) {
+        if (snapshot) {
+          queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, snapshot);
+        }
+        invalidate();
+        throw err;
+      }
     },
-    [updateCache, invalidate],
+    [queryClient, updateCache, invalidate],
   );
 
   const remove = useCallback(
-    (id: string) => {
+    async (id: string): Promise<boolean> => {
+      const snapshot = queryClient.getQueryData<ServerMenuResponse>(MENU_QUERY_KEY);
       updateCache((prev) => prev.filter((x) => x.id !== id));
-      void apiDelete(`/api/menu/items/${encodeURIComponent(id)}`)
-        .then(() => invalidate())
-        .catch((err) => {
-          toast.error("Could not delete menu item", { description: err instanceof Error ? err.message : undefined });
-          invalidate();
-        });
+      try {
+        await apiDelete(`/api/menu/items/${encodeURIComponent(id)}`);
+        invalidate();
+        return true;
+      } catch (err) {
+        if (snapshot) {
+          queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, snapshot);
+        }
+        toast.error("Could not delete menu item", { description: err instanceof Error ? err.message : undefined });
+        invalidate();
+        return false;
+      }
     },
-    [updateCache, invalidate],
+    [queryClient, updateCache, invalidate],
   );
 
   const removeMany = useCallback(
     (ids: string[]) => {
       const gone = new Set(ids);
-      const removed = itemsRef.current.flatMap((item, index) => (gone.has(item.id) ? [{ item, index }] : []));
+      const removed = itemsRef.current.flatMap((item, index) =>
+        gone.has(item.id)
+          ? [{ item, index, imageUrl: imageUrlMapRef.current.get(item.id) ?? "" }]
+          : [],
+      );
+      const snapshot = queryClient.getQueryData<ServerMenuResponse>(MENU_QUERY_KEY);
       updateCache((prev) => prev.filter((x) => !gone.has(x.id)));
       void Promise.all(ids.map((id) => apiDelete(`/api/menu/items/${encodeURIComponent(id)}`)))
         .then(() => invalidate())
         .catch((err) => {
+          if (snapshot) {
+            queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, snapshot);
+          }
           toast.error("Could not delete selected items", { description: err instanceof Error ? err.message : undefined });
           invalidate();
         });
       return removed;
     },
-    [updateCache, invalidate],
+    [queryClient, updateCache, invalidate],
   );
 
   const restore = useCallback(
     (removed: Removed[]) => {
       const ordered = [...removed].sort((a, b) => a.index - b.index);
-      void Promise.all(ordered.map((r) => apiPost("/api/menu/items", toServerItemPayload(r.item))))
+      void Promise.all(
+        ordered.map((r) => {
+          const url = r.imageUrl ?? imageUrlMapRef.current.get(r.item.id) ?? "";
+          return apiPost("/api/menu/items", toServerItemPayload(r.item, url));
+        }),
+      )
         .then(() => invalidate())
-        .catch(() => invalidate());
+        .catch((err) => {
+          toast.error("Could not restore items", { description: err instanceof Error ? err.message : undefined });
+          invalidate();
+        });
     },
     [invalidate],
   );
 
   const toggleSoldOut = useCallback(
-    (id: string) => {
+    async (id: string): Promise<boolean> => {
       const curr = itemsRef.current.find((x) => x.id === id);
       const next = curr ? !curr.soldOut : true;
+      const snapshot = queryClient.getQueryData<ServerMenuResponse>(MENU_QUERY_KEY);
       updateCache((prev) => prev.map((x) => (x.id === id ? { ...x, soldOut: next } : x)));
-      void apiPatch(`/api/menu/items/${encodeURIComponent(id)}/sold-out`, { soldOut: next })
-        .then(() => invalidate())
-        .catch((err) => {
-          toast.error("Could not update availability", { description: err instanceof Error ? err.message : undefined });
-          invalidate();
-        });
+      try {
+        await apiPatch(`/api/menu/items/${encodeURIComponent(id)}/sold-out`, { soldOut: next });
+        invalidate();
+        return true;
+      } catch (err) {
+        if (snapshot) {
+          queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, snapshot);
+        }
+        toast.error("Could not update availability", { description: err instanceof Error ? err.message : undefined });
+        invalidate();
+        return false;
+      }
     },
-    [updateCache, invalidate],
+    [queryClient, updateCache, invalidate],
   );
 
   const togglePopular = useCallback(
-    (id: string) => {
+    async (id: string): Promise<boolean> => {
       const curr = itemsRef.current.find((x) => x.id === id);
       const next = curr ? !curr.popular : true;
+      const snapshot = queryClient.getQueryData<ServerMenuResponse>(MENU_QUERY_KEY);
       updateCache((prev) => prev.map((x) => (x.id === id ? { ...x, popular: next } : x)));
-      void apiPatch(`/api/menu/items/${encodeURIComponent(id)}`, { popular: next })
-        .then(() => invalidate())
-        .catch((err) => {
-          toast.error("Could not update item", { description: err instanceof Error ? err.message : undefined });
-          invalidate();
-        });
+      try {
+        await apiPatch(`/api/menu/items/${encodeURIComponent(id)}`, { popular: next });
+        invalidate();
+        return true;
+      } catch (err) {
+        if (snapshot) {
+          queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, snapshot);
+        }
+        toast.error("Could not update item", { description: err instanceof Error ? err.message : undefined });
+        invalidate();
+        return false;
+      }
     },
-    [updateCache, invalidate],
+    [queryClient, updateCache, invalidate],
   );
 
   const adjustPrices = useCallback(
-    (category: CategoryId | "all", pct: number) => {
-      const hit = itemsRef.current.filter((i) => category === "all" || i.category === category);
+    async (category: CategoryId | "all", pct: number): Promise<number> => {
+      const snapshot = queryClient.getQueryData<ServerMenuResponse>(MENU_QUERY_KEY);
       updateCache((prev) =>
         prev.map((i) => {
           if (category !== "all" && i.sectionId !== category) return i;
@@ -323,15 +409,22 @@ export function MenuProvider({ children }: { children: ReactNode }) {
           return { ...i, basePrice, variants };
         }),
       );
-      void apiPost("/api/menu/items/bulk-price", { sectionId: category, pct })
-        .then(() => invalidate())
-        .catch((err) => {
-          toast.error("Could not adjust prices", { description: err instanceof Error ? err.message : undefined });
-          invalidate();
+      try {
+        const res = await apiPost<{ updatedCount: number }>("/api/menu/items/bulk-price", {
+          sectionId: category,
+          pct,
         });
-      return hit.length;
+        invalidate();
+        return res.updatedCount;
+      } catch (err) {
+        if (snapshot) {
+          queryClient.setQueryData<ServerMenuResponse>(MENU_QUERY_KEY, snapshot);
+        }
+        invalidate();
+        throw err;
+      }
     },
-    [updateCache, invalidate],
+    [queryClient, updateCache, invalidate],
   );
 
   const value = useMemo<MenuState>(
@@ -341,6 +434,7 @@ export function MenuProvider({ children }: { children: ReactNode }) {
       isError,
       error,
       refetch,
+      getImageUrl,
       save,
       remove,
       removeMany,
@@ -349,7 +443,7 @@ export function MenuProvider({ children }: { children: ReactNode }) {
       togglePopular,
       adjustPrices,
     }),
-    [items, isLoading, isError, error, refetch, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices],
+    [items, isLoading, isError, error, refetch, getImageUrl, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

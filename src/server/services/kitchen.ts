@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { newId } from "@/lib/id";
 import type { KdsStation, RoleId } from "@/lib/permissions";
 import type {
@@ -344,6 +344,96 @@ export function updateKitchenTicketStatus(
       })
       .where(eq(kitchenTickets.id, ticketId))
       .run();
+
+    const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
+    return toTicketDto(updated);
+  });
+}
+
+/**
+ * Atomically claims (or releases) a kitchen ticket for waiter pickup.
+ * Uses a conditional `WHERE claimed_by_id IS NULL` update inside a sync SQLite tx so two waiters
+ * cannot claim the same order concurrently.
+ */
+export function claimKitchenTicket(
+  db: PosDb,
+  opts: { auth: AuthContext; ticketId: string; release?: boolean },
+): KitchenTicketDto {
+  const { auth, ticketId, release } = opts;
+  assertKitchenAccess(auth);
+
+  return db.transaction((tx) => {
+    const row = tx
+      .select()
+      .from(kitchenTickets)
+      .where(and(eq(kitchenTickets.id, ticketId), eq(kitchenTickets.branchId, auth.branchId)))
+      .get();
+    if (!row) {
+      throw new ApiError(404, "TICKET_NOT_FOUND", `Kitchen ticket "${ticketId}" not found`);
+    }
+    assertTicketStationAccess(auth, row.station);
+
+    if (release) {
+      if (row.claimedById === null) {
+        return toTicketDto(row);
+      }
+      if (row.claimedById !== auth.member.id && auth.member.role !== "manager") {
+        throw new ApiError(
+          403,
+          "FORBIDDEN",
+          `Only ${row.claimedByName ?? "the waiter who picked this up"} or a manager can release it`,
+        );
+      }
+      tx.update(kitchenTickets)
+        .set({
+          claimedById: null,
+          claimedByName: null,
+          claimedAt: null,
+        })
+        .where(and(eq(kitchenTickets.id, ticketId), eq(kitchenTickets.branchId, auth.branchId)))
+        .run();
+
+      const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
+      return toTicketDto(updated);
+    }
+
+    if (row.status === "served") {
+      throw new ApiError(409, "ALREADY_SERVED", "Ticket has already been served");
+    }
+
+    const now = Date.now();
+    const res = tx
+      .update(kitchenTickets)
+      .set({
+        claimedById: auth.member.id,
+        claimedByName: auth.member.name,
+        claimedAt: now,
+      })
+      .where(
+        and(
+          eq(kitchenTickets.id, ticketId),
+          eq(kitchenTickets.branchId, auth.branchId),
+          isNull(kitchenTickets.claimedById),
+        ),
+      )
+      .run();
+
+    if (res.changes === 0) {
+      const current = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
+      if (current.claimedById === auth.member.id) {
+        return toTicketDto(current);
+      }
+      throw new ApiError(
+        409,
+        "ALREADY_CLAIMED",
+        `Already picked up by ${current.claimedByName ?? "another waiter"}`,
+        {
+          claimedById: current.claimedById,
+          claimedByName: current.claimedByName,
+          claimedAt: current.claimedAt,
+        },
+      );
+    }
 
     const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
     return toTicketDto(updated);
