@@ -2,10 +2,10 @@
 
 import { useCallback, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api-client";
+import { ApiClientError, apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api-client";
 import { newId } from "@/lib/id";
 import { useSession } from "@/lib/session";
-import { DELIVERY, type CustomSupplier, type Status, type StockItem } from "@/lib/stock-data";
+import type { CustomSupplier, Status, StockItem } from "@/lib/stock-data";
 
 export interface ServerSupplierDto {
   id: string;
@@ -103,8 +103,17 @@ export interface ServerReconcileReportDto {
   }>;
 }
 
-function fmtCounted(ms: number | null): string {
-  if (!ms) return "Not counted";
+export type LiveStockItem = Omit<StockItem, "daily" | "days" | "varPct" | "use7" | "counted"> & {
+  daily: number | null;
+  days: number | null;
+  varPct: number | null;
+  use7: number[] | null;
+  counted: string | null;
+  lastCountedAt: number | null;
+  deliveryEveryDays: number | null;
+};
+
+function fmtCounted(ms: number): string {
   return new Date(ms).toLocaleString("en-GB", {
     day: "numeric",
     month: "short",
@@ -113,17 +122,12 @@ function fmtCounted(ms: number | null): string {
   });
 }
 
-function toUiStockItem(row: ServerStockItemDto): StockItem {
+function toUiStockItem(row: ServerStockItemDto, deliveryEveryDays: number | null): LiveStockItem {
   const step = row.unit === "pcs" ? 1 : 0.5;
   const need =
     row.parLevel > row.onHand
       ? Math.max(step, Math.ceil((row.parLevel - row.onHand) / step) * step)
       : 0;
-  const supplierId = row.supplierId ?? "";
-  const delivery = supplierId ? DELIVERY[supplierId] : undefined;
-  const daily = row.parLevel > 0 ? Math.max(0.1, Math.round((row.parLevel / 5) * 10) / 10) : 0;
-  const days = daily > 0 ? Math.max(0, row.onHand / daily) : 99;
-  const short = daily > 0 && Boolean(delivery) && days < (delivery?.inDays ?? 1);
 
   return {
     id: row.id,
@@ -132,21 +136,23 @@ function toUiStockItem(row: ServerStockItemDto): StockItem {
     name: row.name,
     unit: row.unit,
     cost: row.unitCost,
-    supplierId,
+    supplierId: row.supplierId ?? "",
     supplier: row.supplierName,
     loc: row.location,
     on: row.onHand,
     par: row.parLevel,
-    daily,
+    daily: null,
     exp: row.expiresInDays ?? undefined,
-    varPct: 0,
-    counted: fmtCounted(row.lastCountedAt),
-    days,
+    varPct: null,
+    counted: row.lastCountedAt ? fmtCounted(row.lastCountedAt) : null,
+    lastCountedAt: row.lastCountedAt,
+    deliveryEveryDays,
+    days: null,
     status: row.status,
-    short,
+    short: false,
     orderQty: row.status === "out" || row.status === "low" || row.status === "expired" ? need : 0,
     value: row.value,
-    use7: [0, 0, 0, 0, 0, 0, 0],
+    use7: null,
   };
 }
 
@@ -166,16 +172,34 @@ export function useStockQuery() {
     queryFn: () => apiGet<ServerStockBoardDto>("/api/stock"),
     enabled: canRead,
     staleTime: 10_000,
+    retry: (failureCount, err) =>
+      !(err instanceof ApiClientError && (err.status === 401 || err.status === 403)) &&
+      failureCount < 2,
   });
+
+  const { refetch: queryRefetch } = query;
+  const refetch = useCallback(() => {
+    void queryRefetch();
+  }, [queryRefetch]);
 
   const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["stock"] });
   }, [queryClient]);
 
-  const items = useMemo(
-    () => (query.data ? query.data.items.map(toUiStockItem) : null),
-    [query.data],
+  const isForbidden = Boolean(
+    (session && !session.locked && !canRead) ||
+      (query.error instanceof ApiClientError && query.error.status === 403),
   );
+
+  const items = useMemo<LiveStockItem[]>(() => {
+    if (!query.data) return [];
+    const deliveryBySupplier = new Map<string, number>(
+      query.data.suppliers.map((s) => [s.id, s.deliveryEveryDays]),
+    );
+    return query.data.items.map((row) =>
+      toUiStockItem(row, row.supplierId ? (deliveryBySupplier.get(row.supplierId) ?? null) : null),
+    );
+  }, [query.data]);
 
   const serverSuppliers = useMemo<CustomSupplier[]>(
     () =>
@@ -324,7 +348,11 @@ export function useStockQuery() {
     canRead,
     canWrite,
     isLive: query.isSuccess,
-    isLoading: query.isLoading,
+    isLoading: Boolean(canRead && query.isLoading),
+    isError: query.isError,
+    isForbidden,
+    error: query.error instanceof Error ? query.error : null,
+    refetch,
     items,
     suppliers: serverSuppliers,
     purchaseOrders,

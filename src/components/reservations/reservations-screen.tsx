@@ -4,7 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { Armchair, GanttChart, PanelsLeftBottom, Plus, Search } from "lucide-react";
+import { AlertCircle, Armchair, GanttChart, PanelsLeftBottom, Plus, RefreshCw, Search } from "lucide-react";
+import { Skeleton } from "@/components/ui/skeleton";
+import { STAT_GRID } from "@/components/stat-card-style";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { useTables } from "@/components/tables/tables-store";
 import { useReservations } from "./reservations-store";
@@ -56,9 +58,9 @@ function Segmented<T extends string>({ value, options, onChange, label, id }: { 
 }
 
 export function ReservationsScreen() {
-  const { now } = useDashboard();
+  const { branch, now } = useDashboard();
   const { tables } = useTables();
-  const { bookings, setStatus } = useReservations();
+  const { bookings, isLoading, isError, error, refetch, setStatus } = useReservations();
 
   const [day, setDay] = useState(0);
   const [view, setView] = useState<View>("book");
@@ -155,7 +157,7 @@ export function ReservationsScreen() {
       <div className="space-y-5 p-4 sm:p-6 md:px-px md:pt-px">
         {/* heading, the week, search and views; 16px above the cards, as on every screen */}
         <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-4">
-          <ScreenHeading className="shrink-0" trail={[{ label: "Restaurant" }, { label: "Reservations" }]} title="Reservations" description="Gulberg · reservation book" />
+          <ScreenHeading className="shrink-0" trail={[{ label: "Restaurant" }, { label: "Reservations" }]} title="Reservations" description={`${branch.name} · reservation book`} />
 
           <div className="order-last flex max-w-full gap-1.5 overflow-x-auto rounded-2xl border bg-muted/40 p-[5px] [scrollbar-width:none] min-[1760px]:order-none" role="tablist" aria-label="Day">
             {Array.from({ length: DAYS }, (_, d) => (
@@ -217,6 +219,39 @@ export function ReservationsScreen() {
           </div>
         </div>
 
+        {isLoading ? (
+          <div className="space-y-5" aria-busy="true" aria-label="Loading reservations">
+            <div className={STAT_GRID}>
+              {[0, 1, 2, 3].map((i) => (
+                <Skeleton key={i} className="h-[140px] rounded-[23px]" />
+              ))}
+            </div>
+            <div className="grid items-start gap-5 lg:grid-cols-[minmax(380px,480px)_1fr]">
+              <Skeleton className="h-[520px] rounded-[22px]" />
+              <Skeleton className="h-[520px] rounded-[22px]" />
+            </div>
+          </div>
+        ) : isError ? (
+          <div className="grid place-items-center gap-3 rounded-[22px] border bg-card px-6 py-20 text-center">
+            <span className="grid size-12 place-items-center rounded-full bg-destructive/10 text-destructive">
+              <AlertCircle className="size-6" />
+            </span>
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-foreground">Unable to load reservations</h2>
+              <p className="max-w-sm text-sm text-muted-foreground">
+                {error?.message || "Check your connection and try again. Bookings will appear once the server responds."}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={refetch}
+              className="mt-1 inline-flex h-10 items-center gap-2 rounded-xl bg-foreground px-5 text-sm font-semibold text-background transition-[transform,opacity] duration-150 ease-[var(--ease-out)] hover:opacity-90 active:scale-[0.97]"
+            >
+              <RefreshCw className="size-4" /> Retry
+            </button>
+          </div>
+        ) : (
+        <>
         <ReservationStatCards bookings={ofDay} today={day === 0} />
 
         {view === "book" ? (
@@ -259,6 +294,8 @@ export function ReservationsScreen() {
           </div>
         ) : (
           timelineCard
+        )}
+        </>
         )}
       </div>
 

@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api-client";
 import { hydrateFoodTypesFromServer } from "@/lib/custom-food-types";
 import { getCustomPhoto, setCustomPhoto } from "@/lib/custom-photos";
-import { menu as seed, type CategoryId, type DealPart, type MenuItem, type ModifierGroup, type Variant } from "@/lib/menu-data";
+import { type CategoryId, type DealPart, type MenuItem, type ModifierGroup, type Variant } from "@/lib/menu-data";
 import { costRatioOf, hydrateSectionsFromServer, type ServerMenuSectionSnapshot } from "@/lib/menu-sections";
 import { loadCachedMenuSnapshot, saveCachedMenuSnapshot } from "@/lib/offline/db";
 import { useSession } from "@/lib/session";
@@ -40,6 +40,10 @@ export interface Removed {
 
 interface MenuState {
   items: MenuItem[];
+  isLoading: boolean;
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
   save: (item: MenuItem) => void;
   remove: (id: string) => void;
   /** delete several items; returns them with their places so the delete can be undone */
@@ -78,7 +82,6 @@ interface ServerMenuResponse {
 
 const Ctx = createContext<MenuState | null>(null);
 const MENU_QUERY_KEY = ["menu"] as const;
-const SEED: MenuItem[] = seed.map((i) => ({ ...i, cost: costOf(i) }));
 
 function fromServerItem(s: ServerMenuItem): MenuItem {
   return {
@@ -143,7 +146,18 @@ export function MenuProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const { refetch: queryRefetch } = query;
   const effectiveData = query.data ?? cachedMenu;
+  const isLoading = enabled && query.isLoading && !effectiveData;
+  const isError = enabled && query.isError && !effectiveData;
+  const error = isError
+    ? query.error instanceof Error
+      ? query.error
+      : new Error("Could not load menu from the server.")
+    : null;
+  const refetch = useCallback(() => {
+    void queryRefetch();
+  }, [queryRefetch]);
 
   useEffect(() => {
     if (!effectiveData) return;
@@ -160,7 +174,7 @@ export function MenuProvider({ children }: { children: ReactNode }) {
   }, [effectiveData, query.data]);
 
   const items = useMemo<MenuItem[]>(
-    () => (effectiveData ? effectiveData.items.map(fromServerItem) : SEED),
+    () => (effectiveData ? effectiveData.items.map(fromServerItem) : []),
     [effectiveData],
   );
 
@@ -321,8 +335,21 @@ export function MenuProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<MenuState>(
-    () => ({ items, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices }),
-    [items, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices],
+    () => ({
+      items,
+      isLoading,
+      isError,
+      error,
+      refetch,
+      save,
+      remove,
+      removeMany,
+      restore,
+      toggleSoldOut,
+      togglePopular,
+      adjustPrices,
+    }),
+    [items, isLoading, isError, error, refetch, save, remove, removeMany, restore, toggleSoldOut, togglePopular, adjustPrices],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

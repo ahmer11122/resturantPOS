@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { decideExpenseSchema } from "@/lib/validators/expenses";
 import { getApprovalTokenHeader, requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { hashPayload, ok, parseJson, withHandler, withIdempotency } from "@/server/http";
 import { decideExpenseTx } from "@/server/services/expenses";
 
@@ -27,6 +28,31 @@ export const POST = withHandler(
         },
         (tx) => decideExpenseTx(tx, { auth, expenseId: id, input, approvalToken }),
       );
+      if (!result.replayed) {
+        publishPosEvent(auth.branchId, "expense.updated", {
+          id: result.body.expense.id,
+          action: "decided",
+          status: result.body.expense.status,
+        });
+        if (result.body.cashDrawerMoveId) {
+          publishPosEvent(auth.branchId, "shift.updated", {
+            reason: "expense_paid",
+            expenseId: result.body.expense.id,
+          });
+        }
+        if (result.body.notificationEvent === "created") {
+          publishPosEvent(auth.branchId, "notification.created", {
+            kind: "expense_pending",
+            entityId: result.body.expense.id,
+          });
+        } else if (result.body.notificationEvent === "resolved") {
+          publishPosEvent(auth.branchId, "notification.updated", {
+            kind: "expense_pending",
+            entityId: result.body.expense.id,
+            resolved: true,
+          });
+        }
+      }
       return ok(
         { expense: result.body.expense },
         {
@@ -42,6 +68,29 @@ export const POST = withHandler(
     const result = db.transaction((tx) =>
       decideExpenseTx(tx, { auth, expenseId: id, input, approvalToken }),
     );
+    publishPosEvent(auth.branchId, "expense.updated", {
+      id: result.expense.id,
+      action: "decided",
+      status: result.expense.status,
+    });
+    if (result.cashDrawerMoveId) {
+      publishPosEvent(auth.branchId, "shift.updated", {
+        reason: "expense_paid",
+        expenseId: result.expense.id,
+      });
+    }
+    if (result.notificationEvent === "created") {
+      publishPosEvent(auth.branchId, "notification.created", {
+        kind: "expense_pending",
+        entityId: result.expense.id,
+      });
+    } else if (result.notificationEvent === "resolved") {
+      publishPosEvent(auth.branchId, "notification.updated", {
+        kind: "expense_pending",
+        entityId: result.expense.id,
+        resolved: true,
+      });
+    }
     return ok({ expense: result.expense }, { headers: { "Cache-Control": "no-store" } });
   },
 );

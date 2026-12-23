@@ -3,8 +3,9 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { MousePointerClick, Plus, Search, Star } from "lucide-react";
+import { AlertCircle, MousePointerClick, Plus, RefreshCw, Search, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useMediaQuery } from "@/hooks/use-mobile";
@@ -52,7 +53,7 @@ function MarginBadge({ item }: { item: MenuItem }) {
 }
 
 export function MenuScreen() {
-  const { items, toggleSoldOut, togglePopular } = useMenu();
+  const { items, isLoading, isError, error, refetch, toggleSoldOut, togglePopular } = useMenu();
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [cat, setCat] = useState<CategoryId | "all">("all");
   const [filter, setFilter] = useState<Filter>("all");
@@ -72,13 +73,13 @@ export function MenuScreen() {
   });
 
   const soldOut = items.filter((i) => i.soldOut).length;
-  const avgMargin = items.reduce((a, i) => a + marginOf(i), 0) / Math.max(1, items.length);
+  const avgMargin = items.length ? items.reduce((a, i) => a + marginOf(i), 0) / items.length : null;
   const low = items.filter((i) => marginOf(i) < LOW_MARGIN).length;
   const stats = [
     { label: "Dishes", value: String(items.length), sub: `${realCategories.length} categories` },
     { label: "Available", value: String(items.length - soldOut), sub: soldOut ? `${soldOut} sold out` : "nothing sold out" },
     { label: "Popular", value: String(items.filter((i) => i.popular).length), sub: "shown first on POS" },
-    { label: "Avg margin", value: `${Math.round(avgMargin * 100)}%`, sub: "after food cost" },
+    { label: "Avg margin", value: avgMargin !== null ? `${Math.round(avgMargin * 100)}%` : "—", sub: avgMargin !== null ? "after food cost" : "no dishes yet" },
     { label: "Low margin", value: String(low), sub: `below ${LOW_MARGIN * 100}%` },
   ];
 
@@ -113,6 +114,45 @@ export function MenuScreen() {
             </div>
           </div>
 
+          {isLoading ? (
+            <div className="space-y-5" aria-busy="true" aria-label="Loading menu">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+                {[0, 1, 2, 3, 4].map((i) => (
+                  <Skeleton key={i} className="h-[92px] rounded-2xl" />
+                ))}
+              </div>
+              <div className="flex gap-1.5 overflow-hidden">
+                {[0, 1, 2, 3, 4, 5].map((i) => (
+                  <Skeleton key={i} className="h-9 w-24 shrink-0 rounded-full" />
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <Skeleton className="h-10 w-full max-w-xs rounded-full" />
+                <Skeleton className="h-10 w-80 rounded-full" />
+              </div>
+              <Skeleton className="h-[420px] w-full rounded-3xl" />
+            </div>
+          ) : isError ? (
+            <div className="grid place-items-center gap-3 rounded-3xl border bg-card px-6 py-20 text-center">
+              <span className="grid size-12 place-items-center rounded-full bg-destructive/10 text-destructive">
+                <AlertCircle className="size-6" />
+              </span>
+              <div className="space-y-1">
+                <h2 className="text-base font-semibold text-foreground">Unable to load menu</h2>
+                <p className="max-w-sm text-sm text-muted-foreground">
+                  {error?.message || "Check your connection and try again. Your dishes will appear once the server responds."}
+                </p>
+              </div>
+              <Button
+                type="button"
+                onClick={refetch}
+                className="mt-1 h-10 rounded-full bg-foreground px-5 text-background transition-[transform,opacity] duration-150 ease-[var(--ease-out)] hover:opacity-90 active:scale-[0.97]"
+              >
+                <RefreshCw /> Retry
+              </Button>
+            </div>
+          ) : (
+            <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
             {stats.map((s) => (
               <div key={s.label} className="rounded-2xl border bg-card p-4">
@@ -237,7 +277,21 @@ export function MenuScreen() {
                 </AnimatePresence>
               </tbody>
             </table>
-            {shown.length === 0 && <p className="p-10 text-center text-sm text-muted-foreground">No dishes match.</p>}
+            {shown.length === 0 && (
+              <div className="grid place-items-center gap-2 p-10 text-center">
+                <p className="text-sm text-muted-foreground">{items.length === 0 ? "No dishes on the menu yet." : "No dishes match."}</p>
+                {items.length === 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="mt-1 rounded-full bg-brand text-brand-foreground transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-brand/90 active:scale-[0.97]"
+                    onClick={() => setEditing({ draft: blankItem(cat === "all" ? "curries" : cat), key: Date.now() })}
+                  >
+                    <Plus /> New dish
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* cards (phones) */}
@@ -261,8 +315,24 @@ export function MenuScreen() {
                 </span>
               </div>
             ))}
-            {shown.length === 0 && <p className="p-10 text-center text-sm text-muted-foreground">No dishes match.</p>}
+            {shown.length === 0 && (
+              <div className="grid place-items-center gap-2 p-10 text-center">
+                <p className="text-sm text-muted-foreground">{items.length === 0 ? "No dishes on the menu yet." : "No dishes match."}</p>
+                {items.length === 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="mt-1 rounded-full bg-brand text-brand-foreground transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-brand/90 active:scale-[0.97]"
+                    onClick={() => setEditing({ draft: blankItem(cat === "all" ? "curries" : cat), key: Date.now() })}
+                  >
+                    <Plus /> New dish
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
+            </>
+          )}
         </div>
       </div>
 

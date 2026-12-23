@@ -36,6 +36,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { useDashboard } from "@/components/dashboard/dashboard-context";
+import { useSettings } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
 import { firstName, mobile, SHIFT_NAME, shiftKind, type Member, type RoleId, type ShiftKind } from "@/lib/staff-data";
 import { useStaff } from "./staff-store";
@@ -137,6 +139,9 @@ function shiftFrom(start: string, end: string, day: number) {
  * Mount it only while open, so it always starts from the member as they are now.
  */
 export function MemberDialog({ member, onClose, onSaved }: { member?: Member; onClose: () => void; onSaved?: (m: { id: string }) => void }) {
+  const { branch } = useDashboard();
+  const settings = useSettings();
+  const badgeBrand = [settings.name?.trim(), branch.name?.trim()].filter(Boolean).join(" · ").toUpperCase() || "STAFF ID";
   const { roles, add, update, nextId } = useStaff();
   // never typed in: an existing member keeps theirs, a new one gets the next in line
   const empId = member?.empId ?? nextId;
@@ -482,7 +487,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
               <div className="relative h-[86px] bg-[radial-gradient(120%_140%_at_0%_0%,#fb923c_0%,#ea580c_55%,#c2410c_100%)] dark:bg-none dark:bg-[#d9561c]">
                 <span className="absolute inset-0 bg-[repeating-linear-gradient(135deg,rgba(255,255,255,0.07)_0_10px,transparent_10px_20px)]" />
                 <span className="absolute top-4 left-[18px] flex items-center gap-1.5 text-[11.5px] font-semibold tracking-[0.04em] text-white">
-                  <UtensilsCrossed className="size-[13px]" /> SPICE ROUTE · GULBERG
+                  <UtensilsCrossed className="size-[13px]" /> {badgeBrand}
                 </span>
                 <span className="absolute top-3.5 right-4 rounded-lg bg-white/20 px-2 py-0.5 text-[12px] font-semibold text-white tabular-nums">{empId}</span>
               </div>

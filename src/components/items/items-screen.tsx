@@ -2,10 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Flame, Gift, LayoutGrid, List, Minus, MoreHorizontal, Pencil, Plus, Search, Trash2, Undo2, X } from "lucide-react";
+import { AlertCircle, Check, Flame, Gift, LayoutGrid, List, Minus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Trash2, Undo2, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Pager } from "@/components/pager";
 import { useMenu } from "@/components/menu/menu-store";
@@ -243,7 +244,7 @@ function DeleteDialog({ items, onCancel, onConfirm }: { items: MenuItem[]; onCan
 
 /** Items: the whole menu as a catalogue, with search, category filter, on/off switches and Add item. */
 export function ItemsScreen() {
-  const { items, toggleSoldOut, removeMany, restore } = useMenu();
+  const { items, isLoading, isError, error, refetch, toggleSoldOut, removeMany, restore } = useMenu();
   // the item waiting on the delete confirmation
   const [confirming, setConfirming] = useState<string[]>([]);
   const sections = useSections();
@@ -520,13 +521,48 @@ export function ItemsScreen() {
 
           {/* items: an @container for the grid's column count, shared by Grid and List */}
           <div ref={listRef} className="@container scroll-mt-5">
-          {matches.length === 0 ? (
+          {isLoading ? (
+            view === "grid" ? (
+              <div aria-busy="true" aria-label="Loading menu items" className="grid grid-cols-2 gap-4 @[600px]:grid-cols-3 @[780px]:grid-cols-4 @[1100px]:grid-cols-5 @[1600px]:grid-cols-6 @[1950px]:grid-cols-7">
+                {Array.from({ length: 10 }, (_, i) => (
+                  <Skeleton key={i} className="aspect-[4/5] rounded-[24px]" />
+                ))}
+              </div>
+            ) : (
+              <Skeleton aria-busy="true" aria-label="Loading menu items" className="h-[520px] w-full rounded-[18px]" />
+            )
+          ) : isError ? (
+            <div className="grid place-items-center gap-3 rounded-[20px] border border-[#e4e4e7] bg-white px-6 py-20 text-center dark:border-white/10 dark:bg-card">
+              <span className="grid size-12 place-items-center rounded-full bg-destructive/10 text-destructive">
+                <AlertCircle className="size-6" />
+              </span>
+              <div className="space-y-1">
+                <h2 className="text-[16px] font-semibold text-[#18181b] dark:text-white">Unable to load menu items</h2>
+                <p className="max-w-sm text-[13.5px] text-[#71717a] dark:text-white/60">
+                  {error?.message || "Check your connection and try again. Your catalogue will appear once the server responds."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={refetch}
+                className="mt-1 inline-flex h-10 items-center gap-2 rounded-full bg-[#18181b] px-5 text-[13.5px] font-semibold text-white transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-[#27272a] active:scale-[0.97] dark:bg-white dark:text-[#18181b] dark:hover:bg-white/90"
+              >
+                <RefreshCw className="size-4" /> Retry
+              </button>
+            </div>
+          ) : matches.length === 0 ? (
             <div className="grid place-items-center gap-3 rounded-[20px] border border-dashed border-[#e4e4e7] py-16 text-center dark:border-white/10">
               <span className="grid size-12 place-items-center rounded-full bg-[#f4f4f5] dark:bg-white/10">
                 <Flame className="size-5 text-[#a1a1aa]" />
               </span>
-              <p className="text-[14px] font-medium">{query ? `No items match “${query}”` : "No items in this category yet"}</p>
-              <button type="button" onClick={() => setAdding(true)} className="flex h-10 items-center gap-2 rounded-full bg-[#18181b] px-4 text-[13px] font-semibold text-white dark:bg-white dark:text-[#18181b]">
+              <p className="text-[14px] font-medium">
+                {items.length === 0
+                  ? "No items on the menu yet"
+                  : query
+                    ? `No items match “${query}”`
+                    : "No items in this category yet"}
+              </p>
+              <button type="button" onClick={() => setAdding(true)} className="flex h-10 items-center gap-2 rounded-full bg-[#18181b] px-4 text-[13px] font-semibold text-white transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-[#27272a] active:scale-[0.97] dark:bg-white dark:text-[#18181b]">
                 <Plus className="size-4" /> Add item
               </button>
             </div>

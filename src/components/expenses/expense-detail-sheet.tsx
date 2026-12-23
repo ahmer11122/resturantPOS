@@ -1,10 +1,10 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Camera, Check, FileCheck2, Trash2, X } from "lucide-react";
+import { Camera, Check, FileCheck2, Loader2, Trash2, X } from "lucide-react";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
-import { BRANCH_NAME, catOf, clock, dueWords, owedOf, paidOf, PAY, type Expense, type PayId } from "@/lib/expenses-data";
+import { branchLabel, catOf, clock, dueWords, owedOf, paidOf, PAY, type Expense, type PayId } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
 import { CatIcon, OUTLINE, PayTag, Person, PRIMARY } from "./expense-bits";
 
@@ -20,15 +20,31 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 }
 
 /** One expense in full: its receipt, who paid whom and how, with delete. */
-export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelete, onSettle }: { expense: Expense; now: number; onClose: () => void; onAttach: (e: Expense, f: File) => void; onDelete: (e: Expense) => void; onSettle: (e: Expense, amount: number, pay: PayId) => void }) {
+export function ExpenseDetailSheet({
+  expense: e,
+  branchName,
+  now,
+  onClose,
+  onAttach,
+  onDelete,
+  onSettle,
+}: {
+  expense: Expense;
+  branchName?: string;
+  now: number;
+  onClose: () => void;
+  onAttach: (e: Expense, f: File) => Promise<void> | void;
+  onDelete: (e: Expense) => Promise<void> | void;
+  onSettle: (e: Expense, amount: number, pay: PayId) => Promise<boolean | void> | boolean | void;
+}) {
   const [confirm, setConfirm] = useState(false);
-  // a payment towards what is owed: empty means all of it
+  const [busy, setBusy] = useState<"attach" | "delete" | "settle" | null>(null);
   const [give, setGive] = useState("");
   const [giveFocused, setGiveFocused] = useState(false);
   const [from, setFrom] = useState<PayId>("bank");
   const owed = owedOf(e);
   const paid = paidOf(e);
-  const credit = e.payments !== undefined;
+  const credit = e.payments !== undefined || owed > 0;
   const typed = parseMoney(give);
   const amount = give.trim() ? typed : owed;
   const bad = amount <= 0 || amount > owed;
@@ -98,9 +114,13 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
                   className="mt-4 border-t border-[#f1eeeb] pt-4 dark:border-white/[0.06]"
                   onSubmit={(ev) => {
                     ev.preventDefault();
-                    if (bad) return;
-                    onSettle(e, amount, from);
-                    setGive("");
+                    if (bad || busy) return;
+                    setBusy("settle");
+                    void Promise.resolve(onSettle(e, amount, from))
+                      .then((res) => {
+                        if (res !== false) setGive("");
+                      })
+                      .finally(() => setBusy(null));
                   }}
                 >
                   <label htmlFor="pay-amount" className="text-[13px] font-semibold">
@@ -121,7 +141,7 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
                         className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold tabular-nums outline-none placeholder:text-[#c9c1b9]"
                       />
                     </div>
-                    <button type="button" onClick={() => setGive(String(owed))} className="h-11 shrink-0 rounded-xl border border-[#ece8e4] px-3 text-[12.5px] font-semibold transition-colors hover:bg-[#faf8f5] dark:border-white/10 dark:hover:bg-white/[0.05]">
+                    <button type="button" onClick={() => setGive(String(owed))} className="h-11 shrink-0 rounded-xl border border-[#ece8e4] px-3 text-[12.5px] font-semibold transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#faf8f5] active:scale-[0.97] dark:border-white/10 dark:hover:bg-white/[0.05]">
                       Pay all
                     </button>
                   </div>
@@ -136,9 +156,9 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
                       </option>
                     ))}
                   </select>
-                  <button type="submit" disabled={bad} className={cn(PRIMARY, "mt-3 w-full justify-center")}>
-                    <Check className="size-4" />
-                    {bad ? "Record payment" : `Record payment \u00b7 ${rs(amount)}`}
+                  <button type="submit" disabled={bad || Boolean(busy)} className={cn(PRIMARY, "mt-3 w-full justify-center transition-[background-color,transform,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}>
+                    {busy === "settle" ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+                    {busy === "settle" ? "Recording..." : bad ? "Record payment" : `Record payment \u00b7 ${rs(amount)}`}
                   </button>
                 </form>
               )}
@@ -178,15 +198,18 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
             ) : (
               <button
                 type="button"
+                disabled={Boolean(busy)}
                 onClick={() => file.current?.click()}
-                className="flex w-full items-center gap-3 rounded-2xl border border-dashed border-[#f3cf93] bg-[#fffbeb] p-4 text-left transition-colors hover:bg-[#fef3c7] dark:border-[#d97706]/40 dark:bg-[#d97706]/10"
+                className="flex w-full items-center gap-3 rounded-2xl border border-dashed border-[#f3cf93] bg-[#fffbeb] p-4 text-left transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fef3c7] active:scale-[0.985] disabled:opacity-60 dark:border-[#d97706]/40 dark:bg-[#d97706]/10"
               >
                 <span className="grid size-10 place-items-center rounded-xl bg-white text-[#b45309] ring-1 ring-[#fde68a] dark:bg-white/5 dark:ring-0 dark:text-[#fcd34d]">
-                  <Camera className="size-[18px]" />
+                  {busy === "attach" ? <Loader2 className="size-[18px] animate-spin" /> : <Camera className="size-[18px]" />}
                 </span>
                 <span>
-                  <span className="block text-[13.5px] font-semibold text-[#92400e] dark:text-[#fbbf24]">No receipt yet</span>
-                  <span className="mt-0.5 block text-[12.5px] text-[#a16207] dark:text-[#fbbf24]/70">Take or upload a photo of it</span>
+                  <span className="block text-[13.5px] font-semibold text-[#92400e] dark:text-[#fbbf24]">
+                    {busy === "attach" ? "Uploading receipt..." : "No receipt yet"}
+                  </span>
+                  <span className="mt-0.5 block text-[12.5px] text-[#a16207] dark:text-[#fbbf24]/70">Take or upload a photo (max 5 MB)</span>
                 </span>
               </button>
             )}
@@ -198,7 +221,10 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
               hidden
               onChange={(ev) => {
                 const f = ev.target.files?.[0];
-                if (f) onAttach(e, f);
+                if (f) {
+                  setBusy("attach");
+                  void Promise.resolve(onAttach(e, f)).finally(() => setBusy(null));
+                }
                 ev.target.value = "";
               }}
             />
@@ -209,7 +235,7 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
               <c.icon className="size-[15px] text-[#e2541b]" strokeWidth={1.9} />
               {c.name}
             </Row>
-            <Row label="Branch">{BRANCH_NAME[e.branch]}</Row>
+            <Row label="Branch">{branchLabel(e.branch, branchName)}</Row>
             <Row label="Paid from">
               <PayTag e={e} className="justify-end" />
             </Row>
@@ -225,18 +251,29 @@ export function ExpenseDetailSheet({ expense: e, now, onClose, onAttach, onDelet
         <div className="flex gap-2.5 border-t px-6 py-4">
           <button
             type="button"
-            onClick={() => (confirm ? onDelete(e) : setConfirm(true))}
+            disabled={Boolean(busy)}
+            onClick={() => {
+              if (!confirm) {
+                setConfirm(true);
+                return;
+              }
+              setBusy("delete");
+              void Promise.resolve(onDelete(e)).finally(() => {
+                setBusy(null);
+                setConfirm(false);
+              });
+            }}
             onBlur={() => setConfirm(false)}
             className={cn(
               OUTLINE,
-              "flex-1 justify-center",
+              "flex-1 justify-center transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50",
               confirm ? "border-[#dc2626] bg-[#dc2626] text-white hover:border-[#b91c1c] hover:bg-[#b91c1c]" : "hover:border-[#dc2626]/35 hover:bg-[#fff0f0] hover:text-[#b91c1c] dark:hover:bg-red-500/10 dark:hover:text-[#fca5a5]",
             )}
           >
-            <Trash2 className="size-4" />
-            {confirm ? "Tap again to delete" : "Delete"}
+            {busy === "delete" ? <Loader2 className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
+            {busy === "delete" ? "Deleting..." : confirm ? "Tap again to delete" : "Delete"}
           </button>
-          <button type="button" onClick={onClose} className={cn(OUTLINE, "flex-1 justify-center border-[#1c1917] bg-[#1c1917] text-white hover:border-[#292524] hover:bg-[#292524] dark:border-white dark:bg-white dark:text-[#1c1917]")}>
+          <button type="button" onClick={onClose} className={cn(OUTLINE, "flex-1 justify-center border-[#1c1917] bg-[#1c1917] text-white transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:border-[#292524] hover:bg-[#292524] active:scale-[0.97] dark:border-white dark:bg-white dark:text-[#1c1917]")}>
             Done
           </button>
         </div>

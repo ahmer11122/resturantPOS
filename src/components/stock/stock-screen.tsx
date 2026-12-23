@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,10 +10,12 @@ import {
   ChevronRight,
   ClipboardList,
   Download,
+  Lock,
   MoreHorizontal,
   PackagePlus,
   Pencil,
   Plus,
+  RefreshCw,
   Scale,
   Search,
   Trash2,
@@ -23,25 +26,20 @@ import { OUTLINE, PRIMARY } from "@/components/expenses/expense-bits";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { useStockQuery, type ServerPurchaseOrderDto } from "@/hooks/use-stock-query";
+import { Skeleton } from "@/components/ui/skeleton";
+import { STAT_GRID } from "@/components/stat-card-style";
+import { useStockQuery, type LiveStockItem, type ServerPurchaseOrderDto } from "@/hooks/use-stock-query";
 import { ApiClientError } from "@/lib/api-client";
 import { rs } from "@/lib/format";
 import {
   CATEGORIES,
-  DELIVERY,
   LOCS,
-  SUPPLIERS,
-  applyEdit,
   type ItemEdit,
-  registerSupplier,
   type CustomSupplier,
   STATUS_TONE,
-  buildStock,
-  daysLabel,
   fmtQty,
   type NewStockItem,
   type Status,
-  type StockItem,
 } from "@/lib/stock-data";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -64,7 +62,6 @@ const STATUS_OPTIONS: [Status | "all", string][] = [
 type SortKey = "sku" | "name" | "cost" | "loc" | "on" | "exp" | "status" | "value";
 type Sort = { key: SortKey; dir: 1 | -1 } | null;
 const RANK = { out: 0, expired: 1, low: 2, ok: 3, over: 4 } as const;
-const GULBERG = 0.46;
 
 const fmtDate = (d: Date) => d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "short" });
 
@@ -81,51 +78,29 @@ function StockBody() {
   const { branch, now } = useDashboard();
   const stockApi = useStockQuery();
 
-  // Fallback local state used only when unauthenticated/demo mode
-  const [received, setReceived] = useState<Record<string, number>>({});
-  const [created, setCreated] = useState<NewStockItem[]>([]);
   const [customCats, setCustomCats] = useState<string[]>([]);
   const [customUnits, setCustomUnits] = useState<CustomUnit[]>([]);
   const [customLocs, setCustomLocs] = useState<string[]>([]);
-  const [customSuppliers, setCustomSuppliers] = useState<CustomSupplier[]>([]);
-  const [edits, setEdits] = useState<Record<string, ItemEdit>>({});
-  const [deleted, setDeleted] = useState<string[]>([]);
 
   const [adding, setAdding] = useState(false);
-  const [editing, setEditing] = useState<StockItem | null>(null);
-  const [adjusting, setAdjusting] = useState<StockItem | null>(null);
+  const [editing, setEditing] = useState<LiveStockItem | null>(null);
+  const [adjusting, setAdjusting] = useState<LiveStockItem | null>(null);
   const [poOpen, setPoOpen] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [receiveId, setReceiveId] = useState<string | undefined>();
-  const [deleting, setDeleting] = useState<StockItem | null>(null);
+  const [deleting, setDeleting] = useState<LiveStockItem | null>(null);
   const [recent, setRecent] = useState<string[]>([]);
 
   const areas = useMemo(() => {
     const base = [...LOCS, ...customLocs];
-    for (const item of stockApi.items ?? []) {
+    for (const item of stockApi.items) {
       if (item.loc && !base.includes(item.loc)) base.push(item.loc);
     }
     return base;
   }, [customLocs, stockApi.items]);
 
-  const allSuppliers = useMemo<CustomSupplier[]>(() => {
-    const merged: CustomSupplier[] = [];
-    const seen = new Set<string>();
-    for (const s of [...stockApi.suppliers, ...customSuppliers]) {
-      if (!seen.has(s.id)) {
-        seen.add(s.id);
-        merged.push(s);
-      }
-    }
-    for (const s of SUPPLIERS) {
-      if (!seen.has(s.id)) {
-        seen.add(s.id);
-        merged.push({ id: s.id, name: s.name, phone: "", every: s.every });
-      }
-    }
-    return merged;
-  }, [stockApi.suppliers, customSuppliers]);
+  const allSuppliers = stockApi.suppliers;
 
   const clearFilters = () => {
     setQuery("");
@@ -141,16 +116,7 @@ function StockBody() {
     document.querySelector("[data-stock-scroll]")?.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  const fallbackFull = useMemo(
-    () => buildStock(branch.id === "all" ? 1 / GULBERG : branch.share / GULBERG, received, created),
-    [branch.id, branch.share, received, created],
-  );
-  const fallbackStock = useMemo(
-    () => fallbackFull.filter((s) => !deleted.includes(s.id)).map((s) => (edits[s.id] ? applyEdit(s, edits[s.id]) : s)),
-    [fallbackFull, edits, deleted],
-  );
-
-  const stock = stockApi.isLive && stockApi.items ? stockApi.items : fallbackStock;
+  const stock = stockApi.items;
   const issuedCount = useMemo(() => {
     let maxNum = stock.length;
     for (const s of stock) {
@@ -191,7 +157,7 @@ function StockBody() {
         (supplier === "all" || s.supplierId === supplier)),
   );
 
-  const sortVal = (s: StockItem, k: SortKey): string | number =>
+  const sortVal = (s: LiveStockItem, k: SortKey): string | number =>
     k === "sku"
       ? (s.sku ?? "")
       : k === "name"
@@ -209,7 +175,7 @@ function StockBody() {
                 : k === "status"
                   ? RANK[s.status]
                   : s.value;
-  const pinned = (s: StockItem) => (recent.includes(s.id) ? recent.indexOf(s.id) : 99);
+  const pinned = (s: LiveStockItem) => (recent.includes(s.id) ? recent.indexOf(s.id) : 99);
   const rows = [...pool].sort((a, b) => {
     if (pinned(a) !== pinned(b)) return pinned(a) - pinned(b);
     if (sort) {
@@ -218,7 +184,7 @@ function StockBody() {
       const c = typeof x === "string" ? x.localeCompare(y as string) : x - (y as number);
       if (c) return c * sort.dir;
     }
-    return RANK[a.status] - RANK[b.status] || a.days - b.days;
+    return RANK[a.status] - RANK[b.status] || (a.days ?? Infinity) - (b.days ?? Infinity) || a.name.localeCompare(b.name);
   });
   const toggleSort = (key: SortKey) => setSort((p) => (p?.key !== key ? { key, dir: 1 } : p.dir === 1 ? { key, dir: -1 } : null));
 
@@ -235,145 +201,106 @@ function StockBody() {
   }
 
   const addSupplier = async (n: { name: string; phone: string; every: number }): Promise<CustomSupplier> => {
-    if (stockApi.isLive) {
-      try {
-        const createdSup = await stockApi.createSupplier({
-          name: n.name,
-          phone: n.phone,
-          deliveryEveryDays: n.every,
-        });
-        toast.success(`Supplier "${createdSup.name}" added`);
-        return {
-          id: createdSup.id,
-          name: createdSup.name,
-          phone: createdSup.phone,
-          every: createdSup.deliveryEveryDays,
-        };
-      } catch (err) {
-        toast.error(err instanceof ApiClientError ? err.message : "Could not add supplier");
-        throw err;
-      }
+    try {
+      const createdSup = await stockApi.createSupplier({
+        name: n.name,
+        phone: n.phone,
+        deliveryEveryDays: n.every,
+      });
+      toast.success(`Supplier "${createdSup.name}" added`);
+      return {
+        id: createdSup.id,
+        name: createdSup.name,
+        phone: createdSup.phone,
+        every: createdSup.deliveryEveryDays,
+      };
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not add supplier");
+      throw err;
     }
-    const s = registerSupplier(n);
-    setCustomSuppliers((p) => [...p, s]);
-    return s;
   };
 
   const createItem = (n: NewStockItem) => {
-    if (stockApi.isLive) {
-      void stockApi
-        .createItem({
-          name: n.name,
-          category: n.category,
-          unit: n.unit,
-          location: n.loc,
-          supplierId: n.supplierId || null,
-          unitCost: Math.round(n.packCost),
-          openingQty: n.opening,
-          parLevel: n.max,
-          minLevel: n.min,
-          maxLevel: n.max,
-          reorderQty: n.reorder,
-          shelfDays: n.shelfDays,
-          perishable: n.track,
-          track: true,
-        })
-        .then((createdItem) => {
-          pin(createdItem.id);
-          toast.success(`${createdItem.name} added to stock`, {
-            description: `${createdItem.sku} · ${fmtQty(createdItem.onHand, createdItem.unit)} in ${createdItem.location}.`,
-          });
-        })
-        .catch((err) => {
-          toast.error(err instanceof ApiClientError ? err.message : "Could not add stock item");
+    void stockApi
+      .createItem({
+        name: n.name,
+        category: n.category,
+        unit: n.unit,
+        location: n.loc,
+        supplierId: n.supplierId || null,
+        unitCost: Math.round(n.packCost),
+        openingQty: n.opening,
+        parLevel: n.max,
+        minLevel: n.min,
+        maxLevel: n.max,
+        reorderQty: n.reorder,
+        shelfDays: n.shelfDays,
+        perishable: n.track,
+        track: true,
+      })
+      .then((createdItem) => {
+        pin(createdItem.id);
+        toast.success(`${createdItem.name} added to stock`, {
+          description: `${createdItem.sku} · ${fmtQty(createdItem.onHand, createdItem.unit)} in ${createdItem.location}.`,
         });
-      return;
-    }
-
-    const id = `new-${created.length}`;
-    setCreated((c) => [...c, n]);
-    pin(id);
-    toast.success(`${n.name} added to stock`, { description: `${fmtQty(n.opening, n.unit)} opening stock in ${n.loc}.` });
+      })
+      .catch((err) => {
+        toast.error(err instanceof ApiClientError ? err.message : "Could not add stock item");
+      });
   };
 
   const addStock = (id: string, qty: number, note?: string) => {
-    if (stockApi.isLive) {
-      void stockApi
-        .adjustItem(id, {
-          kind: "purchase",
-          qty,
-          reason: note || "Manual stock receipt",
-        })
-        .then((res) => {
-          pin(res.item.id);
-          toast.success(`${fmtQty(qty, res.item.unit)} of ${res.item.name} received`, {
-            description: `Now ${fmtQty(res.item.onHand, res.item.unit)} on hand.`,
-          });
-        })
-        .catch((err) => {
-          toast.error(err instanceof ApiClientError ? err.message : "Could not receive stock");
+    void stockApi
+      .adjustItem(id, {
+        kind: "purchase",
+        qty,
+        reason: note || "Manual stock receipt",
+      })
+      .then((res) => {
+        pin(res.item.id);
+        toast.success(`${fmtQty(qty, res.item.unit)} of ${res.item.name} received`, {
+          description: `Now ${fmtQty(res.item.onHand, res.item.unit)} on hand.`,
         });
-      return;
-    }
-
-    const next = { ...received, [id]: (received[id] ?? 0) + qty };
-    const item = buildStock(branch.id === "all" ? 1 / GULBERG : branch.share / GULBERG, next, created).find((x) => x.id === id)!;
-    setReceived(next);
-    pin(id);
-    toast.success(`${fmtQty(qty, item.unit)} of ${item.name} added`, {
-      description: `Now ${fmtQty(item.on, item.unit)} on hand · lasts ${daysLabel(item.days).replace(" left", "")}.`,
-    });
+      })
+      .catch((err) => {
+        toast.error(err instanceof ApiClientError ? err.message : "Could not receive stock");
+      });
   };
 
   const saveEdit = (id: string, e: ItemEdit) => {
-    if (stockApi.isLive) {
-      void stockApi
-        .updateItem(id, {
-          name: e.name,
-          unit: e.unit,
-          category: e.category,
-          location: e.loc,
-          supplierId: e.supplierId || null,
-          unitCost: Math.round(e.cost),
-          parLevel: e.par,
-          shelfDays: e.shelfDays,
-          expiresInDays: e.track ? e.shelfDays : null,
-        })
-        .then((updated) => {
-          toast.success(`${updated.name} updated`, { description: "Changes saved to SQLite." });
-        })
-        .catch((err) => {
-          toast.error(err instanceof ApiClientError ? err.message : "Could not update stock item");
-        });
-      return;
-    }
-
-    const was = stock.find((x) => x.id === id)!;
-    setEdits((p) => ({ ...p, [id]: e }));
-    toast.success(`${e.name} updated`, { description: was.name !== e.name ? `Renamed from ${was.name}.` : "Changes saved." });
+    void stockApi
+      .updateItem(id, {
+        name: e.name,
+        unit: e.unit,
+        category: e.category,
+        location: e.loc,
+        supplierId: e.supplierId || null,
+        unitCost: Math.round(e.cost),
+        parLevel: e.par,
+        shelfDays: e.shelfDays,
+        expiresInDays: e.track ? e.shelfDays : null,
+      })
+      .then((updated) => {
+        toast.success(`${updated.name} updated`, { description: "Changes saved to SQLite." });
+      })
+      .catch((err) => {
+        toast.error(err instanceof ApiClientError ? err.message : "Could not update stock item");
+      });
   };
 
-  const removeItem = (s: StockItem) => {
-    if (stockApi.isLive) {
-      void stockApi
-        .deleteItem(s.id)
-        .then(() => {
-          setRecent((r) => r.filter((x) => x !== s.id));
-          toast.success(`${s.name} deleted`, { description: `${s.sku} was removed from stock.` });
-        })
-        .catch((err) => {
-          toast.error(err instanceof ApiClientError ? err.message : "Could not delete stock item");
-        });
-      return;
-    }
-
-    setDeleted((d) => [...d, s.id]);
-    setRecent((r) => r.filter((x) => x !== s.id));
-    toast.success(`${s.name} deleted`, { description: `${s.sku} was removed from stock.` });
+  const removeItem = (s: LiveStockItem) => {
+    void stockApi
+      .deleteItem(s.id)
+      .then(() => {
+        setRecent((r) => r.filter((x) => x !== s.id));
+        toast.success(`${s.name} deleted`, { description: `${s.sku} was removed from stock.` });
+      })
+      .catch((err) => {
+        toast.error(err instanceof ApiClientError ? err.message : "Could not delete stock item");
+      });
   };
 
   const handleReconcile = async () => {
-    if (!stockApi.isLive) return;
     setReconciling(true);
     try {
       const report = await stockApi.runReconcile(false);
@@ -409,10 +336,26 @@ function StockBody() {
   };
 
   const exportCsv = () => {
-    const head = ["SKU", "Ingredient", "Area", "Supplier", "On hand", "Par", "Unit", "Lasts (days)", "Next drop", "Variance %", "Value (Rs)", "Status", "Suggested order"];
+    const head = ["SKU", "Ingredient", "Area", "Supplier", "On hand", "Par", "Unit", "Lasts (days)", "Supplier cycle", "Variance %", "Value (Rs)", "Status", "Suggested order"];
     const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const body = rows.map((s) =>
-      [s.sku ?? "", s.name, s.loc, s.supplier, String(s.on), String(s.par), s.unit, s.days.toFixed(1), DELIVERY[s.supplierId]?.when ?? "On order", s.varPct.toFixed(1), String(Math.round(s.value)), STATUS_TONE[s.status].label, s.orderQty ? String(s.orderQty) : ""].map(esc).join(","),
+      [
+        s.sku ?? "",
+        s.name,
+        s.loc,
+        s.supplier,
+        String(s.on),
+        String(s.par),
+        s.unit,
+        s.days !== null ? s.days.toFixed(1) : "—",
+        s.deliveryEveryDays !== null ? `Every ${s.deliveryEveryDays}d` : "—",
+        s.varPct !== null ? s.varPct.toFixed(1) : "—",
+        String(Math.round(s.value)),
+        STATUS_TONE[s.status].label,
+        s.orderQty ? String(s.orderQty) : "",
+      ]
+        .map(esc)
+        .join(","),
     );
     const url = URL.createObjectURL(new Blob([[head.join(","), ...body].join("\n")], { type: "text/csv" }));
     const a = document.createElement("a");
@@ -425,6 +368,70 @@ function StockBody() {
 
   const openPoCount = stockApi.purchaseOrders.filter((p) => p.status !== "received").length;
 
+  if (!stockApi.isLive) {
+    return (
+      <div data-stock-scroll className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <ScreenHeading
+              trail={[{ label: "Inventory" }, { label: "Stock" }]}
+              title="Stock"
+              description={`${branch.name}${now ? ` · ${fmtDate(now)}` : ""}`}
+            />
+          </div>
+
+          {stockApi.isForbidden ? (
+            <div className="mt-6 grid place-items-center gap-3 rounded-[22px] bg-white px-6 py-20 text-center ring-1 ring-[#ece7e1] dark:bg-card dark:ring-white/[0.07]">
+              <span className="grid size-12 place-items-center rounded-2xl bg-muted text-muted-foreground">
+                <Lock className="size-5" />
+              </span>
+              <div className="space-y-1">
+                <h2 className="text-[16px] font-semibold">You don&apos;t have permission to view stock</h2>
+                <p className="max-w-sm text-[13.5px] text-muted-foreground">
+                  Ask a manager if you need access to inventory and purchase orders.
+                </p>
+              </div>
+            </div>
+          ) : stockApi.isError ? (
+            <div className="mt-6 grid place-items-center gap-3 rounded-[22px] bg-white px-6 py-20 text-center ring-1 ring-[#ece7e1] dark:bg-card dark:ring-white/[0.07]">
+              <span className="grid size-12 place-items-center rounded-2xl bg-destructive/10 text-destructive">
+                <AlertCircle className="size-6" />
+              </span>
+              <div className="space-y-1">
+                <h2 className="text-[16px] font-semibold">Unable to load stock</h2>
+                <p className="max-w-sm text-[13.5px] text-muted-foreground">
+                  {stockApi.error?.message || "Check the POS server connection and try again."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={stockApi.refetch}
+                className={cn(OUTLINE, "mt-1 transition-[transform,background-color] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
+              >
+                <RefreshCw className="size-4" /> Retry
+              </button>
+            </div>
+          ) : (
+            <div className="mt-4 space-y-6" aria-busy="true" aria-label="Loading stock">
+              <div className={STAT_GRID}>
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} className="h-[140px] rounded-[23px]" />
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Skeleton className="h-11 w-full rounded-full sm:min-w-[260px] sm:flex-1" />
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} className="h-11 w-32 rounded-full" />
+                ))}
+              </div>
+              <Skeleton className="h-[460px] w-full rounded-[22px]" />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div data-stock-scroll className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
       <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
@@ -436,16 +443,12 @@ function StockBody() {
             description={`${branch.name}${now ? ` · ${fmtDate(now)}` : ""}`}
           />
           <div className="flex flex-wrap items-center gap-2.5">
-            {stockApi.isLive && (
-              <>
-                <button type="button" disabled={reconciling} onClick={() => void handleReconcile()} className={OUTLINE}>
-                  <CheckCircle2 className="size-4" /> Reconcile
-                </button>
-                <button type="button" onClick={() => setPoOpen(true)} className={OUTLINE}>
-                  <ClipboardList className="size-4" /> Purchase orders{openPoCount > 0 ? ` (${openPoCount})` : ""}
-                </button>
-              </>
-            )}
+            <button type="button" disabled={reconciling} onClick={() => void handleReconcile()} className={OUTLINE}>
+              <CheckCircle2 className="size-4" /> Reconcile
+            </button>
+            <button type="button" onClick={() => setPoOpen(true)} className={OUTLINE}>
+              <ClipboardList className="size-4" /> Purchase orders{openPoCount > 0 ? ` (${openPoCount})` : ""}
+            </button>
             <button type="button" onClick={exportCsv} className={OUTLINE}>
               <Download className="size-4" /> Export
             </button>
@@ -456,7 +459,7 @@ function StockBody() {
         </div>
 
         {/* summary cards */}
-        <StockStatCards stock={stock} received={received} className="mt-4" />
+        <StockStatCards stock={stock} className="mt-4" />
 
         {/* search and filters */}
         <div className="mt-6 flex flex-wrap items-center gap-2.5">
@@ -562,11 +565,9 @@ function StockBody() {
                             <DropdownMenuItem onSelect={() => (setReceiveId(s.id), setAdding(true))} className="rounded-xl px-2.5 py-2 text-[13.5px]">
                               <PackagePlus className="size-4" /> Receive stock
                             </DropdownMenuItem>
-                            {stockApi.isLive && (
-                              <DropdownMenuItem onSelect={() => setAdjusting(s)} className="rounded-xl px-2.5 py-2 text-[13.5px]">
-                                <Scale className="size-4" /> Waste / Return / Count
-                              </DropdownMenuItem>
-                            )}
+                            <DropdownMenuItem onSelect={() => setAdjusting(s)} className="rounded-xl px-2.5 py-2 text-[13.5px]">
+                              <Scale className="size-4" /> Waste / Return / Count
+                            </DropdownMenuItem>
                             <DropdownMenuItem onSelect={() => setEditing(s)} className="rounded-xl px-2.5 py-2 text-[13.5px]">
                               <Pencil className="size-4" /> Edit item
                             </DropdownMenuItem>
@@ -581,10 +582,21 @@ function StockBody() {
                   {!rows.length && (
                     <tr>
                       <td colSpan={9} className="py-16 text-center text-[13.5px] text-muted-foreground">
-                        Nothing matches.{" "}
-                        <button type="button" className="font-medium text-[#c2410c] hover:underline dark:text-[#fdba74]" onClick={clearFilters}>
-                          Show all stock
-                        </button>
+                        {stock.length === 0 ? (
+                          <>
+                            No stock items yet.{" "}
+                            <button type="button" className="font-medium text-[#c2410c] hover:underline dark:text-[#fdba74]" onClick={() => (setReceiveId(undefined), setAdding(true))}>
+                              Add your first item
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            Nothing matches.{" "}
+                            <button type="button" className="font-medium text-[#c2410c] hover:underline dark:text-[#fdba74]" onClick={clearFilters}>
+                              Show all stock
+                            </button>
+                          </>
+                        )}
                       </td>
                     </tr>
                   )}
@@ -639,7 +651,7 @@ function StockBody() {
           onAddUnit={(u) => setCustomUnits((p) => [...p, u])}
           customLocs={customLocs}
           onAddLocation={(l) => setCustomLocs((p) => [...p, l])}
-          customSuppliers={allSuppliers}
+          suppliers={allSuppliers}
           onAddSupplier={addSupplier}
           issued={issuedCount}
         />
@@ -650,7 +662,7 @@ function StockBody() {
         now={now}
         onClose={() => setDetailId(null)}
         onReceive={(s) => (setDetailId(null), setReceiveId(s.id), setAdding(true))}
-        onAdjust={stockApi.isLive ? (s) => (setDetailId(null), setAdjusting(s)) : undefined}
+        onAdjust={(s) => (setDetailId(null), setAdjusting(s))}
         onEdit={(s) => (setDetailId(null), setEditing(s))}
         onDelete={(s) => (setDetailId(null), setDeleting(s))}
       />
@@ -664,7 +676,7 @@ function StockBody() {
           onAddUnit={(u) => setCustomUnits((p) => [...p, u])}
           customLocs={customLocs}
           onAddLocation={(l) => setCustomLocs((p) => [...p, l])}
-          customSuppliers={allSuppliers}
+          suppliers={allSuppliers}
           onAddSupplier={addSupplier}
         />
       )}
@@ -743,7 +755,7 @@ function AdjustStockDialog({
   onClose,
   onSubmit,
 }: {
-  item: StockItem;
+  item: LiveStockItem;
   onClose: () => void;
   onSubmit: (payload: {
     kind: "waste" | "return_to_stock" | "count_adjust";
@@ -876,7 +888,7 @@ function PurchaseOrdersDialog({
   onCreate,
   onReceive,
 }: {
-  items: StockItem[];
+  items: LiveStockItem[];
   suppliers: CustomSupplier[];
   purchaseOrders: ServerPurchaseOrderDto[];
   canWrite: boolean;

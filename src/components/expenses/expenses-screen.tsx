@@ -1,21 +1,20 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Plus, Search, X } from "lucide-react";
+import { AlertCircle, ClipboardCheck, Lock, Plus, RefreshCw, Search, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { rs } from "@/lib/format";
 import {
-  BRANCH_NAME,
   CATEGORIES,
   catOf,
   clock,
   dayKey,
   daysUntil,
   isCash,
-  MONTHLY_PAYROLL,
   owedOf,
   paidOf,
   PAY,
@@ -31,42 +30,54 @@ import {
   type PeriodId,
   type UpcomingBill,
 } from "@/lib/expenses-data";
-import { useExpenses } from "./expenses-store";
-import { PRIMARY } from "./expense-bits";
+import { cn } from "@/lib/utils";
+import { expenseErrorMessage, useExpenses } from "./expenses-store";
+import { CARD, OUTLINE, PRIMARY } from "./expense-bits";
 import { ExpenseStrip, type StripData } from "./expense-strip";
 import { ExpenseFilters, ExpenseTable, ExportButton, type DayGroup, type TabId } from "./expense-table";
 import { PeriodMenu } from "./period-menu";
 import { AddExpenseSheet } from "./add-expense-sheet";
 import { ExpenseDetailSheet } from "./expense-detail-sheet";
+import { uploadReceiptPhoto } from "./upload-receipt";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
 import { ScreenHeading } from "@/components/screen-heading";
 
-/** The short list on the Expenses page; the rest is behind "View all". */
-/** Rows drawn first on the full list, and each batch after as the end comes near. */
 const DAY = 86_400_000;
 const sum = (l: Expense[]) => l.reduce((a, e) => a + e.amount, 0);
 
-
 /**
- * Expenses: what the restaurant spent in the period (food cost and prime cost against sales, cash
- * paid out of the drawer, bills about to fall due), every expense by day, where the money went and
- * the bills coming up.
+ * Expenses: what the restaurant spent in the period, bills due, pending approvals link,
+ * and every expense by day.
  */
 export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all" }) {
   const all = mode === "all";
   const router = useRouter();
   const sp = useSearchParams();
-  const { now: clockNow, branch, history, money } = useDashboard();
-  const { expenses, bills, attachReceipt, settle, remove } = useExpenses();
+  const { now: clockNow, branch } = useDashboard();
+  const {
+    expenses,
+    bills,
+    pendingCount,
+    isLoading,
+    isError,
+    error,
+    canRead,
+    canManage,
+    canSubmit,
+    isGeneralUploader,
+    refetch,
+    attachReceipt,
+    settle,
+    remove,
+  } = useExpenses();
   const now = clockNow?.getTime() ?? null;
 
-  // the period: a ready pick, or a range of dates; the full list takes it from the link that opened it
   const [picked] = useState(() => (all ? readPeriod((k) => sp.get(k)) : { id: "month" as PeriodId, range: null as DayRange | null }));
   const [periodId, setPeriodId] = useState<PeriodId>(picked.id);
   const [range, setRange] = useState<DayRange | null>(picked.range);
   const choosePeriod = (id: PeriodId, r?: DayRange) => (setPeriodId(id), setRange(r ?? null), setPage(0));
   const pq = periodQuery(periodId, range);
-  // pages of the table: which one, and how many rows on each
+
   const [page, setPage] = useState(0);
   const [perPage, setPerPage] = useState(10);
   const [query, setQuery] = useState(() => (all ? (sp.get("q") ?? "") : ""));
@@ -87,7 +98,6 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
   const [editing, setEditing] = useState<Expense | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  // "/" jumps to search, like the other back-office screens
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "/" || e.metaKey || e.ctrlKey) return;
@@ -100,47 +110,69 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // (kept as a wrapper so every list change goes through one place)
   const reset = <T,>(set: (v: T) => void) => (v: T) => (set(v), setPage(0));
-
   const period = useMemo(() => (now === null ? null : periodOf(periodId, now, range)), [periodId, range, now]);
-  const inBranch = (e: { branch: string }) => branch.id === "all" || e.branch === branch.id;
 
   const data = useMemo(() => {
     if (!period || now === null) return null;
-    const mine = expenses.filter(inBranch);
-    const within = (from: number, to: number) => mine.filter((e) => e.at >= from && e.at < to);
+    // Server /api/expenses already scopes strictly to the authenticated branch.
+    const within = (from: number, to: number) => expenses.filter((e) => e.at >= from && e.at < to);
     const list = within(period.from, period.to);
     const prev = within(period.prevFrom, period.prevTo);
     const todayStart = new Date(now).setHours(0, 0, 0, 0);
     const today = within(todayStart, todayStart + DAY);
 
-    // sales for the same days, from the dashboard's 30-day history; older days use its daily average
-    const days = history.filter((h) => h.date.getTime() >= period.from && h.date.getTime() < period.to);
-    const avg = history.length ? history.reduce((a, h) => a + h.sales, 0) / history.length : 0;
-    const sales = money(days.reduce((a, h) => a + h.sales, 0) + Math.max(0, period.days - days.length) * avg);
-    const food = sum(list.filter((e) => e.cat === "ing" || e.cat === "bev"));
-    const labour = (MONTHLY_PAYROLL / 30) * period.days * branch.share;
-
     const byCat = new Map<CatId, number>();
     for (const e of list) byCat.set(e.cat, (byCat.get(e.cat) ?? 0) + e.amount);
-    const cats = [...byCat.entries()].map(([cat, amount]) => ({ cat, amount })).sort((a, b) => b.amount - a.amount);
+    const catTotals = [...byCat.entries()].map(([cat, amount]) => ({ cat, amount })).sort((a, b) => b.amount - a.amount);
     const prevCats = new Map<CatId, number>();
     for (const e of prev) prevCats.set(e.cat, (prevCats.get(e.cat) ?? 0) + e.amount);
 
     const drawer = today.filter((e) => e.pay === "drawer");
-    // the earliest day with records: a comparison with days before it would be against nothing
-    const firstAt = mine.reduce((a, e) => Math.min(a, e.at), Infinity);
-    return { list, prev, firstAt, prevTotal: sum(prev), todayTotal: sum(today), sales, food, labour, cats, prevCats, drawer };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- inBranch only reads branch.id
-  }, [period, now, expenses, history, money, branch.id, branch.share]);
+    const firstAt = expenses.reduce((a, e) => Math.min(a, e.at), Infinity);
+    return { list, prev, firstAt, prevTotal: sum(prev), todayTotal: sum(today), cats: catTotals, prevCats, drawer };
+  }, [period, now, expenses]);
 
+  const soon: UpcomingBill[] = useMemo(() => (now === null ? [] : bills.filter((b) => daysUntil(b.due, now) <= 7)), [bills, now]);
 
+  if (!canRead) {
+    return (
+      <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
+            <ScreenHeading
+              trail={all ? [{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: "All expenses" }] : [{ label: "Finance" }, { label: "Expenses" }]}
+              title={all ? "All expenses" : "Expenses"}
+              description={branch.name}
+            />
+            {canSubmit && (
+              <button
+                type="button"
+                onClick={() => setAdding(true)}
+                className={cn(PRIMARY, "transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
+              >
+                <Plus className="size-4" strokeWidth={2.4} /> Submit request
+              </button>
+            )}
+          </div>
+          <section className={cn(CARD, "flex flex-col items-center px-6 py-16 text-center")}>
+            <span className="grid size-12 place-items-center rounded-2xl bg-[#f5f4f2] text-[#78716c] dark:bg-white/[0.06]">
+              <Lock className="size-5" />
+            </span>
+            <p className="mt-3 text-[15px] font-semibold">You do not have permission to view all expenses</p>
+            <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">
+              {canSubmit
+                ? "You can still submit an expense request for a manager to approve."
+                : "Ask a manager if you need access to expenses."}
+            </p>
+          </section>
+        </div>
+        {adding && <AddExpenseSheet onClose={() => setAdding(false)} onSaved={() => {}} />}
+      </div>
+    );
+  }
 
-
-  const soon: UpcomingBill[] = useMemo(() => (now === null ? [] : bills.filter((b) => inBranch(b) && daysUntil(b.due, now) <= 7)), [bills, now, branch.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  if (!period || !data || now === null) {
+  if (!period || !data || now === null || isLoading) {
     return (
       <div className="h-[calc(100svh-4rem)] overflow-y-auto p-4 sm:p-6 md:h-[calc(100svh-1.25rem)] md:scroll-pt-[5.5rem] md:px-px md:pt-[calc(5.5rem+1px)]">
         <Skeleton className="h-14 w-72 rounded-2xl" />
@@ -150,7 +182,36 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
     );
   }
 
-  // the tabs, then category / payment filters, then search
+  if (isError) {
+    return (
+      <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <ScreenHeading
+            trail={all ? [{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: "All expenses" }] : [{ label: "Finance" }, { label: "Expenses" }]}
+            title={all ? "All expenses" : "Expenses"}
+            description={branch.name}
+          />
+          <section className={cn(CARD, "mt-5 flex flex-col items-center px-6 py-16 text-center")}>
+            <span className="grid size-12 place-items-center rounded-2xl bg-[#fef2f2] text-[#b91c1c] dark:bg-red-500/15 dark:text-red-400">
+              <AlertCircle className="size-5" />
+            </span>
+            <p className="mt-3 text-[15px] font-semibold">Could not load expenses</p>
+            <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">
+              {expenseErrorMessage(error, "Check your connection to the POS server and try again.")}
+            </p>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              className={cn(OUTLINE, "mt-5 transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
+            >
+              <RefreshCw className="size-4" /> Retry
+            </button>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
   const byTab: Record<TabId, Expense[]> = {
     all: data.list,
     unpaid: data.list.filter((e) => owedOf(e) > 0),
@@ -180,7 +241,6 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
         (digits.length >= 2 && String(e.amount).includes(digits))),
   );
 
-  // this page's rows, grouped by day, newest first
   const pages = Math.max(1, Math.ceil(filtered.length / perPage));
   const at = Math.min(page, pages - 1);
   const pageRows = filtered.slice(at * perPage, at * perPage + perPage);
@@ -195,9 +255,7 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
   const spent = sum(data.list);
   const pending = soon.reduce((a, b) => a + b.amount, 0);
   const prevTotal = data.prevTotal;
-  // the period before only counts if records go back that far; otherwise it is compared against nothing
   const comparable = period.prevFrom >= data.firstAt - DAY;
-  // what was bought on credit is spent already, but not paid for: it waits with the bills
   const owed = data.list.reduce((a, e) => a + owedOf(e), 0);
   const strip: StripData = {
     paid: data.list.reduce((a, e) => a + paidOf(e), 0),
@@ -208,35 +266,62 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
     change: prevTotal && comparable ? ((spent - prevTotal) / prevTotal) * 100 : null,
     prevLabel: period.prevLabel,
     entries: data.list.length,
-    periodLabel: (() => { const w = periodWords(period); return w.charAt(0).toUpperCase() + w.slice(1); })(),
+    periodLabel: (() => {
+      const w = periodWords(period);
+      return w.charAt(0).toUpperCase() + w.slice(1);
+    })(),
   };
 
-  const anyFilter = !!(q || cats.length || pays.length);
+  const anyFilter = Boolean(q || cats.length || pays.length);
   const clearAll = () => (setQuery(""), setCats([]), setPays([]));
   const opened = openId ? expenses.find((e) => e.id === openId) : undefined;
 
-  const attach = (e: Expense, f: File) => {
-    attachReceipt(e.id, URL.createObjectURL(f));
-    toast.success("Receipt attached", { description: `${e.what} · ${rs(e.amount)}` });
+  const attach = async (e: Expense, f: File) => {
+    try {
+      const url = await uploadReceiptPhoto(f, { isGeneralUploader });
+      await attachReceipt(e.id, url);
+      toast.success("Receipt attached", { description: `${e.what} · ${rs(e.amount)}` });
+    } catch (err) {
+      toast.error("Could not attach receipt", {
+        description: expenseErrorMessage(err, "Upload failed. Please pick an image up to 5 MB."),
+      });
+    }
   };
-  const del = (e: Expense) => {
-    remove(e.id);
-    setOpenId(null);
-    toast.success("Expense deleted", { description: `${e.what} · ${rs(e.amount)}` });
+
+  const del = async (e: Expense) => {
+    try {
+      await remove(e.id);
+      setOpenId(null);
+      toast.success("Expense deleted", { description: `${e.what} · ${rs(e.amount)}` });
+    } catch (err) {
+      toast.error("Could not delete expense", {
+        description: expenseErrorMessage(err, "Expenses paid from the cash drawer cannot be deleted."),
+      });
+    }
   };
-  const settleExpense = (e: Expense, amount: number, from: PayId) => {
-    const left = owedOf(e) - amount;
-    settle(e.id, amount, from);
-    toast.success(left > 0 ? `${rs(amount)} paid to ${e.vendor}` : `${e.vendor} paid in full`, {
-      description: left > 0 ? `${rs(left)} is still owed on ${e.what}.` : `${e.what} · ${rs(e.amount)} is settled.`,
-    });
+
+  const settleExpense = async (e: Expense, amount: number, from: PayId): Promise<boolean> => {
+    try {
+      const left = owedOf(e) - amount;
+      const done = await settle(e.id, amount, from);
+      if (!done) return false; // approval cancelled
+      toast.success(left > 0 ? `${rs(amount)} paid to ${e.vendor}` : `${e.vendor} paid in full`, {
+        description: left > 0 ? `${rs(left)} is still owed on ${e.what}.` : `${e.what} · ${rs(e.amount)} is settled.`,
+      });
+      return true;
+    } catch (err) {
+      toast.error("Could not record expense payment", {
+        description: expenseErrorMessage(err, "Check the remaining balance and shift status."),
+      });
+      return false;
+    }
   };
 
   const exportCsv = () => {
     const head = ["Date", "Time", "Expense", "Vendor", "Category", "Branch", "Paid from", "Added by", "Receipt", "Amount (Rs)", "Paid (Rs)", "Still owed (Rs)", "Pay by", "Note"];
     const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const body = filtered.map((e) =>
-      [new Date(e.at).toLocaleDateString("en-GB"), clock(e.at), e.what, e.vendor, catOf(e.cat).name, BRANCH_NAME[e.branch], payLabel(e), e.by, e.receipt ? "yes" : "no", String(e.amount), String(paidOf(e)), String(owedOf(e)), e.dueBy ? new Date(e.dueBy).toLocaleDateString("en-GB") : "", e.note ?? ""].map(esc).join(","),
+      [new Date(e.at).toLocaleDateString("en-GB"), clock(e.at), e.what, e.vendor, catOf(e.cat).name, branch.name, payLabel(e), e.by, e.receipt ? "yes" : "no", String(e.amount), String(paidOf(e)), String(owedOf(e)), e.dueBy ? new Date(e.dueBy).toLocaleDateString("en-GB") : "", e.note ?? ""].map(esc).join(","),
     );
     const url = URL.createObjectURL(new Blob([[head.join(","), ...body].join("\n")], { type: "text/csv" }));
     const a = document.createElement("a");
@@ -247,43 +332,40 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
     toast.success("Expenses downloaded", { description: `${filtered.length} expenses, ${rs(sum(filtered))} in all.` });
   };
 
-  // the period, branch and search pills with "Add expense": in the header on the overview, under the cards on the full list
   const controls = (
-        <div className="flex w-full flex-wrap items-center gap-2.5">
-          <label className="relative block w-full min-w-[240px] flex-1 sm:w-auto">
-            <Search className={`${SEARCH_FIELD_ICON}`} />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(e) => reset(setQuery)(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setQuery("");
-                  e.currentTarget.blur();
-                }
-                // the short list does not search: Enter carries the search to the full page
-                else if (e.key === "Enter" && !all && query.trim()) router.push(`/expenses/all?${pq}&q=${encodeURIComponent(query.trim())}`);
-              }}
-              placeholder={all ? "Search vendor, item or amount" : "Search all expenses"}
-              aria-label="Search expenses"
-              className={`${SEARCH_FIELD} h-11 pr-11`}
-            />
-            {query && (
-              <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="absolute top-1/2 right-2 grid size-7 -translate-y-1/2 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground">
-                <X className="size-4" />
-              </button>
-            )}
-          </label>
-          <ExpenseFilters cats={cats} onCats={reset(setCats)} pays={pays} onPays={reset(setPays)} catCounts={catCounts} payCounts={payCounts} />
-          <PeriodMenu period={period} now={now} onSelect={choosePeriod} />
-        </div>
+    <div className="flex w-full flex-wrap items-center gap-2.5">
+      <label className="relative block w-full min-w-[240px] flex-1 sm:w-auto">
+        <Search className={`${SEARCH_FIELD_ICON}`} />
+        <input
+          ref={searchRef}
+          value={query}
+          onChange={(e) => reset(setQuery)(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setQuery("");
+              e.currentTarget.blur();
+            } else if (e.key === "Enter" && !all && query.trim()) {
+              router.push(`/expenses/all?${pq}&q=${encodeURIComponent(query.trim())}`);
+            }
+          }}
+          placeholder={all ? "Search vendor, item or amount" : "Search all expenses"}
+          aria-label="Search expenses"
+          className={`${SEARCH_FIELD} h-11 pr-11`}
+        />
+        {query && (
+          <button type="button" aria-label="Clear search" onClick={() => setQuery("")} className="absolute top-1/2 right-2 grid size-7 -translate-y-1/2 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground">
+            <X className="size-4" />
+          </button>
+        )}
+      </label>
+      <ExpenseFilters cats={cats} onCats={reset(setCats)} pays={pays} onPays={reset(setPays)} catCounts={catCounts} payCounts={payCounts} />
+      <PeriodMenu period={period} now={now} onSelect={choosePeriod} />
+    </div>
   );
 
   return (
     <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
       <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
-        {/* the full list links back to the overview */}
-        {/* page header: title and tagline on the left, the two actions on the right; the stat cards 16px under it */}
         <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
           <ScreenHeading
             trail={all ? [{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: "All expenses" }] : [{ label: "Finance" }, { label: "Expenses" }]}
@@ -291,8 +373,29 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
             description={`${all ? "Search, filter and review every expense" : "What the restaurant spends, who was paid and what is still owed"} · ${branch.name}`}
           />
           <div className="flex flex-wrap items-center gap-2.5">
+            {canManage && (
+              <Link
+                href="/expenses/approvals"
+                className={cn(
+                  OUTLINE,
+                  "transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
+                )}
+              >
+                <ClipboardCheck className="size-4 text-[#78716c] dark:text-white/60" />
+                Approvals
+                {pendingCount > 0 && (
+                  <span className="grid h-5 min-w-5 place-items-center rounded-full bg-[#ea580c] px-1.5 text-[11px] font-semibold text-white tabular-nums">
+                    {pendingCount}
+                  </span>
+                )}
+              </Link>
+            )}
             <ExportButton onExport={exportCsv} />
-            <button type="button" onClick={() => setAdding(true)} className={PRIMARY}>
+            <button
+              type="button"
+              onClick={() => setAdding(true)}
+              className={cn(PRIMARY, "transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
+            >
               <Plus className="size-4" strokeWidth={2.4} /> Add expense
             </button>
           </div>
@@ -302,7 +405,6 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
           <ExpenseStrip
             d={strip}
             onPending={() => {
-              // unpaid expenses are listed under "Unpaid" in the table
               if (all) reset(setTab)("unpaid");
               else router.push(`/expenses/all?${pq}&tab=unpaid`);
             }}
@@ -319,10 +421,11 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
             counts={counts}
             selected={openId}
             now={now}
+            branchName={branch.name}
             onOpen={(e) => setOpenId(e.id)}
-            onAttach={attach}
+            onAttach={(e, f) => void attach(e, f)}
             onEdit={(e) => setEditing(e)}
-            onDelete={del}
+            onDelete={(e) => void del(e)}
             total={filtered.length}
             page={at}
             pages={pages}
@@ -336,9 +439,32 @@ export function ExpensesScreen({ mode = "overview" }: { mode?: "overview" | "all
         </div>
       </div>
 
-      {editing && <AddExpenseSheet key={editing.id} editing={editing} defaultBranch={editing.branch} onClose={() => setEditing(null)} onSaved={() => {}} />}
-      {adding && <AddExpenseSheet defaultBranch={branch.id === "all" ? "gulberg" : branch.id} onClose={() => setAdding(false)} onSaved={() => (period.to <= Date.now() && choosePeriod("month"), setTab("all"), setCats([]), setPays([]), setQuery(""))} />}
-      {opened && <ExpenseDetailSheet key={opened.id} expense={opened} now={now} onClose={() => setOpenId(null)} onAttach={attach} onDelete={del} onSettle={settleExpense} />}
+      {editing && (
+        <AddExpenseSheet
+          key={editing.id}
+          editing={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {}}
+        />
+      )}
+      {adding && (
+        <AddExpenseSheet
+          onClose={() => setAdding(false)}
+          onSaved={() => (period.to <= Date.now() && choosePeriod("month"), setTab("all"), setCats([]), setPays([]), setQuery(""))}
+        />
+      )}
+      {opened && (
+        <ExpenseDetailSheet
+          key={opened.id}
+          expense={opened}
+          branchName={branch.name}
+          now={now}
+          onClose={() => setOpenId(null)}
+          onAttach={attach}
+          onDelete={del}
+          onSettle={settleExpense}
+        />
+      )}
     </div>
   );
 }

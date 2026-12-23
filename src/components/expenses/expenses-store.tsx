@@ -1,52 +1,75 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { askManagerToken } from "@/components/manager-approval";
 import { apiDelete, apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import {
-  CURRENT_USER,
   owedOf,
   type CatId,
   type Expense,
-  type ExpenseBranch,
   type ExpenseRequest,
   type PayId,
   type UpcomingBill,
 } from "@/lib/expenses-data";
 import { newId } from "@/lib/id";
+import { rs } from "@/lib/format";
 import { useSession } from "@/lib/session";
-import { toast } from "@/lib/toast";
 
 export type NewExpense = Omit<Expense, "id" | "by" | "receipt"> & {
   receiptUrl?: string;
   receipt?: boolean;
-  /** defaults to the signed-in manager */
+  /** defaults to the signed-in member */
   by?: string;
+  /** explicit request for manager approval (non-managers are always pending on server) */
+  needsApproval?: boolean;
+  /** allow manager to override threshold auto-approval prompt when explicitly false */
+  requestApproval?: boolean;
 };
 
+export interface SettleManyResult {
+  cancelled: boolean;
+  paidAmount: number;
+  remainingAmount: number;
+  error?: string;
+}
+
 interface ExpensesState {
-  /** newest first */
+  /** approved expenses, newest first */
   expenses: Expense[];
-  /** monthly bills not paid yet, soonest first */
+  /** upcoming recurring and unpaid due bills, soonest first */
   bills: UpcomingBill[];
-  add: (e: NewExpense) => Expense;
-  attachReceipt: (id: string, url: string) => void;
-  /** pays some of what is still owed on an expense bought on credit (never more than is owed) */
-  settle: (id: string, amount: number, pay: PayId) => void;
-  /** pays one amount across several expenses of the same vendor, in the order given, each up to what it still owes */
-  settleMany: (ids: string[], amount: number, pay: PayId) => void;
-  remove: (id: string) => void;
-  /** rewrites an expense with the edited form values, keeping who added it */
-  update: (id: string, e: NewExpense) => void;
-  /** records the bill as an expense paid from the bank today */
-  payBill: (id: string) => Expense | undefined;
-  /** expenses team members asked for that still wait for a decision, newest first */
+  /** expenses waiting for manager approval, newest first */
   requests: ExpenseRequest[];
-  /** turns the request into an expense, with the requester as "added by" */
-  approve: (id: string) => Expense | undefined;
-  reject: (id: string) => void;
+  /** rejected expense requests, most recently decided first */
+  rejected: ExpenseRequest[];
+  pendingCount: number;
+  isLoading: boolean;
+  isError: boolean;
+  error: Error | null;
+  canRead: boolean;
+  canManage: boolean;
+  canSubmit: boolean;
+  isGeneralUploader: boolean;
+  hasDrawerPerm: boolean;
+  refetch: () => Promise<void>;
+  /** saves to server and resolves with saved expense (or null if manager approval was cancelled) */
+  add: (e: NewExpense, recurringKey?: string) => Promise<Expense | null>;
+  attachReceipt: (id: string, url: string) => Promise<Expense>;
+  /** pays some of what is still owed on an expense bought on credit; returns false if approval cancelled */
+  settle: (id: string, amount: number, pay: PayId) => Promise<boolean>;
+  /** pays one amount across several expenses of the same vendor, oldest/given order first */
+  settleMany: (ids: string[], amount: number, pay: PayId) => Promise<SettleManyResult>;
+  remove: (id: string) => Promise<void>;
+  /** updates an expense on the server (rejects amount/payMethod change when already paid) */
+  update: (id: string, e: NewExpense, opts?: { lockPayment?: boolean }) => Promise<Expense>;
+  /** records an upcoming bill as paid (creates recurring entry or settles due credit expense) */
+  payBill: (id: string, pay?: PayId) => Promise<Expense | null>;
+  /** approves a pending request, paying `payNow` (defaults to full amount; 0 approves unpaid) */
+  approve: (id: string, opts?: { payNow?: number; payMethod?: PayId; note?: string }) => Promise<Expense | null>;
+  reject: (id: string, rejectionReason: string) => Promise<Expense>;
   /** puts a rejected request back among the pending ones */
-  restore: (id: string) => void;
+  restore: (id: string) => Promise<Expense>;
   /** vendors used most, for the add form's suggestions */
   vendors: string[];
 }
@@ -103,27 +126,26 @@ const NO_BILLS: UpcomingBill[] = [];
 const NO_REQUESTS: ExpenseRequest[] = [];
 
 function toUiExpense(dto: ServerExpenseDto): Expense {
-  const showLedger = dto.paidAmount < dto.amount || dto.payments.length > 1;
+  const showLedger = dto.paidAmount < dto.amount || dto.payments.length > 0;
   return {
     id: dto.id,
     at: dto.spentAt,
     what: dto.title,
     vendor: dto.vendor,
     cat: dto.category,
-    branch: (dto.branchId === "gulberg" || dto.branchId === "dha" || dto.branchId === "johar" || dto.branchId === "all"
-      ? dto.branchId
-      : "gulberg") as ExpenseBranch,
+    branch: dto.branchId,
     pay: dto.payMethod,
-    by: dto.submittedByName || CURRENT_USER,
+    by: dto.submittedByName || "Staff",
     amount: dto.amount,
     receipt: dto.hasReceipt,
     receiptUrl: dto.receiptUrl || undefined,
     note: dto.note || undefined,
     repeat: dto.isRecurring || undefined,
+    dueBy: dto.dueBy ?? undefined,
+    status: dto.status,
     ...(showLedger
       ? {
           paid: dto.paidAmount,
-          dueBy: dto.dueBy ?? undefined,
           payments: dto.payments.map((p) => ({
             at: p.createdAt,
             amount: p.amount,
@@ -141,67 +163,72 @@ function toUiRequest(dto: ServerExpenseDto): ExpenseRequest {
     what: dto.title,
     vendor: dto.vendor,
     cat: dto.category,
-    branch: (dto.branchId === "gulberg" || dto.branchId === "dha" || dto.branchId === "johar" || dto.branchId === "all"
-      ? dto.branchId
-      : "gulberg") as ExpenseBranch,
+    branch: dto.branchId,
     pay: dto.payMethod,
     amount: dto.amount,
-    by: dto.submittedByName || CURRENT_USER,
+    by: dto.submittedByName || "Staff",
     note: dto.note,
+    dueBy: dto.dueBy ?? undefined,
+    repeat: dto.isRecurring || undefined,
+    receipt: dto.hasReceipt,
+    receiptUrl: dto.receiptUrl || undefined,
+    decidedAt: dto.decidedAt,
+    decidedByName: dto.decidedByName,
   };
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof ApiClientError ? err.message : fallback;
+export function expenseErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiClientError) return err.message;
+  if (err instanceof Error && err.message.trim()) return err.message;
+  return fallback;
 }
 
 export function ExpensesProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const session = useSession();
   const branchKey = session?.branchId ?? "default";
-  const canReadExpenses = Boolean(
-    session &&
-      !session.locked &&
-      (session.member?.role === "manager" ||
-        session.perms?.includes("reports") ||
-        session.perms?.includes("drawer") ||
-        session.perms?.includes("staff")),
-  );
+  const perms = useMemo(() => new Set(session?.perms ?? []), [session?.perms]);
+  const isUnlocked = Boolean(session && !session.locked);
 
-  const [optimisticExpenses, setOptimisticExpenses] = useState<Expense[]>([]);
+  const canManage = isUnlocked && (session?.member?.role === "manager" || perms.has("reports") || perms.has("staff"));
+  const canRead = canManage || (isUnlocked && perms.has("drawer"));
+  const canSubmit =
+    isUnlocked &&
+    (session?.member?.role !== "rider" ||
+      perms.has("orders") ||
+      perms.has("reports") ||
+      perms.has("drawer") ||
+      perms.has("menu") ||
+      perms.has("staff"));
+  const isGeneralUploader =
+    isUnlocked && (session?.member?.role === "manager" || perms.has("menu") || perms.has("staff"));
+  const hasDrawerPerm = isUnlocked && perms.has("drawer");
 
   const expensesQuery = useQuery({
     queryKey: ["expenses", branchKey],
     queryFn: () => apiGet<ServerExpensesResponse>("/api/expenses"),
-    enabled: canReadExpenses,
+    enabled: canRead,
     staleTime: 15_000,
   });
 
   const upcomingQuery = useQuery({
     queryKey: ["expenses", "upcoming", branchKey],
     queryFn: () => apiGet<{ bills: UpcomingBill[] }>("/api/expenses/upcoming"),
-    enabled: canReadExpenses,
+    enabled: canRead,
     staleTime: 60_000,
   });
 
-  const serverExpenses = useMemo(
+  const expenses = useMemo(
     () => (expensesQuery.data ? expensesQuery.data.expenses.map(toUiExpense) : NONE),
     [expensesQuery.data],
   );
-  const expenses = useMemo(() => {
-    if (optimisticExpenses.length === 0) return serverExpenses;
-    const serverIds = new Set(serverExpenses.map((e) => e.id));
-    const pending = optimisticExpenses.filter((e) => !serverIds.has(e.id));
-    return pending.length ? [...pending, ...serverExpenses].sort((a, b) => b.at - a.at) : serverExpenses;
-  }, [serverExpenses, optimisticExpenses]);
-
-  const bills = useMemo(
-    () => upcomingQuery.data?.bills ?? NO_BILLS,
-    [upcomingQuery.data],
-  );
-
+  const bills = useMemo(() => upcomingQuery.data?.bills ?? NO_BILLS, [upcomingQuery.data]);
   const requests = useMemo(
     () => (expensesQuery.data ? expensesQuery.data.requests.map(toUiRequest) : NO_REQUESTS),
+    [expensesQuery.data],
+  );
+  const rejected = useMemo(
+    () => (expensesQuery.data ? expensesQuery.data.rejected.map(toUiRequest) : NO_REQUESTS),
     [expensesQuery.data],
   );
 
@@ -214,34 +241,56 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
     requestsRef.current = requests;
   }, [expenses, bills, requests]);
 
-  const invalidateAll = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: ["expenses"] });
-    void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
+  const invalidateAll = useCallback(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["expenses"] }),
+      queryClient.invalidateQueries({ queryKey: ["shift", "current"] }),
+      queryClient.invalidateQueries({ queryKey: ["reports", "overview"] }),
+      queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+    ]);
   }, [queryClient]);
 
-  const createExpenseRemote = useCallback(
-    (n: NewExpense, recurringKey?: string): Expense => {
+  const refetch = useCallback(async () => {
+    await Promise.all([expensesQuery.refetch(), upcomingQuery.refetch()]);
+  }, [expensesQuery, upcomingQuery]);
+
+  const requestDrawerApproval = useCallback(
+    async (opts: { title: string; detail: string; entityId: string; amount: number }): Promise<string | null> => {
+      if (hasDrawerPerm) return "";
+      const approved = await askManagerToken({
+        title: opts.title,
+        detail: opts.detail,
+        action: "drawer",
+        entityId: opts.entityId,
+        maxAmount: Math.round(opts.amount),
+        params: { payMethod: "drawer" },
+      });
+      return approved ? approved.approvalToken : null;
+    },
+    [hasDrawerPerm],
+  );
+
+  const add = useCallback(
+    async (n: NewExpense, recurringKey?: string): Promise<Expense | null> => {
       const id = newId();
-      const paidAmount = n.paid !== undefined ? n.paid : n.amount;
-      const part = paidAmount < n.amount;
-      const actorName = n.by ?? session?.member?.name ?? CURRENT_USER;
+      const amount = Math.round(n.amount);
+      const paidAmount = Math.round(n.paid !== undefined ? n.paid : amount);
+      const willNeedApproval = !canManage || n.needsApproval === true;
 
-      const optimistic: Expense = {
-        ...n,
-        id,
-        by: actorName,
-        receipt: n.receipt ?? Boolean(n.receiptUrl),
-        ...(part
-          ? {
-              paid: paidAmount,
-              payments: paidAmount > 0 ? [{ at: n.at, amount: paidAmount, pay: n.pay }] : [],
-            }
-          : { paid: undefined, dueBy: undefined }),
-      };
+      let approvalToken: string | undefined;
+      if (!willNeedApproval && n.pay === "drawer" && paidAmount > 0 && !hasDrawerPerm) {
+        const token = await requestDrawerApproval({
+          title: `Cash drawer payout · ${rs(paidAmount)}`,
+          detail: `${n.what} (${n.vendor || "Not given"})`,
+          entityId: id,
+          amount: paidAmount,
+        });
+        if (token === null) return null;
+        approvalToken = token || undefined;
+      }
 
-      setOptimisticExpenses((prev) => [optimistic, ...prev]);
-
-      void apiPost<{ expense: ServerExpenseDto }>(
+      const safeReceiptUrl = n.receiptUrl && !n.receiptUrl.startsWith("blob:") ? n.receiptUrl : "";
+      const res = await apiPost<{ expense: ServerExpenseDto }>(
         "/api/expenses",
         {
           id,
@@ -249,235 +298,250 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
           vendor: n.vendor || "Not given",
           category: n.cat,
           payMethod: n.pay,
-          amount: Math.round(n.amount),
-          paidAmount: Math.round(paidAmount),
-          dueBy: part ? (n.dueBy ?? null) : null,
+          amount,
+          paidAmount: willNeedApproval ? 0 : paidAmount,
+          dueBy: n.dueBy ?? null,
           isRecurring: Boolean(n.repeat || recurringKey),
           recurringKey: recurringKey ?? null,
-          hasReceipt: Boolean(n.receipt ?? n.receiptUrl),
-          receiptUrl: n.receiptUrl ?? "",
+          hasReceipt: Boolean(n.receipt ?? safeReceiptUrl),
+          receiptUrl: safeReceiptUrl,
           note: n.note ?? "",
           spentAt: n.at,
+          ...(n.needsApproval !== undefined ? { needsApproval: n.needsApproval } : {}),
+          ...(n.requestApproval !== undefined ? { requestApproval: n.requestApproval } : {}),
         },
-        { idempotencyKey: newId() },
-      )
-        .then(() => {
-          setOptimisticExpenses((prev) => prev.filter((e) => e.id !== id));
-          invalidateAll();
-        })
-        .catch((err) => {
-          setOptimisticExpenses((prev) => prev.filter((e) => e.id !== id));
-          toast.error("Could not save expense", {
-            description: errorMessage(err, "Check your connection and open shift status."),
-          });
-          invalidateAll();
-        });
-
-      return optimistic;
+        { idempotencyKey: newId(), approvalToken },
+      );
+      await invalidateAll();
+      return toUiExpense(res.expense);
     },
-    [invalidateAll, session?.member?.name],
+    [canManage, hasDrawerPerm, invalidateAll, requestDrawerApproval],
   );
 
-  const add = useCallback((n: NewExpense): Expense => createExpenseRemote(n), [createExpenseRemote]);
-
   const attachReceipt = useCallback(
-    (id: string, url: string) => {
-      void apiPatch<{ expense: ServerExpenseDto }>("/api/expenses", {
+    async (id: string, url: string): Promise<Expense> => {
+      if (url.startsWith("blob:")) {
+        throw new Error("Receipt must be uploaded before saving.");
+      }
+      const res = await apiPatch<{ expense: ServerExpenseDto }>("/api/expenses", {
         id,
         hasReceipt: true,
         receiptUrl: url,
-      })
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not attach receipt", {
-            description: errorMessage(err, "Please try again."),
-          });
-        });
+      });
+      await invalidateAll();
+      return toUiExpense(res.expense);
     },
     [invalidateAll],
   );
 
   const settle = useCallback(
-    (id: string, amount: number, pay: PayId) => {
-      void apiPost<{ expense: ServerExpenseDto }>(
-        `/api/expenses/${encodeURIComponent(id)}/pay`,
-        { amount: Math.round(amount), payMethod: pay },
-        { idempotencyKey: newId() },
-      )
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not record expense payment", {
-            description: errorMessage(err, "Check the remaining balance and shift status."),
-          });
-          invalidateAll();
+    async (id: string, amount: number, pay: PayId): Promise<boolean> => {
+      const rounded = Math.round(amount);
+      let approvalToken: string | undefined;
+      if (pay === "drawer" && !hasDrawerPerm) {
+        const exp = expensesRef.current.find((x) => x.id === id);
+        const token = await requestDrawerApproval({
+          title: `Cash drawer payout · ${rs(rounded)}`,
+          detail: exp ? `Pay ${exp.what} (${exp.vendor})` : "Settle expense from cash drawer",
+          entityId: id,
+          amount: rounded,
         });
+        if (token === null) return false;
+        approvalToken = token || undefined;
+      }
+
+      await apiPost<{ expense: ServerExpenseDto }>(
+        `/api/expenses/${encodeURIComponent(id)}/pay`,
+        { amount: rounded, payMethod: pay },
+        { idempotencyKey: newId(), approvalToken },
+      );
+      await invalidateAll();
+      return true;
     },
-    [invalidateAll],
+    [hasDrawerPerm, invalidateAll, requestDrawerApproval],
   );
 
   const settleMany = useCallback(
-    (ids: string[], amount: number, pay: PayId) => {
-      void (async () => {
-        let left = Math.round(amount);
-        for (const id of ids) {
-          if (left <= 0) break;
-          const exp = expensesRef.current.find((x) => x.id === id);
-          if (!exp) continue;
-          const part = Math.min(left, owedOf(exp));
-          if (part <= 0) continue;
-          try {
-            await apiPost<{ expense: ServerExpenseDto }>(
-              `/api/expenses/${encodeURIComponent(id)}/pay`,
-              { amount: part, payMethod: pay, note: "Vendor dues settlement" },
-              { idempotencyKey: newId() },
-            );
-            left -= part;
-          } catch (err) {
-            toast.error("Vendor payment interrupted", {
-              description: errorMessage(err, "Could not record remaining vendor dues."),
-            });
-            break;
+    async (ids: string[], amount: number, pay: PayId): Promise<SettleManyResult> => {
+      let left = Math.round(amount);
+      let paidAmount = 0;
+
+      for (const id of ids) {
+        if (left <= 0) break;
+        const exp = expensesRef.current.find((x) => x.id === id);
+        if (!exp) continue;
+        const part = Math.min(left, owedOf(exp));
+        if (part <= 0) continue;
+
+        let approvalToken: string | undefined;
+        if (pay === "drawer" && !hasDrawerPerm) {
+          const token = await requestDrawerApproval({
+            title: `Cash drawer payout · ${rs(part)}`,
+            detail: `Pay ${exp.what} (${exp.vendor})`,
+            entityId: exp.id,
+            amount: part,
+          });
+          if (token === null) {
+            if (paidAmount > 0) await invalidateAll();
+            return { cancelled: paidAmount === 0, paidAmount, remainingAmount: left };
           }
+          approvalToken = token || undefined;
         }
-        invalidateAll();
-      })();
+
+        try {
+          await apiPost<{ expense: ServerExpenseDto }>(
+            `/api/expenses/${encodeURIComponent(exp.id)}/pay`,
+            { amount: part, payMethod: pay, note: "Vendor dues settlement" },
+            { idempotencyKey: newId(), approvalToken },
+          );
+          paidAmount += part;
+          left -= part;
+        } catch (err) {
+          if (paidAmount > 0) await invalidateAll();
+          return {
+            cancelled: false,
+            paidAmount,
+            remainingAmount: left,
+            error: expenseErrorMessage(err, "Could not record vendor payment."),
+          };
+        }
+      }
+
+      if (paidAmount > 0) await invalidateAll();
+      return { cancelled: false, paidAmount, remainingAmount: left };
     },
-    [invalidateAll],
+    [hasDrawerPerm, invalidateAll, requestDrawerApproval],
   );
 
   const update = useCallback(
-    (id: string, n: NewExpense) => {
-      void apiPatch<{ expense: ServerExpenseDto }>("/api/expenses", {
+    async (id: string, n: NewExpense, opts?: { lockPayment?: boolean }): Promise<Expense> => {
+      const safeReceiptUrl =
+        n.receiptUrl !== undefined && !n.receiptUrl.startsWith("blob:") ? n.receiptUrl : undefined;
+      const body: Record<string, unknown> = {
         id,
         title: n.what,
         vendor: n.vendor || "Not given",
         category: n.cat,
-        payMethod: n.pay,
         dueBy: n.dueBy ?? null,
-        hasReceipt: n.receipt ?? Boolean(n.receiptUrl),
-        ...(n.receiptUrl !== undefined ? { receiptUrl: n.receiptUrl } : {}),
+        isRecurring: Boolean(n.repeat),
+        hasReceipt: n.receipt ?? Boolean(safeReceiptUrl),
+        ...(safeReceiptUrl !== undefined ? { receiptUrl: safeReceiptUrl } : {}),
         note: n.note ?? "",
         spentAt: n.at,
-      })
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not update expense", {
-            description: errorMessage(err, "Please try again."),
-          });
-          invalidateAll();
-        });
+      };
+      if (!opts?.lockPayment) {
+        body.amount = Math.round(n.amount);
+        body.payMethod = n.pay;
+      }
+
+      const res = await apiPatch<{ expense: ServerExpenseDto }>("/api/expenses", body);
+      await invalidateAll();
+      return toUiExpense(res.expense);
     },
     [invalidateAll],
   );
 
   const remove = useCallback(
-    (id: string) => {
-      void apiDelete(`/api/expenses?id=${encodeURIComponent(id)}`)
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not delete expense", {
-            description: errorMessage(err, "Expenses paid from the cash drawer cannot be deleted."),
-          });
-          invalidateAll();
-        });
+    async (id: string): Promise<void> => {
+      await apiDelete(`/api/expenses?id=${encodeURIComponent(id)}`);
+      await invalidateAll();
     },
     [invalidateAll],
   );
 
   const payBill = useCallback(
-    (id: string) => {
+    async (id: string, pay: PayId = "bank"): Promise<Expense | null> => {
       const b = billsRef.current.find((x) => x.id === id);
-      if (!b) return undefined;
+      if (!b) throw new Error("This bill is no longer pending.");
       if (b.id.startsWith("due-")) {
         const expenseId = b.id.slice(4);
-        settle(expenseId, b.amount, "bank");
-        return expensesRef.current.find((x) => x.id === expenseId);
+        const settled = await settle(expenseId, b.amount, pay);
+        if (!settled) return null;
+        return expensesRef.current.find((x) => x.id === expenseId) ?? null;
       }
-      return createExpenseRemote(
+      return add(
         {
           at: Date.now(),
           what: b.what,
           vendor: b.who,
           cat: b.cat,
           branch: b.branch,
-          pay: "bank",
+          pay,
           amount: b.amount,
           repeat: true,
-          receipt: true,
-          note: "Bill paid from the Upcoming expenses list",
+          receipt: false,
+          note: "Bill paid from Upcoming expenses",
         },
         b.id,
       );
     },
-    [createExpenseRemote, settle],
+    [add, settle],
   );
 
   const approve = useCallback(
-    (id: string) => {
+    async (
+      id: string,
+      opts: { payNow?: number; payMethod?: PayId; note?: string } = {},
+    ): Promise<Expense | null> => {
       const r = requestsRef.current.find((x) => x.id === id);
-      if (!r) return undefined;
-      const preview: Expense = {
-        id: r.id,
-        at: r.at,
-        what: r.what,
-        vendor: r.vendor,
-        cat: r.cat,
-        branch: r.branch,
-        pay: r.pay,
-        amount: r.amount,
-        by: r.by,
-        receipt: false,
-        note: r.note,
-      };
-      void apiPost<{ expense: ServerExpenseDto }>(
-        `/api/expenses/${encodeURIComponent(id)}/decide`,
-        { decision: "approved", payNow: r.amount, payMethod: r.pay },
-        { idempotencyKey: newId() },
-      )
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not approve expense request", {
-            description: errorMessage(err, "Check if a shift is open for cash drawer payouts."),
-          });
-          invalidateAll();
+      const payMethod = opts.payMethod ?? r?.pay ?? "bank";
+      const payNow = opts.payNow ?? r?.amount ?? 0;
+
+      let approvalToken: string | undefined;
+      if (payNow > 0 && payMethod === "drawer" && !hasDrawerPerm) {
+        const token = await requestDrawerApproval({
+          title: `Cash drawer payout · ${rs(payNow)}`,
+          detail: r ? `Approve ${r.what} (${r.vendor})` : "Approve drawer payout",
+          entityId: id,
+          amount: payNow,
         });
-      return preview;
+        if (token === null) return null;
+        approvalToken = token || undefined;
+      }
+
+      const res = await apiPost<{ expense: ServerExpenseDto }>(
+        `/api/expenses/${encodeURIComponent(id)}/decide`,
+        {
+          decision: "approved",
+          payNow: Math.round(payNow),
+          payMethod,
+          ...(opts.note ? { note: opts.note } : {}),
+        },
+        { idempotencyKey: newId(), approvalToken },
+      );
+      await invalidateAll();
+      return toUiExpense(res.expense);
     },
-    [invalidateAll],
+    [hasDrawerPerm, invalidateAll, requestDrawerApproval],
   );
 
   const reject = useCallback(
-    (id: string) => {
-      void apiPost<{ expense: ServerExpenseDto }>(
+    async (id: string, rejectionReason: string): Promise<Expense> => {
+      const reason = rejectionReason.trim();
+      const res = await apiPost<{ expense: ServerExpenseDto }>(
         `/api/expenses/${encodeURIComponent(id)}/decide`,
-        { decision: "rejected" },
+        {
+          decision: "rejected",
+          rejectionReason: reason,
+          note: reason,
+        },
         { idempotencyKey: newId() },
-      )
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not reject expense request", {
-            description: errorMessage(err, "Please try again."),
-          });
-          invalidateAll();
-        });
+      );
+      await invalidateAll();
+      return toUiExpense(res.expense);
     },
     [invalidateAll],
   );
 
   const restore = useCallback(
-    (id: string) => {
-      void apiPost<{ expense: ServerExpenseDto }>(
+    async (id: string): Promise<Expense> => {
+      const res = await apiPost<{ expense: ServerExpenseDto }>(
         `/api/expenses/${encodeURIComponent(id)}/decide`,
         { decision: "pending" },
         { idempotencyKey: newId() },
-      )
-        .then(() => invalidateAll())
-        .catch((err) => {
-          toast.error("Could not restore expense request", {
-            description: errorMessage(err, "Please try again."),
-          });
-          invalidateAll();
-        });
+      );
+      await invalidateAll();
+      return toUiExpense(res.expense);
     },
     [invalidateAll],
   );
@@ -488,10 +552,30 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
     return [...count.entries()].sort((a, b) => b[1] - a[1]).map(([v]) => v);
   }, [expenses]);
 
-  const value = useMemo(
+  const isLoading = canRead && (expensesQuery.isLoading || upcomingQuery.isLoading);
+  const isError = canRead && (expensesQuery.isError || upcomingQuery.isError);
+  const error = useMemo<Error | null>(() => {
+    const raw = expensesQuery.error ?? upcomingQuery.error ?? null;
+    if (!raw) return null;
+    return raw instanceof Error ? raw : new Error("Could not load expenses.");
+  }, [expensesQuery.error, upcomingQuery.error]);
+
+  const value = useMemo<ExpensesState>(
     () => ({
       expenses,
       bills,
+      requests,
+      rejected,
+      pendingCount: requests.length,
+      isLoading,
+      isError,
+      error,
+      canRead,
+      canManage,
+      canSubmit,
+      isGeneralUploader,
+      hasDrawerPerm,
+      refetch,
       add,
       attachReceipt,
       settle,
@@ -499,7 +583,6 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
       remove,
       update,
       payBill,
-      requests,
       approve,
       reject,
       restore,
@@ -508,6 +591,17 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
     [
       expenses,
       bills,
+      requests,
+      rejected,
+      isLoading,
+      isError,
+      error,
+      canRead,
+      canManage,
+      canSubmit,
+      isGeneralUploader,
+      hasDrawerPerm,
+      refetch,
       add,
       attachReceipt,
       settle,
@@ -515,7 +609,6 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
       remove,
       update,
       payBill,
-      requests,
       approve,
       reject,
       restore,

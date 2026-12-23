@@ -7,7 +7,7 @@ import { ArrowRight, Camera, Check, ChevronDown, ChevronLeft, ChevronRight, Down
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { rs } from "@/lib/format";
-import { BRANCH_SHORT, CATEGORIES, catOf, clock, PAY, type CatId, type Expense, type PayId } from "@/lib/expenses-data";
+import { branchLabel, CATEGORIES, catOf, clock, PAY, type CatId, type Expense, type PayId } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
 import { CARD, CatIcon, firstName, OUTLINE_SM, PayTag, Person, POPOVER } from "./expense-bits";
 
@@ -247,6 +247,7 @@ export function ExpenseTable({
   filtered,
   preview,
   viewAllHref,
+  branchName,
 }: {
   groups: DayGroup[];
   tab: TabId;
@@ -271,6 +272,7 @@ export function ExpenseTable({
   /** the short list on the Expenses page: a few latest days, no filters, a "View all" link to the full page */
   preview?: boolean;
   viewAllHref?: string;
+  branchName?: string;
 }) {
   return (
     <section className={cn(CARD, "@container min-w-0 overflow-clip")}>
@@ -366,7 +368,7 @@ export function ExpenseTable({
                         </td>
                         <td className={cn(TD, HIDE.cat, "truncate !text-left text-[#44403c] dark:text-white/75")}>{catOf(e.cat).name}</td>
                         <td className={cn(TD, HIDE.branch, "!text-left")}>
-                          <span className="inline-flex h-6 max-w-full items-center truncate rounded-[7px] bg-[#f5f3f1] px-2 text-[12px] font-medium text-[#57534e] dark:bg-white/[0.07] dark:text-white/70">{BRANCH_SHORT[e.branch]}</span>
+                          <span className="inline-flex h-6 max-w-full items-center truncate rounded-[7px] bg-[#f5f3f1] px-2 text-[12px] font-medium text-[#57534e] dark:bg-white/[0.07] dark:text-white/70">{branchLabel(e.branch, branchName)}</span>
                         </td>
                         <td className={cn(TD, HIDE.pay, "!text-left")}>
                           <PayTag e={e} className="max-w-full" />

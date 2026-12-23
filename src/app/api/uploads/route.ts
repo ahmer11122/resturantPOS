@@ -5,11 +5,18 @@ import { newId } from "@/lib/id";
 import { requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
 import { ApiError, ok, withHandler } from "@/server/http";
+import { canSubmitExpenseRequest } from "@/server/services/expenses";
 import { detectImageType, getUploadsDir, MAX_UPLOAD_BYTES } from "@/server/uploads";
 
 export const POST = withHandler(async (req: NextRequest) => {
   const auth = requireAuth(req, getDb());
-  if (auth.member.role !== "manager" && !auth.perms.has("menu") && !auth.perms.has("staff")) {
+  const isGeneralUploader =
+    auth.member.role === "manager" || auth.perms.has("menu") || auth.perms.has("staff");
+  const canUploadReceipt =
+    isGeneralUploader || auth.perms.has("orders") || canSubmitExpenseRequest(auth);
+  const queryPurpose = req.nextUrl.searchParams.get("purpose")?.trim().toLowerCase();
+
+  if (!isGeneralUploader && (!canUploadReceipt || (queryPurpose !== undefined && queryPurpose !== "receipt"))) {
     throw new ApiError(403, "FORBIDDEN", "Permission to upload images is required");
   }
 
@@ -18,6 +25,16 @@ export const POST = withHandler(async (req: NextRequest) => {
     formData = await req.formData();
   } catch {
     throw new ApiError(400, "INVALID_FORM_DATA", "Expected multipart/form-data upload");
+  }
+
+  const formPurpose = formData.get("purpose");
+  const effectivePurpose =
+    typeof formPurpose === "string" && formPurpose.trim()
+      ? formPurpose.trim().toLowerCase()
+      : queryPurpose;
+
+  if (!isGeneralUploader && effectivePurpose !== "receipt") {
+    throw new ApiError(403, "FORBIDDEN", "Permission to upload images is required");
   }
 
   const file = formData.get("file");
