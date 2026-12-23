@@ -14,9 +14,11 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
+  viewportFit: "cover",
+  interactiveWidget: "resizes-content",
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#141110" },
+    { media: "(prefers-color-scheme: light)", color: "#fdfbf9" },
+    { media: "(prefers-color-scheme: dark)", color: "#1d1a18" },
   ],
 };
 
@@ -30,7 +32,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body className="min-h-full">
-        <TooltipProvider delayDuration={120}>{children}</TooltipProvider>
+        <TooltipProvider delayDuration={350} skipDelayDuration={250}>{children}</TooltipProvider>
       </body>
     </html>
   );

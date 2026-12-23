@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
+import { MotionConfig } from "motion/react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RealtimeBridge } from "@/hooks/use-realtime";
 import { apiGet } from "@/lib/api-client";
@@ -102,11 +103,13 @@ export function AppProviders({ children }: { children: ReactNode }) {
   );
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <SettingsHydrator />
-      <RealtimeBridge />
-      <OfflineSyncBridge />
-      {children}
-    </QueryClientProvider>
+    <MotionConfig reducedMotion="user" transition={{ ease: [0.23, 1, 0.32, 1], duration: 0.24 }}>
+      <QueryClientProvider client={queryClient}>
+        <SettingsHydrator />
+        <RealtimeBridge />
+        <OfflineSyncBridge />
+        {children}
+      </QueryClientProvider>
+    </MotionConfig>
   );
 }
