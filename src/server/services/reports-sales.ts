@@ -36,6 +36,11 @@ import {
 } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
 import {
+  buildCategorySalesReport,
+  buildItemSalesReport,
+  buildTopSlowReport,
+} from "./reports-menu";
+import {
   buildConsumptionReport,
   buildDiscountsCompsReport,
   buildExpensesReport,
@@ -3047,7 +3052,15 @@ export function runLiveReport(
     case "pnl":
       result = buildPnlReport(db, ctx);
       break;
-    // TODO(wave3-merge): import buildItemSalesReport, buildCategorySalesReport, buildTopSlowReport from ./reports-menu
+    case "item-sales":
+      result = buildItemSalesReport(db, ctx);
+      break;
+    case "category-sales":
+      result = buildCategorySalesReport(db, ctx);
+      break;
+    case "top-slow":
+      result = buildTopSlowReport(db, ctx);
+      break;
     default:
       throw new ApiError(501, "NOT_CONNECTED", `Report "${opts.reportId}" is not yet connected to live data`);
   }
