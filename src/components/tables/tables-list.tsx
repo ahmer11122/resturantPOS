@@ -1,24 +1,16 @@
 "use client";
 
-import { Check, Minus, Pencil, Trash2, UserRound } from "lucide-react";
+import { Check, Clock3, Minus, Pencil, Trash2, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { rs } from "@/lib/format";
-import { getSettings } from "@/lib/settings";
+import { useSettings } from "@/lib/use-settings";
 import type { LiveTable } from "./tables-store";
-import { STATUS, tableName } from "./floor-plan";
+import { STATUS, fmtDuration, tableName } from "./floor-plan";
 
-const th = "sticky top-0 z-10 first:rounded-tl-[18px] last:rounded-tr-[18px]";
+const th = "sticky top-0 z-10 !text-[#57534e] dark:!text-white/65 first:rounded-tl-[18px] last:rounded-tr-[18px]";
 
-/** What is going on at a table, in one line. */
-function detail(t: LiveTable, bill: number) {
-  if (t.status === "occupied" || t.status === "billing") return `${t.guests} guests · ${t.mins}m${(t.mins ?? 0) > getSettings().turnTarget ? " (over target)" : ""} · ${rs(bill)}`;
-  if (t.status === "reserved") return `${t.reservation?.name} · ${t.reservation?.at}`;
-  if (t.status === "cleaning") return "Being reset";
-  return "Ready to seat";
-}
-
-/** Round checkbox, ticked, empty or "some" (a dash). */
+/** Rounded checkbox with a 40×40px hit target wrapping a crisp 20×20px visual control. */
 function Tick({ state, label, onClick }: { state: "on" | "off" | "some"; label: string; onClick: (e: React.MouseEvent) => void }) {
   return (
     <button
@@ -27,13 +19,19 @@ function Tick({ state, label, onClick }: { state: "on" | "off" | "some"; label: 
       aria-checked={state === "some" ? "mixed" : state === "on"}
       aria-label={label}
       onClick={onClick}
-      className={cn(
-        "grid size-[22px] place-items-center rounded-[7px] border transition-colors",
-        state === "off" ? "border-[#d4d4d8] bg-white hover:border-[#a1a1aa] dark:border-white/20 dark:bg-transparent" : "border-transparent bg-[#e8571c] text-white",
-      )}
+      className="group/tick inline-flex size-10 shrink-0 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]"
     >
-      {state === "on" && <Check className="size-3.5" strokeWidth={3} />}
-      {state === "some" && <Minus className="size-3.5" strokeWidth={3} />}
+      <span
+        className={cn(
+          "grid size-5 place-items-center rounded-[6px] border transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] group-active/tick:scale-95",
+          state === "off"
+            ? "border-[#d4d4d8] bg-white group-hover/tick:border-[#71717a] dark:border-white/25 dark:bg-transparent dark:group-hover/tick:border-white/45"
+            : "border-transparent bg-[#e8571c] text-white",
+        )}
+      >
+        {state === "on" && <Check className="size-3.5" strokeWidth={3} />}
+        {state === "some" && <Minus className="size-3.5" strokeWidth={3} />}
+      </span>
     </button>
   );
 }
@@ -47,6 +45,10 @@ export function TablesList({
   selected,
   picked,
   billFor,
+  reservationFor,
+  hasFilters = false,
+  onResetFilters,
+  footer,
   onSelect,
   onPick,
   onPickAll,
@@ -59,6 +61,10 @@ export function TablesList({
   selected: string | null;
   picked: Set<string>;
   billFor: (t: LiveTable) => number;
+  reservationFor?: (t: LiveTable) => { name: string; at: string; guests: number } | undefined;
+  hasFilters?: boolean;
+  onResetFilters?: () => void;
+  footer?: React.ReactNode;
   onSelect: (no: string) => void;
   onPick: (no: string) => void;
   onPickAll: () => void;
@@ -67,27 +73,54 @@ export function TablesList({
   onDelete: (t: LiveTable) => void;
   onDeletePicked: () => void;
 }) {
+  const cfg = useSettings();
+
   if (!tables.length) {
-    return <div className="grid place-items-center rounded-[18px] bg-white py-16 text-sm text-muted-foreground ring-1 ring-[#ececee] dark:bg-card dark:ring-white/[0.07]">No tables to show here.</div>;
+    return (
+      <div className="overflow-hidden rounded-[18px] bg-white ring-1 ring-[#ececee] dark:bg-card dark:ring-white/[0.07]">
+        <div className="grid place-items-center gap-3 px-6 py-16 text-center">
+          <p className="text-sm font-medium text-foreground">
+            {hasFilters ? "No tables match your search or filter" : "No tables on this floor yet"}
+          </p>
+          <p className="max-w-sm text-xs text-[#71717a] dark:text-white/60">
+            {hasFilters ? "Adjust your search query or clear the status filter to see all tables on this floor." : "Add a table to start seating guests here."}
+          </p>
+          {hasFilters && onResetFilters && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onResetFilters}
+              className="mt-1 h-9 rounded-full px-4 transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97]"
+            >
+              Reset filters
+            </Button>
+          )}
+        </div>
+        {footer}
+      </div>
+    );
   }
-  const count = tables.filter((t) => picked.has(t.no)).length;
-  const all = count === tables.length;
+
+  const sorted = [...tables].sort((a, b) => a.no.localeCompare(b.no, undefined, { numeric: true, sensitivity: "base" }));
+  const count = sorted.filter((t) => picked.has(t.no)).length;
+  const all = count === sorted.length;
   const head: "on" | "off" | "some" = all ? "on" : count ? "some" : "off";
 
   return (
     <div className="rounded-[18px] bg-white ring-1 ring-[#ececee] max-lg:overflow-x-auto lg:overflow-clip dark:bg-card dark:ring-white/[0.07]">
       <table className="data-table w-full min-w-[760px] table-fixed">
         <colgroup>
-          <col className="w-14" />
+          <col className="w-16" />
           <col className="w-[22%]" />
-          <col className="w-[11%]" />
-          <col className="w-[17%]" />
+          <col className="w-[10%]" />
+          <col className="w-[18%]" />
           <col />
-          <col className="w-28" />
+          <col className="w-[124px]" />
         </colgroup>
         <thead>
           <tr>
-            <th className={cn(th, "pl-4")}>
+            <th className={cn(th, "!pl-3")}>
               <Tick state={head} label={all ? "Unselect all" : "Select all"} onClick={() => (all ? onClearPicks() : onPickAll())} />
             </th>
             {count ? (
@@ -96,17 +129,25 @@ export function TablesList({
                 <div className="flex items-center gap-2">
                   <span className="text-[13px] font-semibold text-[#18181b] tabular-nums dark:text-white">{count} selected</span>
                   {!all && (
-                    <button type="button" onClick={onPickAll} className="rounded-full px-2 py-1 text-[12.5px] font-medium text-[#c2410c] hover:bg-[#ffedd5] dark:text-[#fb923c] dark:hover:bg-[#ea580c]/15">
+                    <button
+                      type="button"
+                      onClick={onPickAll}
+                      className="rounded-full px-2.5 py-1 text-[12.5px] font-medium text-[#c2410c] transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#ffedd5] active:scale-[0.97] dark:text-[#fb923c] dark:hover:bg-[#ea580c]/15"
+                    >
                       Select all {tables.length}
                     </button>
                   )}
-                  <button type="button" onClick={onClearPicks} className="rounded-full px-2 py-1 text-[12.5px] font-medium text-[#71717a] hover:bg-black/[0.04] hover:text-[#18181b] dark:hover:bg-white/10 dark:hover:text-white">
+                  <button
+                    type="button"
+                    onClick={onClearPicks}
+                    className="rounded-full px-2.5 py-1 text-[12.5px] font-medium text-[#52525b] transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-black/[0.04] hover:text-[#18181b] active:scale-[0.97] dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
+                  >
                     Clear
                   </button>
                   <button
                     type="button"
                     onClick={onDeletePicked}
-                    className="ml-auto flex h-8 items-center gap-1.5 rounded-full bg-[#dc2626] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#c81e1e]"
+                    className="ml-auto flex h-8 items-center gap-1.5 rounded-full bg-[#dc2626] px-3.5 text-[12.5px] font-semibold text-white transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#c81e1e] active:scale-[0.97]"
                   >
                     <Trash2 className="size-3.5" /> Delete {count}
                   </button>
@@ -124,21 +165,35 @@ export function TablesList({
           </tr>
         </thead>
         <tbody>
-          {tables.map((t) => {
+          {sorted.map((t) => {
             const s = STATUS[t.status];
             const on = selected === t.no;
             const isPicked = picked.has(t.no);
+            const bill = billFor(t);
+            const isSeated = t.status === "occupied" || t.status === "billing";
+            const overTurn = isSeated && (t.mins ?? 0) > cfg.turnTarget;
+            const liveRes = t.status === "reserved" ? (reservationFor?.(t) ?? t.reservation) : undefined;
+
             return (
               <tr
                 key={t.no}
+                tabIndex={0}
+                aria-selected={on}
                 onClick={() => onSelect(t.no)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelect(t.no);
+                  }
+                }}
                 className={cn(
-                  "group h-[72px] cursor-pointer transition-colors hover:bg-[#fafafa] dark:border-white/[0.06] dark:hover:bg-white/[0.03]",
+                  "group h-[72px] cursor-pointer transition-colors hover:bg-[#fafafa] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#f26b2a] dark:border-white/[0.06] dark:hover:bg-white/[0.03]",
                   on && "bg-[#fff6f0] hover:bg-[#fff6f0] dark:bg-[#f26b2a]/10",
                   isPicked && "bg-[#fff6f0]/70 dark:bg-[#f26b2a]/[0.07]",
                 )}
               >
-                <td className="pl-4" onClick={(e) => e.stopPropagation()}>
+                <td className="!pl-3" onClick={(e) => e.stopPropagation()}>
                   <Tick
                     state={isPicked ? "on" : "off"}
                     label={`${isPicked ? "Unselect" : "Select"} ${tableName(t.no)}`}
@@ -149,23 +204,45 @@ export function TablesList({
                   />
                 </td>
                 <td className="pl-1 !text-left">
-                  <span className="flex items-center gap-3">
+                  <span className="flex min-w-0 items-center gap-3">
                     <span className={cn("grid size-10 shrink-0 place-items-center rounded-xl text-[13px] font-semibold", s.table, s.ink)}>{t.no}</span>
                     <span className="min-w-0 truncate text-[14px] font-semibold">{tableName(t.no)}</span>
                   </span>
                 </td>
                 <td>
-                  <span className="inline-flex items-center gap-1.5 text-sm tabular-nums text-muted-foreground">
-                    <UserRound className="size-3.5" /> {t.seats}
+                  <span className="inline-flex items-center gap-1.5 text-sm text-[#52525b] tabular-nums dark:text-white/70">
+                    <UserRound className="size-3.5 shrink-0" /> {t.seats}
                   </span>
                 </td>
                 <td>
-                  <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium", s.chip)}>
-                    <span className={cn("size-1.5 rounded-full", s.dot)} />
+                  <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap", s.chip)}>
+                    <span className={cn("size-1.5 shrink-0 rounded-full", s.dot)} />
                     {s.label}
                   </span>
                 </td>
-                <td className="truncate text-muted-foreground tabular-nums">{detail(t, billFor(t))}</td>
+                <td className="text-[#52525b] tabular-nums dark:text-white/70">
+                  {isSeated ? (
+                    <span className="inline-flex max-w-full flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[13.5px]">
+                      <span className="truncate">
+                        {t.guests ?? 0} guest{(t.guests ?? 0) === 1 ? "" : "s"} · {fmtDuration(t.mins, "full")} · {t.prepaid && bill === 0 ? "Paid before meal" : rs(bill)}
+                      </span>
+                      {overTurn && (
+                        <span
+                          title={`${fmtDuration(t.mins, "full")} seated · target ${cfg.turnTarget}m`}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#fef3c7] px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap text-[#92400e] dark:bg-[#f59e0b]/15 dark:text-[#fcd34d]"
+                        >
+                          <Clock3 className="size-3 shrink-0" strokeWidth={2} /> Over target
+                        </span>
+                      )}
+                    </span>
+                  ) : t.status === "reserved" ? (
+                    <span className="truncate">{liveRes ? `${liveRes.name} · ${liveRes.at}` : "Reserved"}</span>
+                  ) : t.status === "cleaning" ? (
+                    "Being reset"
+                  ) : (
+                    "Ready to seat"
+                  )}
+                </td>
                 <td>
                   <span className="flex items-center justify-center gap-1">
                     <Button
@@ -173,7 +250,7 @@ export function TablesList({
                       variant="ghost"
                       size="icon"
                       aria-label={`Edit ${tableName(t.no)}`}
-                      className="size-9 rounded-full text-muted-foreground hover:text-foreground"
+                      className="size-10 rounded-full text-muted-foreground transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:text-foreground active:scale-[0.95]"
                       onClick={(e) => {
                         e.stopPropagation();
                         onEdit(t);
@@ -186,7 +263,7 @@ export function TablesList({
                       variant="ghost"
                       size="icon"
                       aria-label={`Delete ${tableName(t.no)}`}
-                      className="size-9 rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      className="size-10 rounded-full text-destructive transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-destructive/10 hover:text-destructive active:scale-[0.95]"
                       onClick={(e) => {
                         e.stopPropagation();
                         onDelete(t);
@@ -201,6 +278,7 @@ export function TablesList({
           })}
         </tbody>
       </table>
+      {footer}
     </div>
   );
 }
