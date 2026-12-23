@@ -3,8 +3,11 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
 import { ArrowRightLeft, CalendarClock, Check, Clock3, Minus, Plus, Receipt, ShoppingBag, Sparkles, UserRound, Users, X } from "lucide-react";
+import { apiGet, apiPatch, ApiClientError } from "@/lib/api-client";
+import { useSession } from "@/lib/session";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -107,6 +110,18 @@ export function useTableOrders(no: string) {
   return [state.order, ...state.held].filter((o) => o.type === "dine-in" && o.table === no && o.lines.length);
 }
 
+interface ServerTablesLookup {
+  tables: Array<{
+    id: string;
+    tableNo: string;
+    activeOrderId: string | null;
+    activeOrderBillNo: number | null;
+    activeOrderStatus: "open" | "parked" | "closed" | "cancelled" | "voided" | null;
+    activeOrderTotal: number | null;
+    activeOrderPrepaid: boolean;
+  }>;
+}
+
 export function TablePanel({
   table: t,
   onClose,
@@ -117,14 +132,40 @@ export function TablePanel({
   onMoved?: (toNo: string) => void;
 }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
+  const session = useSession();
   const { dispatch } = usePos();
   const tablesApi = useTables();
   const reservations = useReservations();
   const { members } = useStaff();
   const { now } = useDashboard();
   const orders = useTableOrders(t.no);
+  const [clearing, setClearing] = useState(false);
+
+  // Share the live ["tables"] React Query cache to inspect exact server order status/billNo without extra requests
+  const tablesQuery = useQuery({
+    queryKey: ["tables"],
+    queryFn: () => apiGet<ServerTablesLookup>("/api/tables"),
+    enabled: Boolean(session && !session.locked),
+    staleTime: 15_000,
+  });
+  const serverTable = tablesQuery.data?.tables.find((x) => x.id === t.id || x.tableNo === t.no);
+  const hasUnpaidServerOrder =
+    serverTable?.activeOrderStatus === "open" || serverTable?.activeOrderStatus === "parked";
+  const hasUnpaidOrder = hasUnpaidServerOrder || orders.length > 0;
+  const serverConfirmsSettled =
+    !session ||
+    session.locked ||
+    (tablesQuery.isSuccess &&
+      (!serverTable?.activeOrderId ||
+        serverTable.activeOrderStatus === "closed" ||
+        serverTable.activeOrderStatus === "cancelled" ||
+        serverTable.activeOrderStatus === "voided"));
+  const canClearTable = !hasUnpaidOrder && serverConfirmsSettled;
+  const activeBillNo = serverTable?.activeOrderBillNo ?? orders[0]?.number ?? null;
+
   const orderTotal = orders.reduce((a, o) => a + computeTotals(o).total, 0);
-  const bill = orders.length ? orderTotal : (t.bill ?? 0);
+  const bill = orders.length ? orderTotal : (serverTable?.activeOrderTotal ?? t.bill ?? 0);
   const s = STATUS[t.status];
   const cfg = useSettings();
   // Settings › Tables › turn time target: a party sitting longer than this is flagged
@@ -178,6 +219,33 @@ export function TablePanel({
   const takeOrder = () => {
     dispatch({ type: "openTable", table: t.no, guests: t.guests ?? guests });
     router.push("/pos");
+  };
+
+  const settleBill = () => {
+    const url = activeBillNo ? `/bills?order=${encodeURIComponent(String(activeBillNo))}` : "/bills";
+    router.push(url);
+  };
+
+  const clearTable = async (description?: string) => {
+    if (clearing) return;
+    if (!session || session.locked) {
+      tablesApi.settle(t.no);
+      toast.success(`${tableName(t.no)} sent for cleaning`, description ? { description } : undefined);
+      return;
+    }
+    setClearing(true);
+    try {
+      const targetId = serverTable?.id ?? t.id ?? t.no;
+      await apiPatch(`/api/tables/${encodeURIComponent(targetId)}/status`, { status: "cleaning" });
+      await queryClient.invalidateQueries({ queryKey: ["tables"] });
+      toast.success(`${tableName(t.no)} sent for cleaning`, description ? { description } : undefined);
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : "Could not clear table";
+      toast.error(msg);
+      void queryClient.invalidateQueries({ queryKey: ["tables"] });
+    } finally {
+      setClearing(false);
+    }
   };
 
   const submitReserve = (e: React.FormEvent) => {
@@ -512,16 +580,14 @@ export function TablePanel({
             <Button className={cn("h-11", TABLES_PRIMARY)} onClick={takeOrder}>
               <ShoppingBag /> {orders.length ? "Add items in POS" : "Take order in POS"}
             </Button>
-            {t.prepaid && !orders.length ? (
+            {t.prepaid && canClearTable ? (
               <Button
                 variant="outline"
+                disabled={clearing}
                 className={cn("h-11", SECONDARY)}
-                onClick={() => {
-                  tablesApi.settle(t.no);
-                  toast.success(`${tableName(t.no)} sent for cleaning`, { description: "Paid before the meal" });
-                }}
+                onClick={() => void clearTable("Paid before the meal")}
               >
-                <Check /> Guests left · clear table
+                <Check /> {clearing ? "Clearing…" : "Guests left · clear table"}
               </Button>
             ) : (
               <Button
@@ -543,16 +609,24 @@ export function TablePanel({
             <Button className={cn("h-11", TABLES_PRIMARY)} onClick={takeOrder}>
               <Receipt /> Take payment in POS · {rs(bill)}
             </Button>
-            <Button
-              variant="outline"
-              className={cn("h-11", SECONDARY)}
-              onClick={() => {
-                tablesApi.settle(t.no);
-                toast.success(`${tableName(t.no)} marked paid`, { description: "Table sent for cleaning" });
-              }}
-            >
-              Already paid · clear table
-            </Button>
+            {hasUnpaidOrder ? (
+              <Button
+                variant="outline"
+                className={cn("h-11", SECONDARY)}
+                onClick={settleBill}
+              >
+                Settle bill{activeBillNo ? ` #${activeBillNo}` : ""}
+              </Button>
+            ) : canClearTable ? (
+              <Button
+                variant="outline"
+                disabled={clearing}
+                className={cn("h-11", SECONDARY)}
+                onClick={() => void clearTable("Order already settled")}
+              >
+                {clearing ? "Clearing…" : "Clear table"}
+              </Button>
+            ) : null}
           </>
         )}
 

@@ -18,6 +18,7 @@ import type { PayOrderInput } from "@/lib/validators/payments";
 import { consumeApprovalToken, type AuthContext } from "@/server/auth/guard";
 import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
+  branches,
   customers,
   diningTables,
   giftVouchers,
@@ -88,6 +89,9 @@ export interface KitchenTicketDto {
   startedAt: number;
   readyAt: number | null;
   servedAt: number | null;
+  claimedById: string | null;
+  claimedByName: string | null;
+  claimedAt: number | null;
 }
 
 export interface OrderDto {
@@ -190,6 +194,9 @@ export function toTicketDto(row: KitchenTicketRow): KitchenTicketDto {
     startedAt: row.startedAt,
     readyAt: row.readyAt,
     servedAt: row.servedAt,
+    claimedById: row.claimedById ?? null,
+    claimedByName: row.claimedByName ?? null,
+    claimedAt: row.claimedAt ?? null,
   };
 }
 
@@ -241,6 +248,21 @@ export function getSettingsRow(tx: PosDbOrTx, branchId: string): SettingsRow {
     throw new ApiError(500, "SETTINGS_MISSING", `Branch "${branchId}" settings not initialized`);
   }
   return row;
+}
+
+function assertBranchOpen(tx: PosDbOrTx, branchId: string): void {
+  const branch = tx
+    .select({ isOpen: branches.isOpen })
+    .from(branches)
+    .where(eq(branches.id, branchId))
+    .get();
+  if (branch && branch.isOpen === 0) {
+    throw new ApiError(
+      409,
+      "BRANCH_PAUSED",
+      "Branch is currently paused — new orders and kitchen rounds are blocked until reopened in Settings",
+    );
+  }
 }
 
 export interface ComputedOrderTotals {
@@ -699,6 +721,7 @@ export function createOrderTx(
   opts: { auth: AuthContext; input: CreateOrderInput },
 ): { order: OrderDto; tickets: KitchenTicketDto[]; printWarnings: string[] } {
   const { auth, input } = opts;
+  assertBranchOpen(tx, auth.branchId);
   const settingsRow = getSettingsRow(tx, auth.branchId);
   const resolvedLines = resolveOrderLines(tx, input.lines, settingsRow);
   const now = Date.now();
@@ -882,6 +905,7 @@ export function sendOrderRoundTx(
   opts: { auth: AuthContext; orderId: string; input: SendRoundInput },
 ): { order: OrderDto; tickets: KitchenTicketDto[]; printWarnings: string[] } {
   const { auth, orderId, input } = opts;
+  assertBranchOpen(tx, auth.branchId);
   const order = tx
     .select()
     .from(orders)
@@ -1812,11 +1836,11 @@ export function payAndCloseOrderTx(
     .where(eq(orders.id, orderId))
     .run();
 
-  // Free table + merged tables (prepaid dine-in stays occupied until meal finishes)
+  // Free table + merged tables (prepaid dine-in stays occupied with activeOrderId until staff clears)
   if (order.tableId) {
     if (order.payWhen === "before") {
       tx.update(diningTables)
-        .set({ activeOrderId: null, updatedAt: now })
+        .set({ activeOrderId: orderId, updatedAt: now })
         .where(eq(diningTables.id, order.tableId))
         .run();
     } else {

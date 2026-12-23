@@ -23,19 +23,16 @@ import { useDashboard } from "@/components/dashboard/dashboard-context";
 import type { KitchenItem, Station } from "@/lib/pos-data";
 import { useTables } from "@/components/tables/tables-store";
 import { askManagerToken } from "@/components/manager-approval";
-import { CASHIER, clockTime, closedFromOrder, mergeChanges, useBills } from "@/components/bills/bills-store";
+import { clockTime, closedFromOrder, mergeChanges, useBills } from "@/components/bills/bills-store";
 import { useMenu } from "@/components/menu/menu-store";
 import { resolveParts } from "@/lib/deals";
 import { useSession } from "@/lib/session";
 import { getSettings, type Settings } from "@/lib/settings";
-import { KIND_LABEL, KIND_OF, orderCode, printersFor, timeText } from "@/lib/use-settings";
+import { KIND_LABEL, KIND_OF, orderCode, timeText } from "@/lib/use-settings";
 import { computeTotals } from "./pos-store";
 import type { PayKind } from "@/lib/pricing";
 
 export type PayMethod = "Cash" | "Card" | "JazzCash" | "Easypaisa" | "Bank" | "Account" | "Coupon";
-
-/** The branch this terminal belongs to (from device settings later). */
-const TERMINAL_BRANCH = "gulberg" as const;
 
 export function orderLabel(o: Order) {
   if (o.type === "dine-in") return o.table ? `Table ${o.table}` : "Dine-in";
@@ -57,15 +54,6 @@ export function validateOrder(o: Order, s: Settings = getSettings()): string | n
     if (s.minDelivery > 0 && sub < s.minDelivery) return `Delivery orders start at Rs ${s.minDelivery.toLocaleString("en-PK")}. Add Rs ${(s.minDelivery - sub).toLocaleString("en-PK")} more.`;
   }
   return null;
-}
-
-/** Where the kitchen ticket printed, from Settings › Kitchen and Printers (an empty string when it did not). */
-function kotPrinted(items: KitchenItem[]) {
-  const s = getSettings();
-  if (!s.kotAutoPrint) return " · not printed (KOT printing is off)";
-  const stations = s.kotPerStation ? [...new Set(items.map((i) => i.station))] : ["Kitchen"];
-  const names = [...new Set(stations.flatMap((st) => printersFor(st, s).map((p) => p.name.replace(/ printer$/i, ""))))];
-  return names.length ? ` · printed on ${names.join(", ")}` : " · no kitchen printer is switched on";
 }
 
 export function toApiLinePayload(line: CartLine, qty: number, menu: ReturnType<typeof useMenu>["items"]) {
@@ -120,14 +108,28 @@ export function useOrderActions() {
   const { addClosed, edits, clearEdit } = useBills();
   const { items: menu } = useMenu();
   const cancellingKeysRef = useRef<Set<string>>(new Set());
+  const sendingRef = useRef(false);
   const order = state.order;
-  const cashierName = session?.member?.name ?? CASHIER;
+  const cashierName = session?.member?.name ?? "Staff";
+  const activeBranchId = session?.branchId ?? "";
+
+  const isBranchPaused = () => {
+    const s = getSettings();
+    const branchCfg = activeBranchId ? s.branches[activeBranchId] : undefined;
+    return branchCfg ? branchCfg.open === false : false;
+  };
 
   /** Sends only the items not yet in the kitchen. Returns false if nothing was sent. */
-  const sendToKitchen = (opts: { silent?: boolean; skipServerSync?: boolean } = {}) => {
+  const sendToKitchen = (opts: { silent?: boolean; skipServerSync?: boolean; onCommitted?: (billNo: number) => void } = {}) => {
     const problem = validateOrder(order);
     if (problem) {
       toast.error(problem);
+      return false;
+    }
+    if (!opts.skipServerSync && session && !session.locked && isBranchPaused()) {
+      toast.error("Branch is paused", {
+        description: "Reopen the branch in Settings before sending orders to the kitchen.",
+      });
       return false;
     }
     const unsentLines = order.lines.filter((l) => l.qty > l.sentQty);
@@ -151,18 +153,39 @@ export function useOrderActions() {
       if (!opts.silent) toast.info("Everything on this order is already in the kitchen.");
       return true;
     }
-    const id = `#${order.number}${order.kots ? `-${order.kots + 1}` : ""}`;
     const source = order.type === "dine-in" ? `Dine-in · ${order.table}` : orderLabel(order);
+    const itemCount = items.reduce((a, i) => a + i.qty, 0);
+    const localNumber = order.number;
+    const localTicketId = `#${order.number}${order.kots ? `-${order.kots + 1}` : ""}`;
     const localKey = newId();
     const clientOrderId = order.serverId ?? order.draftId ?? newId();
-    addTicket({ id, localKey, orderId: clientOrderId, source, type: order.type, items });
-    dispatch({ type: "markSent" });
-    // first kitchen ticket for a table seats it on the floor plan
-    if (order.type === "dine-in" && order.table) tables.occupyFromOrder(order.table, order.guests);
 
-    // Persist authoritatively to SQLite via POST /api/orders or POST /api/orders/[id]/send-round
-    if (!opts.skipServerSync) {
-    const localNumber = order.number;
+    const commitLocalOnly = (optsLocal: { offline?: boolean } = {}) => {
+      addTicket({ id: localTicketId, localKey, orderId: clientOrderId, source, type: order.type, items });
+      dispatch({ type: "markSent" });
+      if (order.type === "dine-in" && order.table) tables.occupyFromOrder(order.table, order.guests);
+      if (opts.onCommitted) {
+        opts.onCommitted(order.number);
+      } else if (!opts.silent && !optsLocal.offline) {
+        toast.success(`Kitchen ticket ${localTicketId} sent`, { description: `${itemCount} items · ${source}` });
+      }
+    };
+
+    if (opts.skipServerSync) {
+      dispatch({ type: "markSent" });
+      return true;
+    }
+
+    if (!session || session.locked) {
+      commitLocalOnly();
+      return true;
+    }
+
+    if (sendingRef.current) {
+      toast.info("Sending order to kitchen…");
+      return false;
+    }
+
     const handlePrintWarnings = (
       tickets: Array<{ id: string; ticketNo: string }>,
       printWarnings?: string[],
@@ -219,11 +242,12 @@ export function useOrderActions() {
         lines: payloadLines,
       };
       const createIdemKey = getStableIdemKey("create_order", createPayload);
-      const queueLabel = `${orderLabel(order)} · ${items.reduce((a, i) => a + i.qty, 0)} items`;
+      const queueLabel = `${orderLabel(order)} · ${itemCount} items`;
       const pendingDiscountPct = order.discountPct;
       const pendingApproval = order.discountApproval;
 
       const queueCreateOffline = () => {
+        commitLocalOnly({ offline: true });
         dispatch({
           type: "bindServer",
           localNumber,
@@ -252,6 +276,7 @@ export function useOrderActions() {
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         queueCreateOffline();
       } else {
+        sendingRef.current = true;
         const createReq = apiPost<{
           order: {
             id: string;
@@ -263,14 +288,11 @@ export function useOrderActions() {
         }>("/api/orders", createPayload, { idempotencyKey: createIdemKey })
           .then(async (res) => {
             clearStableIdemKey("create_order", createPayload);
-            removeLocalTicket(localKey);
             let persistedDiscountPct = 0;
             if (pendingDiscountPct > 0) {
               const maxCap = getSettings().discountMax;
               const needsApproval = Boolean(
-                session &&
-                  !session.locked &&
-                  session.member?.role !== "manager" &&
+                session.member?.role !== "manager" &&
                   (!session.perms?.includes("discounts") || pendingDiscountPct > maxCap),
               );
               let approvalToken: string | undefined;
@@ -312,6 +334,7 @@ export function useOrderActions() {
                 dispatch({ type: "discount", value: 0, serverDiscountPct: 0 });
               }
             }
+            dispatch({ type: "markSent" });
             dispatch({
               type: "bindServer",
               localNumber,
@@ -328,6 +351,13 @@ export function useOrderActions() {
                 }))
                 .filter((x) => x.serverLineId),
             });
+            if (opts.onCommitted) {
+              opts.onCommitted(res.order.billNo);
+            } else if (!opts.silent) {
+              toast.success(`Kitchen ticket #${res.order.billNo} sent`, {
+                description: `${itemCount} items · ${source}`,
+              });
+            }
             handlePrintWarnings(res.tickets ?? [], res.printWarnings);
             void queryClient.invalidateQueries({ queryKey: ["tables"] });
             void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
@@ -353,6 +383,9 @@ export function useOrderActions() {
               toast.error("Order not saved on server", { description: msg });
             }
             return null;
+          })
+          .finally(() => {
+            sendingRef.current = false;
           });
         registerSync(localNumber, createReq);
       }
@@ -366,9 +399,10 @@ export function useOrderActions() {
       const roundPayload = { lines: newLines, lineIncrements };
       const roundScope = `send_round:${serverOrderId}`;
       const roundIdemKey = getStableIdemKey(roundScope, roundPayload);
-      const queueLabel = `Add round · ${orderLabel(order)} (${items.reduce((a, i) => a + i.qty, 0)} items)`;
+      const queueLabel = `Add round · ${orderLabel(order)} (${itemCount} items)`;
 
       const queueRoundOffline = () => {
+        commitLocalOnly({ offline: true });
         dispatch({ type: "markPendingSync", serverId: serverOrderId, pending: true });
         void enqueueOrderSendRound({
           orderId: serverOrderId,
@@ -389,6 +423,7 @@ export function useOrderActions() {
       if (order.pendingSync || (typeof navigator !== "undefined" && !navigator.onLine)) {
         queueRoundOffline();
       } else {
+        sendingRef.current = true;
         const roundReq = apiPost<{
           order?: {
             id: string;
@@ -402,7 +437,7 @@ export function useOrderActions() {
         })
           .then((res) => {
             clearStableIdemKey(roundScope, roundPayload);
-            removeLocalTicket(localKey);
+            dispatch({ type: "markSent" });
             if (res.order?.lines && newUnsentLines.length > 0) {
               const tail = res.order.lines.slice(-newUnsentLines.length);
               dispatch({
@@ -421,6 +456,14 @@ export function useOrderActions() {
                   .filter((x) => x.serverLineId),
               });
             }
+            const ticketLabel = res.tickets?.[0]?.ticketNo ?? `#${res.order?.billNo ?? order.number}`;
+            if (opts.onCommitted) {
+              opts.onCommitted(res.order?.billNo ?? order.number);
+            } else if (!opts.silent) {
+              toast.success(`Kitchen ticket ${ticketLabel} sent`, {
+                description: `${itemCount} items · ${source}`,
+              });
+            }
             handlePrintWarnings(res.tickets ?? [], res.printWarnings);
             void queryClient.invalidateQueries({ queryKey: ["tables"] });
             void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
@@ -437,13 +480,13 @@ export function useOrderActions() {
               toast.error("Kitchen round not saved on server", { description: msg });
             }
             return null;
+          })
+          .finally(() => {
+            sendingRef.current = false;
           });
         registerSync(localNumber, roundReq);
       }
     }
-    }
-
-    if (!opts.silent) toast.success(`Kitchen ticket ${id} sent`, { description: `${items.reduce((a, i) => a + i.qty, 0)} items · ${source}${kotPrinted(items)}` });
     return true;
   };
 
@@ -553,11 +596,9 @@ export function useOrderActions() {
       where: order.type === "dine-in" ? `Table ${order.table}` : order.type === "takeaway" ? "Takeaway" : "Delivery",
       amount: charged,
       pay: method === "Easypaisa" ? "JazzCash" : method,
-      branch: TERMINAL_BRANCH,
     });
-    // paid up front: the party is still eating. Paid after: they are leaving, so the table needs resetting
-    // (or is free at once, when Settings › Tables frees tables on payment).
-    if (order.type === "dine-in" && order.table) {
+    // When skipServerSync is true, payAndCloseOrderTx already transitioned the table atomically on SQLite.
+    if (!opts.skipServerSync && order.type === "dine-in" && order.table) {
       if (early) tables.markPrepaid(order.table);
       else if (getSettings().autoFreeTable) tables.free(order.table);
       else tables.settle(order.table);
@@ -566,10 +607,15 @@ export function useOrderActions() {
 
   /** Pay-after-meal: send what is new to the kitchen and leave the bill open for later. */
   const sendAndKeepOpen = () => {
-    if (!sendToKitchen({ silent: true })) return false;
-    dispatch({ type: "hold", at: timeText(new Date()) });
-    toast.success(`Bill ${orderCode(order.number)} sent to the kitchen`, { description: `${orderLabel(order)} · payment after the meal, from Bills` });
-    return true;
+    return sendToKitchen({
+      silent: true,
+      onCommitted: (billNo) => {
+        dispatch({ type: "hold", at: timeText(new Date()) });
+        toast.success(`Bill ${orderCode(billNo)} sent to the kitchen`, {
+          description: `${orderLabel(order)} · payment after the meal, from Bills`,
+        });
+      },
+    });
   };
 
   const hold = () => {

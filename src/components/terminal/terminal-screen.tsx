@@ -1,9 +1,10 @@
 "use client";
 
 import { useRef, useState } from "react";
+import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import { Clock, PauseCircle, PlayCircle, ShoppingCart } from "lucide-react";
+import { AlertTriangle, Clock, PauseCircle, PlayCircle, ShoppingCart } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
@@ -19,7 +20,7 @@ import { orderLabel } from "@/components/pos/use-order-actions";
 import { apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import { useHasPerm, useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
-import { orderCode, useSettings } from "@/lib/use-settings";
+import { orderCode, useServerSettings, useSettings } from "@/lib/use-settings";
 import { fmt, rs2 } from "@/lib/format";
 import { SideNav } from "@/components/side-nav";
 import { ScrollRail } from "@/components/scroll-rail";
@@ -78,6 +79,9 @@ export function TerminalScreen() {
     }
   };
   const noActiveShift = isAuthed && shiftQuery.isSuccess && !shiftQuery.data?.shift;
+  const serverSettings = useServerSettings();
+  const branchPaused = isAuthed && serverSettings.data?.branch?.isOpen === false;
+  const branchLabel = serverSettings.data?.branch?.name || "This branch";
   // Settings › Menu › default sort, until the cashier picks another one here
   const [picked, setSort] = useState<SortId | null>(null);
   const sort: SortId = picked ?? (menuSort === "az" ? "name" : menuSort === "popular" ? "popular" : "menu");
@@ -178,19 +182,41 @@ export function TerminalScreen() {
       <main ref={mainRef} className="flex min-w-0 flex-1 flex-col overflow-hidden dark:[color-scheme:dark]">
         <div className="flex min-h-0 flex-1">
           <div className="min-w-0 flex-1 overflow-y-auto px-4 pt-5 pb-24 sm:px-6 md:px-px md:pt-[calc(5.5rem+1px)] md:scroll-pt-[5.5rem] xl:pb-8 [scrollbar-width:thin]">
+            {branchPaused && (
+              <div
+                role="alert"
+                className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-300/80 bg-red-50/95 px-4 py-3 text-[13px] text-red-950 dark:border-red-500/30 dark:bg-red-950/35 dark:text-red-100"
+              >
+                <div className="flex items-center gap-2.5">
+                  <AlertTriangle className="size-4 shrink-0 text-red-600 dark:text-red-400" />
+                  <span>
+                    <strong>{branchLabel} is paused.</strong> Sending new orders and kitchen rounds is blocked until reopened.
+                  </span>
+                </div>
+                <Link
+                  href="/settings"
+                  className="inline-flex h-8 items-center rounded-full border border-red-300 bg-white px-3.5 text-[12.5px] font-semibold text-red-900 transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-red-100 active:scale-[0.97] dark:border-red-500/40 dark:bg-red-950/60 dark:text-red-100"
+                >
+                  Open Settings
+                </Link>
+              </div>
+            )}
             {noActiveShift && (
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/80 bg-amber-50/90 px-4 py-3 text-[13px] text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/35 dark:text-amber-100">
+              <div
+                role="alert"
+                className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/80 bg-amber-50/90 px-4 py-3 text-[13px] text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/35 dark:text-amber-100"
+              >
                 <div className="flex items-center gap-2.5">
                   <Clock className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>
-                    <strong>No shift open.</strong> Payments and refunds require an active shift.
+                    <strong>Shift not open — payments blocked.</strong> Open a shift to take payments or process refunds.
                   </span>
                 </div>
                 {canOpenShift ? (
                   <button
                     type="button"
                     onClick={() => setOpenShiftModal(true)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#ea580c] px-3.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#dc520b]"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#ea580c] px-3.5 text-[12.5px] font-semibold text-white transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#dc520b] active:scale-[0.97]"
                   >
                     <PlayCircle className="size-3.5" /> Open shift
                   </button>
@@ -223,9 +249,15 @@ export function TerminalScreen() {
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: 48 }}
                 transition={{ type: "spring", stiffness: 380, damping: 36 }}
-                className="mt-px mb-px ml-6 hidden w-[380px] md:mt-[calc(5.5rem+1px)] shrink-0 overflow-hidden rounded-[20px] ring-1 ring-[#ece8e4] xl:flex 2xl:w-[410px] dark:ring-white/[0.07]"
+                className="mt-px mb-px ml-6 hidden w-[380px] md:mt-[calc(5.5rem+1px)] shrink-0 flex-col overflow-hidden rounded-[20px] ring-1 ring-[#ece8e4] xl:flex 2xl:w-[410px] dark:ring-white/[0.07]"
               >
-                <CartPanel className="w-full" onClose={closeCart} flash={added} />
+                {branchPaused && (
+                  <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-[12px] font-medium text-red-900 dark:border-red-500/30 dark:bg-red-950/40 dark:text-red-100">
+                    <AlertTriangle className="size-3.5 shrink-0 text-red-600 dark:text-red-400" />
+                    Branch paused — sending to kitchen is disabled
+                  </div>
+                )}
+                <CartPanel className="min-h-0 flex-1 w-full" onClose={closeCart} flash={added} />
               </motion.div>
             )}
           </AnimatePresence>
@@ -255,9 +287,15 @@ export function TerminalScreen() {
         )}
       </AnimatePresence>
       <Sheet open={cartOpen} onOpenChange={setCartOpen}>
-        <SheetContent side="right" showCloseButton={false} className="w-full gap-0 p-0 sm:max-w-md">
+        <SheetContent side="right" showCloseButton={false} className="flex w-full flex-col gap-0 p-0 sm:max-w-md">
           <SheetTitle className="sr-only">Cart details</SheetTitle>
-          <CartPanel className="h-full" onClose={() => setCartOpen(false)} flash={added} />
+          {branchPaused && (
+            <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-[12px] font-medium text-red-900 dark:border-red-500/30 dark:bg-red-950/40 dark:text-red-100">
+              <AlertTriangle className="size-3.5 shrink-0 text-red-600 dark:text-red-400" />
+              Branch paused — sending to kitchen is disabled
+            </div>
+          )}
+          <CartPanel className="min-h-0 flex-1" onClose={() => setCartOpen(false)} flash={added} />
         </SheetContent>
       </Sheet>
 
@@ -274,7 +312,7 @@ export function TerminalScreen() {
                     key={k}
                     type="button"
                     onClick={() => setShiftKind(k)}
-                    className={`h-9 rounded-lg border text-[13px] capitalize transition-colors ${
+                    className={`h-9 rounded-lg border text-[13px] capitalize transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] ${
                       shiftKind === k
                         ? "border-[#231d19] bg-[#231d19] font-semibold text-white dark:border-white dark:bg-white dark:text-[#231d19]"
                         : "border-border text-foreground/80 hover:bg-muted"
@@ -300,14 +338,14 @@ export function TerminalScreen() {
               <button
                 type="button"
                 onClick={() => setOpenShiftModal(false)}
-                className="h-10 rounded-lg border px-4 text-[13px] font-medium hover:bg-muted"
+                className="h-10 rounded-lg border px-4 text-[13px] font-medium transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-muted active:scale-[0.97]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={openingShiftBusy}
-                className="h-10 rounded-lg bg-[#ea580c] px-5 text-[13px] font-semibold text-white hover:bg-[#dc520b] disabled:opacity-50"
+                className="h-10 rounded-lg bg-[#ea580c] px-5 text-[13px] font-semibold text-white transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#dc520b] active:scale-[0.97] disabled:opacity-50"
               >
                 {openingShiftBusy ? "Opening…" : "Start shift"}
               </button>

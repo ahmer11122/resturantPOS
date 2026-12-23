@@ -47,6 +47,9 @@ interface ServerTicketDto {
   startedAt: number;
   readyAt: number | null;
   servedAt: number | null;
+  claimedById?: string | null;
+  claimedByName?: string | null;
+  claimedAt?: number | null;
 }
 
 interface ServerKitchenBoardDto {
@@ -77,6 +80,10 @@ interface StoredTicket {
   readyAt?: number;
   /** dine-in only: false while the kitchen still holds a cooked ticket, true once it has been sent to the waiter */
   handed?: boolean;
+  /** server-persisted waiter pickup claim */
+  claimedById?: string | null;
+  claimedByName?: string | null;
+  claimedAt?: number | null;
 }
 
 export interface LiveTicket extends StoredTicket {
@@ -94,6 +101,7 @@ export interface LiveTicket extends StoredTicket {
 export interface ServedTicket extends StoredTicket {
   prepSec: number;
   servedAt: number;
+  servedAtMs?: number;
 }
 
 export interface NewTicket {
@@ -137,6 +145,7 @@ interface KitchenState {
   advance: (id: string) => void;
   recall: (id: string) => void;
   undoBump: (id?: string) => Promise<boolean>;
+  claimTicket: (id: string, release?: boolean) => Promise<boolean>;
   reprintTicket: (id: string) => Promise<void>;
   addTicket: (t: NewTicket) => void;
   removeLocalTicket: (localKey: string) => void;
@@ -270,6 +279,9 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
         startedAt: startedTick,
         cookStartedAt: uiStatus === "new" ? undefined : cookTick,
         readyAt: readyTick,
+        claimedById: row.claimedById ?? null,
+        claimedByName: row.claimedByName ?? null,
+        claimedAt: row.claimedAt ?? null,
       };
     });
 
@@ -298,6 +310,10 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
         readyAt: readyTick,
         prepSec: Math.max(0, readyTick - startedTick),
         servedAt: servedTick,
+        servedAtMs: row.servedAt ?? undefined,
+        claimedById: row.claimedById ?? null,
+        claimedByName: row.claimedByName ?? null,
+        claimedAt: row.claimedAt ?? null,
       };
     });
 
@@ -471,6 +487,36 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
       }
     },
     [activeList, served, lastBumped, invalidateKitchen],
+  );
+
+  const claimTicket = useCallback(
+    async (id: string, release = false): Promise<boolean> => {
+      const match = activeList.find((x) => x.id === id || x.serverId === id);
+      const serverId = match?.serverId ?? id;
+      if (!serverId) {
+        toast.error("Ticket is not saved on the server yet");
+        return false;
+      }
+      try {
+        await apiPost<{ ticket: ServerTicketDto }>(
+          `/api/kitchen/tickets/${encodeURIComponent(serverId)}/claim`,
+          release ? { release: true } : {},
+        );
+        invalidateKitchen();
+        return true;
+      } catch (err) {
+        const msg =
+          err instanceof ApiClientError
+            ? err.message
+            : release
+              ? "Could not release ticket"
+              : "Could not claim ticket";
+        toast.error(msg);
+        invalidateKitchen();
+        return false;
+      }
+    },
+    [activeList, invalidateKitchen],
   );
 
   const reprintTicket = useCallback(
@@ -740,6 +786,7 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     advance,
     recall,
     undoBump,
+    claimTicket,
     reprintTicket,
     addTicket,
     removeLocalTicket,
