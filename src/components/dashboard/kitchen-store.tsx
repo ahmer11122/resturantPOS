@@ -387,7 +387,12 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
       if (target?.serverId) {
         void apiPatch(`/api/kitchen/tickets/${encodeURIComponent(target.serverId)}`, { status })
           .then(() => invalidateKitchen())
-          .catch(() => {});
+          .catch((err) => {
+            toast.error(
+              err instanceof ApiClientError ? err.message : "Could not update ticket status",
+            );
+            invalidateKitchen();
+          });
         return;
       }
 

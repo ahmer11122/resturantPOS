@@ -10,7 +10,7 @@ import { useKitchen } from "@/components/dashboard/kitchen-store";
 import { useMenu } from "@/components/menu/menu-store";
 import { usePos } from "@/components/pos/pos-store";
 import { DishImage } from "@/components/terminal/dish-image";
-import { DEMO_CUSTOMERS, initials, mapPins } from "@/lib/overview-data";
+import { initials, mapPins } from "@/lib/overview-data";
 import type { KitchenItem, ServiceType, TicketStatus } from "@/lib/pos-data";
 import type { MenuItem } from "@/lib/menu-data";
 import { rs } from "@/lib/format";
@@ -84,11 +84,9 @@ interface Row {
 }
 
 export function customerOf(id: string, source: string) {
-  const who = source.split(" · ")[1] ?? "";
-  if (who && !/^[A-Z]\d+$/.test(who) && who !== "Foodpanda") return who;
-  let h = 0;
-  for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return DEMO_CUSTOMERS[h % DEMO_CUSTOMERS.length];
+  const who = source.split(" · ")[1]?.trim() ?? "";
+  if (who) return /^[A-Z]\d+$/.test(who) ? `Table ${who}` : who;
+  return source.trim() || id;
 }
 
 function agoLabel(sec: number) {

@@ -510,26 +510,22 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
   };
 }
 
-const SECURITY_KEYS = [
-  "discountMax",
-  "pinVoids",
-  "voidLimit",
-  "refundsNeedManager",
-  "drawerNeedsPin",
-  "reprintNeedsPin",
-  "autoLock",
-  "pinLength",
-  "maskPhones",
-  "ownerTwoStep",
-] as const satisfies ReadonlyArray<keyof Settings>;
-
-function securityChanged(s: Settings, prev?: Settings): boolean {
-  if (!prev) return true;
-  return SECURITY_KEYS.some((k) => s[k] !== prev[k]);
+function sameVal(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function toServerSettingsPatch(s: Settings, prev?: Settings) {
-  const includeSecurity = securityChanged(s, prev);
+function diffRecord(
+  next: Record<string, unknown>,
+  prev: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(next)) {
+    if (!sameVal(v, prev[k])) out[k] = v;
+  }
+  return out;
+}
+
+function buildFullServerSettingsPayload(s: Settings) {
   return {
     restaurantName: s.name.trim(),
     legalName: s.legalName,
@@ -565,23 +561,19 @@ function toServerSettingsPatch(s: Settings, prev?: Settings) {
       showQr: s.showQr,
       footer: s.footer,
       footerLang: s.footerLang,
-    },
-    ...(includeSecurity
-      ? {
-          securityConfig: {
-            maxCashierDiscountPct: s.discountMax,
-            pinVoids: s.pinVoids,
-            voidLimit: Math.round(s.voidLimit),
-            refundsNeedManager: s.refundsNeedManager,
-            drawerNeedsPin: s.drawerNeedsPin,
-            reprintNeedsPin: s.reprintNeedsPin,
-            idleLockMins: s.autoLock === "off" ? 0 : Number(s.autoLock),
-            pinLength: s.pinLength === "6" ? 6 : 4,
-            maskPhones: s.maskPhones,
-            ownerTwoStep: s.ownerTwoStep,
-          },
-        }
-      : {}),
+    } as Record<string, unknown>,
+    securityConfig: {
+      maxCashierDiscountPct: s.discountMax,
+      pinVoids: s.pinVoids,
+      voidLimit: Math.round(s.voidLimit),
+      refundsNeedManager: s.refundsNeedManager,
+      drawerNeedsPin: s.drawerNeedsPin,
+      reprintNeedsPin: s.reprintNeedsPin,
+      idleLockMins: s.autoLock === "off" ? 0 : Number(s.autoLock),
+      pinLength: s.pinLength === "6" ? 6 : 4,
+      maskPhones: s.maskPhones,
+      ownerTwoStep: s.ownerTwoStep,
+    } as Record<string, unknown>,
     prefs: {
       openPrice: s.openPrice,
       orderPrefix: s.orderPrefix,
@@ -620,8 +612,28 @@ function toServerSettingsPatch(s: Settings, prev?: Settings) {
       promoCodes: s.promoCodes,
       autoBackup: s.autoBackup,
       backupTime: s.backupTime,
-    },
+    } as Record<string, unknown>,
   };
+}
+
+/** Builds a sparse PATCH payload containing only keys that changed relative to `prev`. */
+export function toServerSettingsPatch(s: Settings, prev?: Settings): Record<string, unknown> {
+  const next = buildFullServerSettingsPayload(s);
+  if (!prev) return next;
+  const base = buildFullServerSettingsPayload(prev);
+  const patch: Record<string, unknown> = {};
+
+  for (const [k, v] of Object.entries(next)) {
+    if (k === "receiptConfig" || k === "securityConfig" || k === "prefs") {
+      const diff = diffRecord(v as Record<string, unknown>, base[k] as Record<string, unknown>);
+      if (Object.keys(diff).length > 0) patch[k] = diff;
+      continue;
+    }
+    if (!sameVal(v, base[k as keyof typeof base])) {
+      patch[k] = v;
+    }
+  }
+  return patch;
 }
 
 /** Hydrates the reactive settings store from `GET /api/settings` (called by `<AppProviders />`). */
@@ -636,22 +648,53 @@ export function hydrateSettingsFromServer(dto: ServerSettingsSnapshot) {
   notify();
 }
 
-/** Persists settings to the server first and updates local state only after the server accepts. */
+/** Persists only changed settings fields to the server first, then merges authoritative server state locally. */
 export async function saveSettingsAsync(
   s: Settings,
-): Promise<{ ok: true } | { ok: false; message: string }> {
+  base?: Settings,
+): Promise<{ ok: true; settings: Settings } | { ok: false; message: string }> {
+  const compareBase = base ?? current ?? undefined;
+  let merged = s;
   try {
-    const dto = await apiPatch<ServerSettingsSnapshot>("/api/settings", toServerSettingsPatch(s, current ?? undefined));
-    activeServerBranchId = dto.branchId;
+    const patch = toServerSettingsPatch(s, compareBase);
+    if (Object.keys(patch).length > 0) {
+      const dto = await apiPatch<ServerSettingsSnapshot>("/api/settings", patch);
+      activeServerBranchId = dto.branchId;
+      merged = mergeServerIntoSettings(s, dto);
+    }
     if (activeServerBranchId && activeServerBranchId in s.branches) {
-      const b = s.branches[activeServerBranchId as BranchId];
-      await apiPatch(`/api/branches/${activeServerBranchId}`, {
-        address: b.address,
-        phone: b.phone,
-        opensAt: b.opens,
-        closesAt: b.closes,
-        isOpen: b.open,
-      });
+      const bid = activeServerBranchId as BranchId;
+      const b = s.branches[bid];
+      const prevB = compareBase?.branches?.[bid];
+      const branchChanged = !prevB || !sameVal(b, prevB);
+      if (branchChanged) {
+        const branchDto = await apiPatch<{
+          address: string;
+          phone: string;
+          opensAt: string;
+          closesAt: string;
+          isOpen: boolean;
+        }>(`/api/branches/${activeServerBranchId}`, {
+          address: b.address,
+          phone: b.phone,
+          opensAt: b.opens,
+          closesAt: b.closes,
+          isOpen: b.open,
+        });
+        merged = {
+          ...merged,
+          branches: {
+            ...merged.branches,
+            [bid]: {
+              address: branchDto.address,
+              phone: branchDto.phone,
+              opens: branchDto.opensAt,
+              closes: branchDto.closesAt,
+              open: branchDto.isOpen,
+            },
+          },
+        };
+      }
     }
   } catch (err) {
     return {
@@ -661,15 +704,15 @@ export async function saveSettingsAsync(
   }
 
   try {
-    localStorage.setItem(KEY, JSON.stringify(s));
+    localStorage.setItem(KEY, JSON.stringify(merged));
   } catch {}
-  current = s;
-  applyCharges(s);
+  current = merged;
+  applyCharges(merged);
   notify();
-  return { ok: true };
+  return { ok: true, settings: merged };
 }
 
-/** Save locally immediately and persist to `PATCH /api/settings` (+ active branch if present). */
+/** Save locally immediately and persist changed fields to `PATCH /api/settings` (+ active branch if changed). */
 export function saveSettings(s: Settings) {
   const prev = current;
   try {
@@ -680,23 +723,29 @@ export function saveSettings(s: Settings) {
   notify();
 
   if (typeof window !== "undefined") {
-    void apiPatch<ServerSettingsSnapshot>("/api/settings", toServerSettingsPatch(s, prev ?? undefined))
-      .then((dto) => {
-        activeServerBranchId = dto.branchId;
-      })
-      .catch(() => {
-        // Non-manager or unauthenticated contexts keep local preview without crashing UI
-      });
+    const patch = toServerSettingsPatch(s, prev ?? undefined);
+    if (Object.keys(patch).length > 0) {
+      void apiPatch<ServerSettingsSnapshot>("/api/settings", patch)
+        .then((dto) => {
+          activeServerBranchId = dto.branchId;
+        })
+        .catch(() => {
+          // Non-manager or unauthenticated contexts keep local preview without crashing UI
+        });
+    }
 
     if (activeServerBranchId && activeServerBranchId in s.branches) {
-      const b = s.branches[activeServerBranchId as BranchId];
-      void apiPatch(`/api/branches/${activeServerBranchId}`, {
-        address: b.address,
-        phone: b.phone,
-        opensAt: b.opens,
-        closesAt: b.closes,
-        isOpen: b.open,
-      }).catch(() => {});
+      const bid = activeServerBranchId as BranchId;
+      const b = s.branches[bid];
+      if (!prev || !sameVal(b, prev.branches[bid])) {
+        void apiPatch(`/api/branches/${activeServerBranchId}`, {
+          address: b.address,
+          phone: b.phone,
+          opensAt: b.opens,
+          closesAt: b.closes,
+          isOpen: b.open,
+        }).catch(() => {});
+      }
     }
   }
 }

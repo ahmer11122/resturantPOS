@@ -27,7 +27,14 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
-import { changedKeys, loadSettings, saveSettingsAsync, type Settings } from "@/lib/settings";
+import {
+  changedKeys,
+  getSettings,
+  loadSettings,
+  saveSettingsAsync,
+  subscribeSettings,
+  type Settings,
+} from "@/lib/settings";
 import { cn } from "@/lib/utils";
 import { CARD, LINE, MUTED } from "./settings-bits";
 import type { PageProps } from "./settings-pages";
@@ -180,7 +187,31 @@ function Screen() {
   const [saved, setSaved] = useState<Settings>(loadSettings);
   const [draft, setDraft] = useState<Settings>(saved);
   const [saving, setSaving] = useState(false);
+  const savedRef = useRef<Settings>(saved);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    savedRef.current = saved;
+  }, [saved]);
+
+  // Keep clean fields synchronized when server settings hydrate or update from another till
+  useEffect(() => {
+    return subscribeSettings(() => {
+      const latest = getSettings();
+      const prevSaved = savedRef.current;
+      savedRef.current = latest;
+      setSaved(latest);
+      setDraft((prevDraft) => {
+        const merged: Settings = { ...prevDraft };
+        for (const k of Object.keys(latest) as (keyof Settings)[]) {
+          if (JSON.stringify(prevDraft[k]) === JSON.stringify(prevSaved[k])) {
+            (merged as unknown as Record<string, unknown>)[k] = latest[k];
+          }
+        }
+        return merged;
+      });
+    });
+  }, []);
 
   const changed = changedKeys(draft, saved);
   const section = byId(active);
@@ -205,12 +236,14 @@ function Screen() {
     if (!changed.length || saving) return;
     setSaving(true);
     try {
-      const res = await saveSettingsAsync(draft);
+      const res = await saveSettingsAsync(draft, saved);
       if (!res.ok) {
         toast.error("Settings not saved", { description: res.message });
         return;
       }
-      setSaved(draft);
+      savedRef.current = res.settings;
+      setSaved(res.settings);
+      setDraft(res.settings);
       toast.success("Settings saved", { description: "Tills use the new settings from the next order." });
     } finally {
       setSaving(false);

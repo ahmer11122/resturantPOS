@@ -512,7 +512,7 @@ export function BackupGroups({ s, set, replace }: PageProps) {
   return (
     <>
       <Group title="Automatic backup">
-        <Row label="Back up every night" help={s.autoBackup ? `Sales, menu, staff and settings, every night at the time on the right (requires scheduled task).` : "Off. Only manual backups are kept."}>
+        <Row label="Back up every night" help={s.autoBackup ? "Sales, menu, staff and settings, every night at the time on the right while the POS server is running (Asia/Karachi time)." : "Off. Only manual backups are kept."}>
           <TextField label="Backup time" type="time" w="w-[130px]" value={s.backupTime} onChange={(v) => set("backupTime", v)} />
           <Toggle on={s.autoBackup} onChange={(v) => set("autoBackup", v)} label="Back up every night" />
         </Row>

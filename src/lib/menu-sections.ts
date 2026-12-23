@@ -209,10 +209,17 @@ export function addSection(s: Omit<MenuSection, "id" | "custom">): MenuSection {
 
 export function removeSection(id: CategoryId) {
   load();
+  const prevCustom = custom;
   custom = custom.filter((s) => s.id !== id);
   emit();
   if (typeof window !== "undefined") {
-    void apiDelete(`/api/menu/sections/${encodeURIComponent(id)}`).catch(() => {});
+    void apiDelete(`/api/menu/sections/${encodeURIComponent(id)}`).catch((err) => {
+      custom = prevCustom;
+      emit();
+      toast.error("Could not delete category", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    });
   }
 }
 
@@ -223,12 +230,20 @@ export function swapSections(a: CategoryId, b: CategoryId) {
   const i = ids.indexOf(a);
   const j = ids.indexOf(b);
   if (i < 0 || j < 0 || i === j) return;
+  const prevOrder = order;
   [ids[i], ids[j]] = [ids[j], ids[i]];
   order = ids;
   writeJson(ORDER_KEY, order);
   emit();
   if (typeof window !== "undefined") {
-    void apiPost("/api/menu/sections/reorder", { orderedIds: ids }).catch(() => {});
+    void apiPost("/api/menu/sections/reorder", { orderedIds: ids }).catch((err) => {
+      order = prevOrder;
+      writeJson(ORDER_KEY, order);
+      emit();
+      toast.error("Could not save category order", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    });
   }
 }
 

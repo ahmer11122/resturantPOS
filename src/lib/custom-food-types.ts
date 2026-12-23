@@ -5,6 +5,7 @@
 import { useSyncExternalStore } from "react";
 import { apiPost } from "./api-client";
 import { onStorageKey, readJson, writeJson } from "./persist";
+import { toast } from "./toast";
 
 export interface SavedFoodType {
   id: string;
@@ -65,15 +66,21 @@ export function hydrateFoodTypesFromServer(
 }
 
 export function addFoodType(t: Omit<SavedFoodType, "id">): SavedFoodType {
+  const prev = read();
   const saved: SavedFoodType = { ...t, name: t.name.trim().replace(/\s+/g, " "), id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}` };
-  write([...read(), saved]);
+  write([...prev, saved]);
   if (typeof window !== "undefined") {
     void apiPost("/api/menu/food-types", {
       id: saved.id,
       name: saved.name,
       photoUrl: saved.photo ?? "",
       sizes: saved.sizes,
-    }).catch(() => {});
+    }).catch((err) => {
+      write(prev);
+      toast.error("Could not save food type", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    });
   }
   return saved;
 }
