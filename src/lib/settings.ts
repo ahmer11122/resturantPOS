@@ -9,15 +9,6 @@ export type Channel = "app";
 export type OrderKind = "dine" | "take" | "del";
 export type BranchId = string;
 export type PayMethod = "cash" | "card" | "jazzcash" | "easypaisa" | "bank" | "credit";
-/** @deprecated Removed once Wave 2 updates POS/Bills to read `/api/printers` directly. */
-export interface Printer {
-  id: string;
-  name: string;
-  branch: string;
-  link: "LAN" | "USB" | "Bluetooth";
-  prints: string;
-  on: boolean;
-}
 
 export interface Settings {
   /* restaurant profile */
@@ -66,8 +57,6 @@ export interface Settings {
   drawerNeedsPin: boolean;
   /* notifications (in-app only) */
   notify: Record<"late" | "stock" | "dayClose" | "refunds" | "reservations", Channel[]>;
-  /** @deprecated Removed once Wave 2 updates POS/Bills — always all false. */
-  connected: Record<"pra" | "foodpanda" | "jazzcash" | "easypaisa" | "whatsapp", boolean>;
   /* backup */
   autoBackup: boolean;
   backupTime: string;
@@ -118,8 +107,6 @@ export interface Settings {
   kotPerStation: boolean;
   ticketSound: "chime" | "bell" | "off";
   bumpTellsWaiter: boolean;
-  /** @deprecated Removed once Wave 2 updates POS/Bills — always empty; use `/api/printers`. */
-  printers: Printer[];
   drawerKick: "cash" | "all" | "never";
   /* staff */
   paidBreaks: boolean;
@@ -146,14 +133,6 @@ export interface Settings {
   pinLength: "4" | "6";
   maskPhones: boolean;
 }
-
-const NO_CONNECTIONS: Settings["connected"] = {
-  pra: false,
-  foodpanda: false,
-  jazzcash: false,
-  easypaisa: false,
-  whatsapp: false,
-};
 
 export const DEFAULT_SETTINGS: Settings = {
   name: "Spice Route",
@@ -195,7 +174,6 @@ export const DEFAULT_SETTINGS: Settings = {
   refundsNeedManager: true,
   drawerNeedsPin: true,
   notify: { late: ["app"], stock: ["app"], dayClose: ["app"], refunds: ["app"], reservations: ["app"] },
-  connected: { ...NO_CONNECTIONS },
   autoBackup: true,
   backupTime: "02:00",
   dateFormat: "dmy",
@@ -238,7 +216,6 @@ export const DEFAULT_SETTINGS: Settings = {
   kotPerStation: true,
   ticketSound: "chime",
   bumpTellsWaiter: true,
-  printers: [],
   drawerKick: "cash",
   paidBreaks: false,
   trackStock: true,
@@ -301,8 +278,6 @@ export function loadSettings(): Settings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
-      connected: { ...NO_CONNECTIONS },
-      printers: [],
       notify: sanitizeNotify(parsed.notify, DEFAULT_SETTINGS.notify),
     };
   } catch {
@@ -432,8 +407,6 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
 
   return {
     ...base,
-    connected: { ...NO_CONNECTIONS },
-    printers: [],
     name: dto.restaurantName || base.name,
     legalName: dto.legalName ?? base.legalName,
     phone: dto.phone ?? base.phone,

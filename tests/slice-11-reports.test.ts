@@ -226,7 +226,7 @@ describe("SLICE-11 Live SQL Reports (41 IDs preserved, 12 live), RBAC & Slim Ove
       lanReq(`/api/shifts/${shiftId}/close`, {
         method: "POST",
         cookie: managerCookie,
-        body: { countedCash, carryOpenOrders: true },
+        body: { countedCash, carryOpenOrders: true, notes: "Short Rs 50 during drawer count" },
       }),
       { params: Promise.resolve({ id: shiftId }) },
     );

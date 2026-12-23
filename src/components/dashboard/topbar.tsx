@@ -47,7 +47,9 @@ function ThemeButton() {
 function ShiftStatusPill() {
   const session = useSession();
   const canDayClose = useHasPerm("dayClose");
-  const canDrawerMove = useHasPerm("drawer") || useHasPerm("orders") || canDayClose;
+  const canDrawerPerm = useHasPerm("drawer");
+  const canOrdersPerm = useHasPerm("orders");
+  const canDrawerMove = canDrawerPerm || canOrdersPerm || canDayClose;
   const shiftQuery = useCurrentShiftQuery();
   const [openModal, setOpenModal] = useState(false);
   const [cashMoveModal, setCashMoveModal] = useState(false);

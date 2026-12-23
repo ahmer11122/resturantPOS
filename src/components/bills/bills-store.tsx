@@ -259,9 +259,6 @@ interface BillsState {
 
 const Ctx = createContext<BillsState | null>(null);
 
-/** @deprecated Kept temporarily for external `use-order-actions.ts` until Wave 2 merge removes it. */
-export const CASHIER = "";
-
 export const clockTime = () => new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 const nowMinutes = () => {
   const d = new Date();

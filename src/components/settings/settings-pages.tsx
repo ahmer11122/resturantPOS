@@ -464,7 +464,7 @@ export function NotifyPage({ s, set }: PageProps) {
 /* ------------------------------------------------------------ connected apps */
 
 /** One external integration row — honest status until the live API connector is wired. */
-export function ConnectRow({ label, help }: PageProps & { app: keyof Settings["connected"]; label: string; help: string }) {
+export function ConnectRow({ label, help }: PageProps & { app: "pra" | "foodpanda" | "jazzcash" | "easypaisa" | "whatsapp"; label: string; help: string }) {
   return (
     <Row label={label} help={`${help} External API sync is not integrated yet; manual recording works at the till.`}>
       <StatusBadge on={false} offText="Not integrated" />
