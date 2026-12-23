@@ -18,7 +18,7 @@ import { closeDb, getDb } from "@/server/db";
 import type { BackupRunStatus } from "@/server/db/backup";
 import { shouldRunAutoBackup } from "@/server/db/scheduler";
 import { menuItems } from "@/server/db/schema";
-import { DEFAULT_BRANCH_ID, seedAll } from "@/server/db/seed";
+import { canRunSeedCli, DEFAULT_BRANCH_ID, seedAll } from "@/server/db/seed";
 import { createStaffMember, resetStaffPin, updateStaffMember } from "@/server/services/staff";
 import { resolveSession } from "@/server/auth/session";
 import { hashToken } from "@/server/auth/password";
@@ -513,6 +513,28 @@ describe("Audit Recheck Fixes", () => {
       at: Date.parse("2026-12-21T21:01:00Z"),
     };
     expect(shouldRunAutoBackup(prefs, ranYesterday, at0215)).toBe(true);
+
+    // Failed scheduled backup backs off for 15 minutes before retrying
+    const failedRecent: BackupRunStatus = {
+      ok: false,
+      source: "scheduled",
+      at: Date.parse("2026-12-22T21:10:00Z"),
+      filename: null,
+      sizeBytes: null,
+      integrity: "failed",
+      durationMs: 12,
+      prunedCount: 0,
+      error: "permission denied",
+    };
+    expect(shouldRunAutoBackup(prefs, failedRecent, at0215)).toBe(false);
+    expect(shouldRunAutoBackup(prefs, failedRecent, Date.parse("2026-12-22T21:26:00Z"))).toBe(true);
+  });
+
+  it("10. canRunSeedCli blocks accidental production seeding unless explicitly allowed", () => {
+    expect(canRunSeedCli({ NODE_ENV: "development" }, [])).toBe(true);
+    expect(canRunSeedCli({ NODE_ENV: "production" }, [])).toBe(false);
+    expect(canRunSeedCli({ NODE_ENV: "production" }, ["--allow-production-seed"])).toBe(true);
+    expect(canRunSeedCli({ NODE_ENV: "production", ALLOW_PRODUCTION_SEED: "true" }, [])).toBe(true);
   });
 
   it("8. customerOf never fabricates DEMO_CUSTOMERS names", () => {
