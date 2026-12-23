@@ -122,7 +122,7 @@ export const POST = withHandler(async (req: NextRequest) => {
     }
 
     if (!hit) {
-      recordPinFailure({ memberId: body.preferredMemberId, ip, pinOnly: true });
+      recordPinFailure({ ip, pinOnly: true });
       throw new ApiError(401, "INVALID_PIN", "That PIN isn't right. Try again.");
     }
 

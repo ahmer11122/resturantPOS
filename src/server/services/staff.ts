@@ -167,6 +167,37 @@ function generateRandomPin(length: 4 | 6 = 4): string {
   return String(randomInt(1_000, 10_000));
 }
 
+declare global {
+  var __posPinWriteLocks: Map<string, Promise<unknown>> | undefined;
+}
+
+function getPinWriteLocks(): Map<string, Promise<unknown>> {
+  if (!globalThis.__posPinWriteLocks) {
+    globalThis.__posPinWriteLocks = new Map();
+  }
+  return globalThis.__posPinWriteLocks;
+}
+
+async function withBranchPinLock<T>(branchId: string, fn: () => Promise<T>): Promise<T> {
+  const locks = getPinWriteLocks();
+  const prev = locks.get(branchId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  locks.set(branchId, chained);
+  try {
+    await prev.catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (locks.get(branchId) === chained) {
+      locks.delete(branchId);
+    }
+  }
+}
+
 async function isPinTaken(
   db: PosDb,
   branchId: string,
@@ -175,7 +206,6 @@ async function isPinTaken(
 ): Promise<boolean> {
   const conditions = [
     eq(staffMembers.branchId, branchId),
-    eq(staffMembers.active, 1),
     isNull(staffMembers.deletedAt),
     isNotNull(staffMembers.pinHash),
   ];
@@ -690,99 +720,101 @@ export async function createStaffMember(
   const { auth, input } = opts;
   requirePerm(auth, "staff");
 
-  const config = resolveBranchStaffConfig(db, auth.branchId);
-  const rawPin = input.pin
-    ? (await assertPinUnique(db, auth.branchId, input.pin), input.pin)
-    : await generateUniquePin(db, auth.branchId, config.pinLength);
-  // Run async scrypt OUTSIDE the synchronous better-sqlite3 transaction
-  const pinHash = await hashPin(rawPin);
+  return withBranchPinLock(auth.branchId, async () => {
+    const config = resolveBranchStaffConfig(db, auth.branchId);
+    const rawPin = input.pin
+      ? (await assertPinUnique(db, auth.branchId, input.pin), input.pin)
+      : await generateUniquePin(db, auth.branchId, config.pinLength);
+    // Run async scrypt OUTSIDE the synchronous better-sqlite3 transaction
+    const pinHash = await hashPin(rawPin);
 
-  const member = db.transaction((tx) => {
-    const nowMs = Date.now();
-    const businessDate = getBusinessDate(nowMs, config.dayClosesAt, TIME_ZONE);
-    const maxNo = maxEmpNumberTx(tx);
+    const member = db.transaction((tx) => {
+      const nowMs = Date.now();
+      const businessDate = getBusinessDate(nowMs, config.dayClosesAt, TIME_ZONE);
+      const maxNo = maxEmpNumberTx(tx);
 
-    tx.insert(sequences)
-      .values({ key: "emp:global", value: maxNo })
-      .onConflictDoUpdate({
-        target: sequences.key,
-        set: { value: sql`MAX(${sequences.value}, ${maxNo})` },
-      })
-      .run();
+      tx.insert(sequences)
+        .values({ key: "emp:global", value: maxNo })
+        .onConflictDoUpdate({
+          target: sequences.key,
+          set: { value: sql`MAX(${sequences.value}, ${maxNo})` },
+        })
+        .run();
 
-    const seqNo = nextSequence(tx, "emp:global", 1001);
-    const empId = `SR-${seqNo}`;
-    const id = newId();
-    const team = input.team ?? TEAM_OF_ROLE[input.role];
-    const kdsStation = inferKdsStation(input.role, input.workplaceStation, input.kdsStation);
-    const extraPerms = parsePermList(input.extraPerms);
-    const revokedPerms = parsePermList(input.revokedPerms);
+      const seqNo = nextSequence(tx, "emp:global", 1001);
+      const empId = `SR-${seqNo}`;
+      const id = newId();
+      const team = input.team ?? TEAM_OF_ROLE[input.role];
+      const kdsStation = inferKdsStation(input.role, input.workplaceStation, input.kdsStation);
+      const extraPerms = parsePermList(input.extraPerms);
+      const revokedPerms = parsePermList(input.revokedPerms);
 
-    tx.insert(staffMembers)
-      .values({
-        id,
+      tx.insert(staffMembers)
+        .values({
+          id,
+          branchId: auth.branchId,
+          empId,
+          name: input.name,
+          phone: input.phone,
+          title: input.title,
+          photoUrl: input.photoUrl,
+          role: input.role,
+          workplaceStation: input.workplaceStation,
+          kdsStation,
+          team,
+          hourlyRate: input.hourlyRate,
+          pinHash,
+          pinLength: rawPin.length,
+          extraPermsJson: JSON.stringify(extraPerms),
+          revokedPermsJson: JSON.stringify(revokedPerms),
+          active: 1,
+          joinedAt: nowMs,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        })
+        .run();
+
+      let todayPunch: AttendancePunchDto | null = null;
+      if (input.shift) {
+        const punchRow: typeof attendancePunches.$inferInsert = {
+          id: newId(),
+          branchId: auth.branchId,
+          memberId: id,
+          businessDate,
+          scheduledStart: input.shift.start,
+          scheduledEnd: input.shift.end,
+          clockIn: null,
+          clockOut: null,
+          breakStartedAt: null,
+          breakMins: 0,
+          status: "scheduled",
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        tx.insert(attendancePunches).values(punchRow).run();
+        todayPunch = toPunchDto(punchRow as AttendancePunchRow, config.paidBreaks, nowMs);
+      }
+
+      writeAuditLog(tx, {
         branchId: auth.branchId,
-        empId,
-        name: input.name,
-        phone: input.phone,
-        title: input.title,
-        photoUrl: input.photoUrl,
-        role: input.role,
-        workplaceStation: input.workplaceStation,
-        kdsStation,
-        team,
-        hourlyRate: input.hourlyRate,
-        pinHash,
-        pinLength: rawPin.length,
-        extraPermsJson: JSON.stringify(extraPerms),
-        revokedPermsJson: JSON.stringify(revokedPerms),
-        active: 1,
-        joinedAt: nowMs,
-        createdAt: nowMs,
-        updatedAt: nowMs,
-      })
-      .run();
+        actorId: auth.member.id,
+        kind: "staff_created",
+        entityType: "staff_member",
+        entityId: id,
+        summary: `Added ${input.name} (${empId}) as ${ROLE_DISPLAY_NAMES[input.role]}`,
+        meta: { empId, role: input.role, team },
+      });
 
-    let todayPunch: AttendancePunchDto | null = null;
-    if (input.shift) {
-      const punchRow: typeof attendancePunches.$inferInsert = {
-        id: newId(),
-        branchId: auth.branchId,
-        memberId: id,
-        businessDate,
-        scheduledStart: input.shift.start,
-        scheduledEnd: input.shift.end,
-        clockIn: null,
-        clockOut: null,
-        breakStartedAt: null,
-        breakMins: 0,
-        status: "scheduled",
-        createdAt: nowMs,
-        updatedAt: nowMs,
-      };
-      tx.insert(attendancePunches).values(punchRow).run();
-      todayPunch = toPunchDto(punchRow as AttendancePunchRow, config.paidBreaks, nowMs);
-    }
-
-    writeAuditLog(tx, {
-      branchId: auth.branchId,
-      actorId: auth.member.id,
-      kind: "staff_created",
-      entityType: "staff_member",
-      entityId: id,
-      summary: `Added ${input.name} (${empId}) as ${ROLE_DISPLAY_NAMES[input.role]}`,
-      meta: { empId, role: input.role, team },
+      const inserted = tx.select().from(staffMembers).where(eq(staffMembers.id, id)).get()!;
+      return toStaffDto(inserted, {
+        includeSensitive: true,
+        todayPunch,
+        pastPunches: [],
+      }) as StaffMemberFullDto;
     });
 
-    const inserted = tx.select().from(staffMembers).where(eq(staffMembers.id, id)).get()!;
-    return toStaffDto(inserted, {
-      includeSensitive: true,
-      todayPunch,
-      pastPunches: [],
-    }) as StaffMemberFullDto;
+    return { member, generatedPin: rawPin };
   });
-
-  return { member, generatedPin: rawPin };
 }
 
 export function updateStaffMember(
@@ -1022,87 +1054,91 @@ export async function resetStaffPin(
       throw new ApiError(400, "PIN_UNCHANGED", "That's your PIN now. Choose a different one.");
     }
 
-    await assertPinUnique(db, auth.branchId, input.pin, memberId);
-    const pinHash = await hashPin(input.pin);
+    return withBranchPinLock(auth.branchId, async () => {
+      await assertPinUnique(db, auth.branchId, input.pin!, memberId);
+      const pinHash = await hashPin(input.pin!);
+      const sessionsRevoked = db.transaction((tx) => {
+        tx.update(staffMembers)
+          .set({
+            pinHash,
+            pinLength: input.pin!.length,
+            updatedAt: Date.now(),
+          })
+          .where(eq(staffMembers.id, memberId))
+          .run();
+
+        // Revoke all other device sessions while keeping the current session signed in
+        const revoked = tx
+          .delete(sessions)
+          .where(and(eq(sessions.memberId, memberId), ne(sessions.tokenHash, auth.tokenHash)))
+          .run().changes;
+
+        writeAuditLog(tx, {
+          branchId: auth.branchId,
+          actorId: auth.member.id,
+          kind: "staff_pin_changed",
+          entityType: "staff_member",
+          entityId: memberId,
+          summary: `${target.name} changed their POS PIN`,
+          meta: { otherSessionsRevoked: revoked },
+        });
+
+        return revoked;
+      });
+
+      return {
+        memberId,
+        pinLength: input.pin!.length,
+        sessionsRevoked,
+        selfChanged: true,
+      };
+    });
+  }
+
+  // Manager-triggered PIN reset: requires `staff` perm and revokes ALL sessions immediately
+  requirePerm(auth, "staff");
+  return withBranchPinLock(auth.branchId, async () => {
+    const config = resolveBranchStaffConfig(db, auth.branchId);
+    const rawPin = input.pin
+      ? (await assertPinUnique(db, auth.branchId, input.pin, memberId), input.pin)
+      : await generateUniquePin(db, auth.branchId, config.pinLength, memberId);
+    const pinHash = await hashPin(rawPin);
+
     const sessionsRevoked = db.transaction((tx) => {
       tx.update(staffMembers)
         .set({
           pinHash,
-          pinLength: input.pin!.length,
+          pinLength: rawPin.length,
           updatedAt: Date.now(),
         })
         .where(eq(staffMembers.id, memberId))
         .run();
 
-      // Revoke all other device sessions while keeping the current session signed in
-      const revoked = tx
-        .delete(sessions)
-        .where(and(eq(sessions.memberId, memberId), ne(sessions.tokenHash, auth.tokenHash)))
-        .run().changes;
+      const revoked = revokeMemberSessions(tx, memberId);
 
       writeAuditLog(tx, {
         branchId: auth.branchId,
         actorId: auth.member.id,
-        kind: "staff_pin_changed",
+        kind: "staff_pin_reset",
         entityType: "staff_member",
         entityId: memberId,
-        summary: `${target.name} changed their POS PIN`,
-        meta: { otherSessionsRevoked: revoked },
+        summary: `Reset POS PIN for ${target.name} (${target.empId})`,
+        meta: { sessionsRevoked: revoked },
       });
 
       return revoked;
     });
 
+    clearMemberPinFailures(memberId);
+
     return {
       memberId,
-      pinLength: input.pin.length,
+      pin: rawPin,
+      pinLength: rawPin.length,
       sessionsRevoked,
-      selfChanged: true,
+      selfChanged: false,
     };
-  }
-
-  // Manager-triggered PIN reset: requires `staff` perm and revokes ALL sessions immediately
-  requirePerm(auth, "staff");
-  const config = resolveBranchStaffConfig(db, auth.branchId);
-  const rawPin = input.pin
-    ? (await assertPinUnique(db, auth.branchId, input.pin, memberId), input.pin)
-    : await generateUniquePin(db, auth.branchId, config.pinLength, memberId);
-  const pinHash = await hashPin(rawPin);
-
-  const sessionsRevoked = db.transaction((tx) => {
-    tx.update(staffMembers)
-      .set({
-        pinHash,
-        pinLength: rawPin.length,
-        updatedAt: Date.now(),
-      })
-      .where(eq(staffMembers.id, memberId))
-      .run();
-
-    const revoked = revokeMemberSessions(tx, memberId);
-
-    writeAuditLog(tx, {
-      branchId: auth.branchId,
-      actorId: auth.member.id,
-      kind: "staff_pin_reset",
-      entityType: "staff_member",
-      entityId: memberId,
-      summary: `Reset POS PIN for ${target.name} (${target.empId})`,
-      meta: { sessionsRevoked: revoked },
-    });
-
-    return revoked;
   });
-
-  clearMemberPinFailures(memberId);
-
-  return {
-    memberId,
-    pin: rawPin,
-    pinLength: rawPin.length,
-    sessionsRevoked,
-    selfChanged: false,
-  };
 }
 
 export function punchStaff(
