@@ -9,6 +9,7 @@ import { getDb, getSqlite } from "./index";
 import { settings } from "./schema";
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const FAILURE_BACKOFF_MS = 15 * 60_000;
 
 const PKT_FORMATTER = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Karachi",
@@ -55,6 +56,11 @@ export function shouldRunAutoBackup(
       return false;
     }
   }
+  if (lastRun && !lastRun.ok && lastRun.source === "scheduled") {
+    if (nowMs - lastRun.at < FAILURE_BACKOFF_MS) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -63,9 +69,13 @@ declare global {
 }
 
 let running = false;
+let lastFailedAttemptMs = 0;
 
 export async function runAutoBackupCheckIfDue(nowMs = Date.now()): Promise<boolean> {
   if (running) return false;
+  if (lastFailedAttemptMs > 0 && nowMs - lastFailedAttemptMs < FAILURE_BACKOFF_MS) {
+    return false;
+  }
   running = true;
   const startedAt = Date.now();
   try {
@@ -101,9 +111,11 @@ export async function runAutoBackupCheckIfDue(nowMs = Date.now()): Promise<boole
       durationMs: Math.max(0, Date.now() - startedAt),
       prunedCount: backup.pruned.length,
     });
+    lastFailedAttemptMs = 0;
     console.info(`[pos-backup] Auto backup OK: ${backup.filename} (${backup.sizeBytes} bytes)`);
     return true;
   } catch (err) {
+    lastFailedAttemptMs = nowMs;
     const message = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
     console.error("[pos-backup] Auto backup failed:", message);
     try {

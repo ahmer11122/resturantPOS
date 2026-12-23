@@ -758,6 +758,17 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
         if (activeIdem && !isLikelyNetworkError(err)) {
           clearStableIdemKey(activeIdem.scope, activeIdem.payload);
         }
+        if (err instanceof ApiClientError && err.code === "ORDER_ALREADY_EXISTS") {
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["bills"] });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          toast.info("Order was already saved on the server", {
+            description: "Refreshing open orders so you can continue.",
+          });
+          setSubmitting(false);
+          return;
+        }
         if (err instanceof ApiClientError && err.code === "ORDER_NOT_OPEN") {
           void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
           void queryClient.invalidateQueries({ queryKey: ["bills"] });

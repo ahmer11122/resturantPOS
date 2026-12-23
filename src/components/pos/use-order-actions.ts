@@ -340,6 +340,15 @@ export function useOrderActions() {
             } else {
               clearStableIdemKey("create_order", createPayload);
               removeLocalTicket(localKey);
+              if (err instanceof ApiClientError && err.code === "ORDER_ALREADY_EXISTS") {
+                void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+                void queryClient.invalidateQueries({ queryKey: ["tables"] });
+                void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+                toast.info("Order was already saved on the server", {
+                  description: "Refreshing open orders so you can continue.",
+                });
+                return null;
+              }
               const msg = err instanceof ApiClientError ? err.message : "Could not send order to server";
               toast.error("Order not saved on server", { description: msg });
             }
