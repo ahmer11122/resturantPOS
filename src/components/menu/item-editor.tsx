@@ -26,6 +26,7 @@ import { DISH_EMOJIS, STATIONS, type CategoryId, type MenuItem, type ModifierGro
 import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import { uploadResizedImage } from "@/lib/image-resize";
 import { cn } from "@/lib/utils";
+import { RecipeEditor } from "./recipe-editor";
 
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const uid = () => Math.random().toString(36).slice(2, 8);
@@ -460,6 +461,22 @@ export function ItemEditor({ item, onDone, onClose }: { item: MenuItem; onDone: 
             <p className="text-xs text-muted-foreground">Aim for 60% or more</p>
           </div>
         </div>
+
+        {/* recipe editor & live COGS */}
+        {!isNew ? (
+          <RecipeEditor
+            menuItemId={item.id}
+            sellingPrice={base}
+            currentCost={cost}
+            variants={variants.filter((v) => v.id && v.label.trim())}
+            onApplyCost={(nextCost) => setCost(nextCost)}
+            compact
+          />
+        ) : (
+          <p className="rounded-2xl border border-dashed px-4 py-3 text-xs text-muted-foreground">
+            Save this dish first to link recipe ingredients, calculate live COGS, and enable automatic stock deduction.
+          </p>
+        )}
 
         {/* modifier groups editor */}
         <div className="space-y-2.5">
