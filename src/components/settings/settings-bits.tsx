@@ -71,19 +71,20 @@ export function Toggle({ on, onChange, label, disabled }: { on: boolean; onChang
 }
 
 /** Pick one of a few values: an outlined pill with the chosen one filled orange. */
-export function Segmented<T extends string>({ value, options, onChange, label }: { value: T; options: { v: T; label: ReactNode }[]; onChange: (v: T) => void; label: string }) {
+export function Segmented<T extends string>({ value, options, onChange, label, disabled }: { value: T; options: { v: T; label: ReactNode }[]; onChange: (v: T) => void; label: string; disabled?: boolean }) {
   return (
-    <div role="radiogroup" aria-label={label} className="inline-flex h-[34px] max-w-full overflow-x-auto rounded-full bg-white p-[3px] ring-1 ring-[#e7e1dc] [scrollbar-width:none] dark:bg-white/[0.04] dark:ring-white/10">
+    <div role="radiogroup" aria-label={label} aria-disabled={disabled || undefined} className={cn("inline-flex h-[34px] max-w-full overflow-x-auto rounded-full bg-white p-[3px] ring-1 ring-[#e7e1dc] [scrollbar-width:none] dark:bg-white/[0.04] dark:ring-white/10", disabled && "opacity-45")}>
       {options.map((o) => (
         <button
           key={o.v}
           type="button"
           role="radio"
           aria-checked={value === o.v}
-          onClick={() => onChange(o.v)}
+          disabled={disabled}
+          onClick={() => !disabled && onChange(o.v)}
           className={cn(
-            "rounded-full px-3 text-[12px] font-semibold whitespace-nowrap transition-colors",
-            value === o.v ? "bg-[#ea580c] text-white" : "text-[#78716c] hover:text-[#1c1917] dark:text-white/50 dark:hover:text-white",
+            "rounded-full px-3 text-[12px] font-semibold whitespace-nowrap transition-colors disabled:cursor-not-allowed",
+            value === o.v ? "bg-[#ea580c] text-white" : "text-[#78716c] hover:text-[#1c1917] disabled:hover:text-[#78716c] dark:text-white/50 dark:hover:text-white dark:disabled:hover:text-white/50",
           )}
         >
           {o.label}

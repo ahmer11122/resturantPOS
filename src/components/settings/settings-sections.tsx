@@ -852,10 +852,10 @@ export function SecurityPage(p: PageProps) {
           <Row label="Manager only" help="Only managers can change security settings or sign out other tills." />
         )}
         <Row label="Lock the till after" help="When nobody uses it for this long. The next person signs in with their PIN.">
-          <Segmented label="Lock the till after" value={s.autoLock} onChange={(v) => isManager && set("autoLock", v)} options={[{ v: "1", label: "1 min" }, { v: "5", label: "5 min" }, { v: "15", label: "15 min" }, { v: "off", label: "Never" }]} />
+          <Segmented label="Lock the till after" disabled={!isManager} value={s.autoLock} onChange={(v) => isManager && set("autoLock", v)} options={[{ v: "1", label: "1 min" }, { v: "5", label: "5 min" }, { v: "15", label: "15 min" }, { v: "off", label: "Never" }]} />
         </Row>
         <Row label="Staff PIN length">
-          <Segmented label="Staff PIN length" value={s.pinLength} onChange={(v) => isManager && set("pinLength", v)} options={[{ v: "4", label: "4 digits" }, { v: "6", label: "6 digits" }]} />
+          <Segmented label="Staff PIN length" disabled={!isManager} value={s.pinLength} onChange={(v) => isManager && set("pinLength", v)} options={[{ v: "4", label: "4 digits" }, { v: "6", label: "6 digits" }]} />
         </Row>
         <Row label="Signed-in tills" help="Signs out every other till and kitchen screen on this branch.">
           <button
