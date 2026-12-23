@@ -6,18 +6,26 @@ import { ArrowLeft, Gift, ImagePlus, Minus, Plus, Search, Sparkles, TriangleAler
 import { basePrice, costOf, useMenu } from "@/components/menu/menu-store";
 import { CategorySlider } from "@/components/terminal/category-slider";
 import { DishImage } from "@/components/terminal/dish-image";
-import { getCustomPhoto, imageFileToDataUrl, setCustomPhoto } from "@/lib/custom-photos";
-import { dealSummary, dealWorth, ensureDealsSection, partName, resolveParts } from "@/lib/deals";
+import { getCustomPhoto } from "@/lib/custom-photos";
+import { dealSummary, dealWorth, ensureDealsSectionAsync, partName, resolveParts } from "@/lib/deals";
 import { DISH_PHOTO } from "@/lib/dish-media";
 import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
+import { uploadResizedImage } from "@/lib/image-resize";
 import type { CategoryId, DealPart, MenuItem } from "@/lib/menu-data";
-import { sectionLabel, useSections } from "@/lib/menu-sections";
+import { useSections } from "@/lib/menu-sections";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const uid = () => Math.random().toString(36).slice(2, 8);
 const sameSlot = (a: DealPart, itemId: string, variantId?: string) => a.itemId === itemId && (a.variantId ?? "") === (variantId ?? "");
+
+function isPersistedImageUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return !lower.startsWith("data:") && !lower.startsWith("blob:") && !lower.startsWith("javascript:");
+}
 
 /**
  * Make (or edit) a deal: every dish on the menu is listed on the left, each size with its own add
@@ -26,14 +34,26 @@ const sameSlot = (a: DealPart, itemId: string, variantId?: string) => a.itemId =
  * they are on the POS straight away.
  */
 export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; onClose: () => void; onSaved: (deal: MenuItem) => void }) {
-  const { items, save } = useMenu();
+  const { items, save, getImageUrl } = useMenu();
   const sections = useSections();
+  const sectionLabelOf = useMemo(() => {
+    const map = new Map(sections.map((s) => [s.id, s.label]));
+    return (id: CategoryId) => map.get(id) ?? id;
+  }, [sections]);
   const [name, setName] = useState(editing?.name ?? "");
   const [parts, setParts] = useState<DealPart[]>(editing?.deal ?? []);
   const [price, setPrice] = useState(editing?.price ?? 0);
   const [priceFocused, setPriceFocused] = useState(false);
   const [priceDraft, setPriceDraft] = useState("");
-  const [photo, setPhoto] = useState<string | null>(() => (editing ? (getCustomPhoto(editing.id) ?? null) : null));
+  const [photo, setPhoto] = useState<string | null>(() => {
+    if (!editing) return null;
+    const savedUrl = getImageUrl(editing.id);
+    if (isPersistedImageUrl(savedUrl)) return savedUrl;
+    const cached = getCustomPhoto(editing.id);
+    return isPersistedImageUrl(cached) ? cached : null;
+  });
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [query, setQuery] = useState("");
   const [cat, setCat] = useState<CategoryId | "all" | "popular">("all");
   const [tried, setTried] = useState(false);
@@ -56,8 +76,8 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
   );
   const shown = useMemo(() => {
     const t = query.trim().toLowerCase();
-    return dishes.filter((i) => (cat === "all" || (cat === "popular" ? i.popular : i.category === cat)) && (!t || `${i.name} ${sectionLabel(i.category)}`.toLowerCase().includes(t)));
-  }, [dishes, cat, query]);
+    return dishes.filter((i) => (cat === "all" || (cat === "popular" ? i.popular : i.category === cat)) && (!t || `${i.name} ${sectionLabelOf(i.category)}`.toLowerCase().includes(t)));
+  }, [dishes, cat, query, sectionLabelOf]);
 
   const resolved = useMemo(() => resolveParts(parts, items), [parts, items]);
   const worth = dealWorth(resolved);
@@ -68,7 +88,10 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
   const margin = price ? (price - cost) / price : 0;
   // the biggest dish in the deal gives it its picture until a photo is uploaded
   const main = [...resolved].sort((a, z) => z.unit * z.part.qty - a.unit * a.part.qty)[0];
-  const autoPhoto = main ? (getCustomPhoto(main.item.id) ?? DISH_PHOTO[main.item.id]) : undefined;
+  const mainSavedUrl = main ? getImageUrl(main.item.id) : "";
+  const autoPhoto = main
+    ? (isPersistedImageUrl(mainSavedUrl) ? mainSavedUrl : isPersistedImageUrl(getCustomPhoto(main.item.id)) ? getCustomPhoto(main.item.id) : DISH_PHOTO[main.item.id])
+    : undefined;
   const cover = photo ?? autoPhoto;
 
   const problems = {
@@ -86,38 +109,68 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
 
   const takeFile = async (file?: File) => {
     if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast.error("Choose a JPG, PNG or WebP image.");
+      return;
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+      toast.error("That photo is over 5 MB. Pick a smaller one.");
+      return;
+    }
+    setUploadingPhoto(true);
     try {
-      setPhoto(await imageFileToDataUrl(file));
-    } catch {
-      toast.error("Could not read that photo", { description: "Try a JPG, PNG or WebP file." });
+      const uploadedUrl = await uploadResizedImage(file);
+      setPhoto(uploadedUrl);
+    } catch (err) {
+      toast.error("Could not upload photo", {
+        description: err instanceof Error ? err.message : "Try a JPG, PNG or WebP file up to 5 MB.",
+      });
+    } finally {
+      setUploadingPhoto(false);
     }
   };
 
-  const submit = () => {
+  const submit = async () => {
+    if (isSaving || uploadingPhoto) return;
     setTried(true);
     if (!ok) {
       if (problems.name) nameRef.current?.focus();
       return;
     }
-    const section = ensureDealsSection();
-    const id = editing?.id ?? `deal-${uid()}`;
-    const deal: MenuItem = {
-      id,
-      name: name.trim().replace(/\s+/g, " "),
-      category: section.id,
-      emoji: "🎁",
-      description: dealSummary(resolved),
-      price,
-      station: "Kitchen",
-      cost: Math.round(cost / 10) * 10,
-      deal: resolved.map((r) => r.part),
-      popular: editing?.popular,
-      soldOut: editing?.soldOut,
-    };
-    if (cover) setCustomPhoto(id, cover);
-    save(deal);
-    toast.success(editing ? `${deal.name} updated` : `${deal.name} added`, { description: `Rs ${fmt(price)} · on the POS under ${section.label}.` });
-    onSaved(deal);
+    setIsSaving(true);
+    try {
+      const section = await ensureDealsSectionAsync();
+      const id = editing?.id ?? `deal-${uid()}`;
+      const deal: MenuItem = {
+        id,
+        name: name.trim().replace(/\s+/g, " "),
+        category: section.id,
+        emoji: "🎁",
+        description: dealSummary(resolved),
+        price,
+        station: "Kitchen",
+        cost: Math.round(cost / 10) * 10,
+        deal: resolved.map((r) => r.part),
+        popular: editing?.popular,
+        soldOut: editing?.soldOut,
+      };
+      const imageUrl = isPersistedImageUrl(photo)
+        ? photo
+        : isPersistedImageUrl(autoPhoto)
+          ? autoPhoto
+          : "";
+      const saved = await save(deal, { imageUrl });
+      toast.success(editing ? `${saved.name} updated` : `${saved.name} added`, {
+        description: `Rs ${fmt(price)} · on the POS under ${section.label}.`,
+      });
+      onSaved(saved);
+    } catch (err) {
+      toast.error("Could not save deal", {
+        description: err instanceof Error ? err.message : "Check permissions and try again.",
+      });
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   // Ctrl + S saves
@@ -125,7 +178,7 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        submit();
+        void submit();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -188,7 +241,7 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
                       <div className="min-w-0">
                         <p className="truncate text-[14.5px] font-semibold text-[#1c1917] dark:text-white">{i.name}</p>
                         <p className="truncate text-[12.5px] text-[#a8a29e]">
-                          {sectionLabel(i.category)}
+                          {sectionLabelOf(i.category)}
                           {i.soldOut && <span className="ml-1.5 font-medium text-[#dc2626] dark:text-[#f87171]">· Sold out</span>}
                         </p>
                       </div>
@@ -259,8 +312,8 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
                       Use dish photo
                     </button>
                   )}
-                  <button type="button" onClick={() => fileRef.current?.click()} className="flex h-8 items-center gap-1.5 rounded-full bg-white px-3 text-[12px] font-semibold text-[#18181b] hover:bg-[#f4f4f5]">
-                    <ImagePlus className="size-3.5" /> {photo ? "Change photo" : "Upload photo"}
+                  <button type="button" disabled={uploadingPhoto} onClick={() => fileRef.current?.click()} className="flex h-8 items-center gap-1.5 rounded-full bg-white px-3 text-[12px] font-semibold text-[#18181b] transition-[transform,background-color] duration-150 ease-[var(--ease-out)] hover:bg-[#f4f4f5] active:scale-[0.97] disabled:opacity-60">
+                    <ImagePlus className="size-3.5" /> {uploadingPhoto ? "Uploading…" : photo ? "Change photo" : "Upload photo"}
                   </button>
                 </div>
               </div>
@@ -386,8 +439,8 @@ export function DealScreen({ editing, onClose, onSaved }: { editing?: MenuItem; 
               </div>
               {/* save stays in reach however long the deal gets */}
               <div className="sticky bottom-0 z-10 mt-4 border-t bg-white dark:bg-card border-[#f2f0ee] p-5 pt-4 dark:border-white/[0.06]">
-                <button type="button" onClick={submit} className={cn("flex h-12 w-full items-center justify-center gap-2 rounded-full text-[14.5px] font-semibold transition-colors", ok ? "bg-[#ea580c] text-white hover:bg-[#c2410c]" : "bg-[#f5f5f4] text-[#a8a29e] dark:bg-white/[0.06]")}>
-                  {editing ? "Save deal" : "Add deal"}
+                <button type="button" disabled={isSaving || uploadingPhoto} onClick={() => void submit()} className={cn("flex h-12 w-full items-center justify-center gap-2 rounded-full text-[14.5px] font-semibold transition-[transform,background-color,color] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-60", ok ? "bg-[#ea580c] text-white hover:bg-[#c2410c]" : "bg-[#f5f5f4] text-[#a8a29e] dark:bg-white/[0.06]")}>
+                  {isSaving ? "Saving…" : editing ? "Save deal" : "Add deal"}
                 </button>
                 {!ok && !tried && <p className="mt-2 text-center text-[12px] text-[#a8a29e]">Name, at least two dishes and a price.</p>}
               </div>

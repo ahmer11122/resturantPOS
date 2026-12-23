@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { getBusinessDate } from "@/lib/business-date";
 import { newId } from "@/lib/id";
 import type { DealPart } from "@/lib/menu-data";
 import { skuOf, type Status as StockStatus } from "@/lib/stock-data";
@@ -74,6 +75,13 @@ export interface StockItemDto {
   updatedAt: number;
   status: StockStatus;
   value: number;
+  use7: number[];
+  use7Dates: string[];
+  dailyAvg: number | null;
+  daysLeft: number | null;
+  varPct: number | null;
+  deliveryEveryDays: number | null;
+  unitScaleLocked: boolean;
 }
 
 export interface StockMovementDto {
@@ -123,6 +131,7 @@ export interface StockBoardDto {
   items: StockItemDto[];
   suppliers: SupplierDto[];
   purchaseOrders: PurchaseOrderDto[];
+  lowStockPct: number;
   summary: {
     totalItems: number;
     totalValue: number;
@@ -176,7 +185,63 @@ function parseJsonArray<T>(raw: string | null | undefined): T[] {
   }
 }
 
-function computeStatus(row: StockItemRow, now: number): { status: StockStatus; expiresInDays: number | null } {
+const KARACHI_TZ = "Asia/Karachi";
+
+interface BranchStockConfig {
+  lowStockPct: number;
+  dayClosesAt: string;
+}
+
+interface StockItemAnalytics {
+  use7: number[];
+  use7Dates: string[];
+  dailyAvg: number | null;
+  daysLeft: number | null;
+  varPct: number | null;
+  deliveryEveryDays: number | null;
+  unitScaleLocked: boolean;
+}
+
+function getBranchStockConfig(tx: PosDbOrTx, branchId: string): BranchStockConfig {
+  const row = tx
+    .select({ dayClosesAt: settings.dayClosesAt, prefsJson: settings.prefsJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  const prefs = parseJsonObject(row?.prefsJson);
+  const rawPct =
+    typeof prefs.lowStockPct === "number" && Number.isFinite(prefs.lowStockPct)
+      ? prefs.lowStockPct
+      : 20;
+  return {
+    lowStockPct: Math.min(100, Math.max(0, rawPct)),
+    dayClosesAt: row?.dayClosesAt || "04:00",
+  };
+}
+
+function buildLast7BusinessDates(now: number, dayClosesAt: string): string[] {
+  const today = getBusinessDate(now, dayClosesAt, KARACHI_TZ);
+  const [year, month, day] = today.split("-").map(Number);
+  const dates: string[] = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const dt = new Date(Date.UTC(year, month - 1, day - offset));
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    dates.push(`${y}-${m}-${d}`);
+  }
+  return dates;
+}
+
+function roundDisplayQty(val: number, scale: number): number {
+  return scale === 1 ? Math.round(val) : Number(val.toFixed(3));
+}
+
+function computeStatus(
+  row: StockItemRow,
+  now: number,
+  lowStockPct = 20,
+): { status: StockStatus; expiresInDays: number | null } {
   const expiresInDays =
     row.expiresAt != null ? Math.ceil((row.expiresAt - now) / 86_400_000) : null;
 
@@ -186,16 +251,158 @@ function computeStatus(row: StockItemRow, now: number): { status: StockStatus; e
   if (expiresInDays !== null && expiresInDays <= 0) {
     return { status: "expired", expiresInDays };
   }
-  if (row.parLevelBase > 0 && row.onHandBase < Math.round(row.parLevelBase * 0.5)) {
+  if (row.minLevelBase > 0 && row.onHandBase <= row.minLevelBase) {
     return { status: "low", expiresInDays };
   }
-  if (row.parLevelBase === 0 && row.minLevelBase > 0 && row.onHandBase <= row.minLevelBase) {
+  if (
+    row.parLevelBase > 0 &&
+    lowStockPct > 0 &&
+    row.onHandBase <= Math.round(row.parLevelBase * (lowStockPct / 100))
+  ) {
     return { status: "low", expiresInDays };
   }
   if (row.parLevelBase > 0 && row.onHandBase > Math.round(row.parLevelBase * 1.15)) {
     return { status: "over", expiresInDays };
   }
   return { status: "ok", expiresInDays };
+}
+
+function computeAnalyticsForItems(
+  tx: PosDbOrTx,
+  branchId: string,
+  itemRows: StockItemRow[],
+  supplierDeliveryDays: Map<string, number>,
+  cfg: BranchStockConfig,
+  now: number,
+): Map<string, StockItemAnalytics> {
+  const result = new Map<string, StockItemAnalytics>();
+  const use7Dates = buildLast7BusinessDates(now, cfg.dayClosesAt);
+  if (itemRows.length === 0) return result;
+
+  const dateIndex = new Map<string, number>(use7Dates.map((d, i) => [d, i]));
+  const itemIds = itemRows.map((r) => r.id);
+  const sinceMs = now - 9 * 86_400_000;
+
+  // Real 7-day consumption strictly from sale_deduct movements bucketed by Asia/Karachi business date
+  const saleRows = tx
+    .select({
+      stockItemId: stockMovements.stockItemId,
+      qtyDeltaBase: stockMovements.qtyDeltaBase,
+      createdAt: stockMovements.createdAt,
+    })
+    .from(stockMovements)
+    .where(
+      and(
+        eq(stockMovements.branchId, branchId),
+        eq(stockMovements.kind, "sale_deduct"),
+        inArray(stockMovements.stockItemId, itemIds),
+        gte(stockMovements.createdAt, sinceMs),
+      ),
+    )
+    .all();
+
+  const use7BaseByItem = new Map<string, number[]>();
+  for (const mv of saleRows) {
+    const bDate = getBusinessDate(mv.createdAt, cfg.dayClosesAt, KARACHI_TZ);
+    const idx = dateIndex.get(bDate);
+    if (idx === undefined) continue;
+    let buckets = use7BaseByItem.get(mv.stockItemId);
+    if (!buckets) {
+      buckets = [0, 0, 0, 0, 0, 0, 0];
+      use7BaseByItem.set(mv.stockItemId, buckets);
+    }
+    buckets[idx] += Math.abs(mv.qtyDeltaBase);
+  }
+
+  // Real variance % from latest count_adjust movement vs ledger balance immediately before that count
+  const countRows = tx
+    .select({
+      stockItemId: stockMovements.stockItemId,
+      qtyDeltaBase: stockMovements.qtyDeltaBase,
+      createdAt: stockMovements.createdAt,
+      rowid: sql<number>`rowid`,
+    })
+    .from(stockMovements)
+    .where(
+      and(
+        eq(stockMovements.branchId, branchId),
+        eq(stockMovements.kind, "count_adjust"),
+        inArray(stockMovements.stockItemId, itemIds),
+      ),
+    )
+    .orderBy(desc(stockMovements.createdAt), desc(sql`rowid`))
+    .all();
+
+  const varPctByItem = new Map<string, number | null>();
+  for (const c of countRows) {
+    if (varPctByItem.has(c.stockItemId)) continue;
+    const before = tx
+      .select({ sumBase: sql<number>`COALESCE(SUM(${stockMovements.qtyDeltaBase}), 0)` })
+      .from(stockMovements)
+      .where(
+        and(
+          eq(stockMovements.stockItemId, c.stockItemId),
+          sql`(${stockMovements.createdAt} < ${c.createdAt} OR (${stockMovements.createdAt} = ${c.createdAt} AND rowid < ${c.rowid}))`,
+        ),
+      )
+      .get();
+    const expectedBeforeBase = Number(before?.sumBase ?? 0);
+    if (expectedBeforeBase > 0) {
+      varPctByItem.set(
+        c.stockItemId,
+        Number(((c.qtyDeltaBase / expectedBeforeBase) * 100).toFixed(1)),
+      );
+    } else if (c.qtyDeltaBase === 0) {
+      varPctByItem.set(c.stockItemId, 0);
+    } else {
+      varPctByItem.set(c.stockItemId, null);
+    }
+  }
+
+  // Determine which items have movements or recipes referencing them (unit scale locked)
+  const movedRows = tx
+    .select({ stockItemId: stockMovements.stockItemId })
+    .from(stockMovements)
+    .where(and(eq(stockMovements.branchId, branchId), inArray(stockMovements.stockItemId, itemIds)))
+    .groupBy(stockMovements.stockItemId)
+    .all();
+  const movedIds = new Set(movedRows.map((r) => r.stockItemId));
+
+  const skus = [...new Set(itemRows.map((r) => r.sku))];
+  const recipeRows = skus.length
+    ? tx
+        .select({ stockSku: dishRecipes.stockSku })
+        .from(dishRecipes)
+        .where(inArray(dishRecipes.stockSku, skus))
+        .groupBy(dishRecipes.stockSku)
+        .all()
+    : [];
+  const recipeSkus = new Set(recipeRows.map((r) => r.stockSku));
+
+  for (const row of itemRows) {
+    const baseBuckets = use7BaseByItem.get(row.id) ?? [0, 0, 0, 0, 0, 0, 0];
+    const use7 = baseBuckets.map((b) => roundDisplayQty(fromBaseUnits(b, row.baseScale), row.baseScale));
+    const total7Base = baseBuckets.reduce((a, b) => a + b, 0);
+    const total7Display = fromBaseUnits(total7Base, row.baseScale);
+    const dailyAvg = total7Base > 0 ? total7Display / 7 : null;
+    const onHand = fromBaseUnits(row.onHandBase, row.baseScale);
+    const daysLeft = dailyAvg !== null && dailyAvg > 0 ? Math.max(0, onHand) / dailyAvg : null;
+    const deliveryEveryDays = row.supplierId
+      ? (supplierDeliveryDays.get(row.supplierId) ?? null)
+      : null;
+
+    result.set(row.id, {
+      use7,
+      use7Dates,
+      dailyAvg,
+      daysLeft,
+      varPct: varPctByItem.has(row.id) ? (varPctByItem.get(row.id) ?? null) : null,
+      deliveryEveryDays,
+      unitScaleLocked: movedIds.has(row.id) || recipeSkus.has(row.sku),
+    });
+  }
+
+  return result;
 }
 
 export function toSupplierDto(row: SupplierRow): SupplierDto {
@@ -214,14 +421,24 @@ export function toStockItemDto(
   row: StockItemRow,
   supplierNames: Map<string, string>,
   now = Date.now(),
+  opts: { lowStockPct?: number; analytics?: StockItemAnalytics } = {},
 ): StockItemDto {
   const onHand = fromBaseUnits(row.onHandBase, row.baseScale);
   const parLevel = fromBaseUnits(row.parLevelBase, row.baseScale);
   const minLevel = fromBaseUnits(row.minLevelBase, row.baseScale);
   const maxLevel = fromBaseUnits(row.maxLevelBase, row.baseScale);
   const reorderQty = fromBaseUnits(row.reorderQtyBase, row.baseScale);
-  const { status, expiresInDays } = computeStatus(row, now);
+  const { status, expiresInDays } = computeStatus(row, now, opts.lowStockPct ?? 20);
   const value = Math.max(0, Math.round(onHand * row.unitCost));
+  const analytics = opts.analytics ?? {
+    use7: [0, 0, 0, 0, 0, 0, 0],
+    use7Dates: [],
+    dailyAvg: null,
+    daysLeft: null,
+    varPct: null,
+    deliveryEveryDays: null,
+    unitScaleLocked: false,
+  };
 
   return {
     id: row.id,
@@ -254,6 +471,13 @@ export function toStockItemDto(
     updatedAt: row.updatedAt,
     status,
     value,
+    use7: analytics.use7,
+    use7Dates: analytics.use7Dates,
+    dailyAvg: analytics.dailyAvg,
+    daysLeft: analytics.daysLeft,
+    varPct: analytics.varPct,
+    deliveryEveryDays: analytics.deliveryEveryDays,
+    unitScaleLocked: analytics.unitScaleLocked,
   };
 }
 
@@ -520,6 +744,7 @@ export function createSupplier(
 
 export function listStockBoard(db: PosDb, branchId: string): StockBoardDto {
   const now = Date.now();
+  const cfg = getBranchStockConfig(db, branchId);
   const supRows = db
     .select()
     .from(suppliers)
@@ -527,6 +752,7 @@ export function listStockBoard(db: PosDb, branchId: string): StockBoardDto {
     .orderBy(asc(suppliers.name))
     .all();
   const supplierNames = new Map(supRows.map((s) => [s.id, s.name]));
+  const supplierDeliveryDays = new Map(supRows.map((s) => [s.id, s.deliveryEveryDays]));
 
   const itemRows = db
     .select()
@@ -534,7 +760,20 @@ export function listStockBoard(db: PosDb, branchId: string): StockBoardDto {
     .where(eq(stockItems.branchId, branchId))
     .orderBy(asc(stockItems.sku))
     .all();
-  const items = itemRows.map((row) => toStockItemDto(row, supplierNames, now));
+  const analyticsByItem = computeAnalyticsForItems(
+    db,
+    branchId,
+    itemRows,
+    supplierDeliveryDays,
+    cfg,
+    now,
+  );
+  const items = itemRows.map((row) =>
+    toStockItemDto(row, supplierNames, now, {
+      lowStockPct: cfg.lowStockPct,
+      analytics: analyticsByItem.get(row.id),
+    }),
+  );
 
   const poRows = db
     .select()
@@ -548,6 +787,7 @@ export function listStockBoard(db: PosDb, branchId: string): StockBoardDto {
     items,
     suppliers: supRows.map(toSupplierDto),
     purchaseOrders: poRows.map((p) => toPurchaseOrderDto(p, supplierNames)),
+    lowStockPct: cfg.lowStockPct,
     summary: {
       totalItems: items.length,
       totalValue: items.reduce((acc, i) => acc + i.value, 0),
@@ -572,7 +812,23 @@ export function getStockItemDetail(
     throw new ApiError(404, "STOCK_ITEM_NOT_FOUND", `Stock item "${itemId}" not found`);
   }
 
-  const supplierNames = loadSupplierNameMap(db, branchId);
+  const now = Date.now();
+  const cfg = getBranchStockConfig(db, branchId);
+  const supRows = db
+    .select({ id: suppliers.id, name: suppliers.name, deliveryEveryDays: suppliers.deliveryEveryDays })
+    .from(suppliers)
+    .where(eq(suppliers.branchId, branchId))
+    .all();
+  const supplierNames = new Map(supRows.map((s) => [s.id, s.name]));
+  const supplierDeliveryDays = new Map(supRows.map((s) => [s.id, s.deliveryEveryDays]));
+  const analyticsByItem = computeAnalyticsForItems(
+    db,
+    branchId,
+    [row],
+    supplierDeliveryDays,
+    cfg,
+    now,
+  );
   const moveRows = db
     .select()
     .from(stockMovements)
@@ -592,7 +848,10 @@ export function getStockItemDetail(
   const actorNames = new Map(actorRows.map((a) => [a.id, a.name]));
 
   return {
-    item: toStockItemDto(row, supplierNames),
+    item: toStockItemDto(row, supplierNames, now, {
+      lowStockPct: cfg.lowStockPct,
+      analytics: analyticsByItem.get(row.id),
+    }),
     movements: moveRows.map((m) => ({
       id: m.id,
       branchId: m.branchId,
@@ -686,7 +945,7 @@ export function createStockItem(
         perishable: input.perishable ? 1 : 0,
         track: input.track ? 1 : 0,
         expiresAt,
-        lastCountedAt: now,
+        lastCountedAt: null,
         updatedAt: now,
       })
       .run();
@@ -732,7 +991,10 @@ export function createStockItem(
     });
 
     const row = tx.select().from(stockItems).where(eq(stockItems.id, id)).get()!;
-    return toStockItemDto(row, loadSupplierNameMap(tx, auth.branchId), now);
+    const cfg = getBranchStockConfig(tx, auth.branchId);
+    return toStockItemDto(row, loadSupplierNameMap(tx, auth.branchId), now, {
+      lowStockPct: cfg.lowStockPct,
+    });
   });
 }
 
@@ -772,6 +1034,31 @@ export function updateStockItem(
     const now = Date.now();
     const nextUnit = input.unit ?? existing.unit;
     const nextScale = getBaseScale(nextUnit);
+    if (nextScale !== existing.baseScale) {
+      const hasMovement = tx
+        .select({ id: stockMovements.id })
+        .from(stockMovements)
+        .where(eq(stockMovements.stockItemId, existing.id))
+        .get();
+      const hasRecipe = tx
+        .select({ id: dishRecipes.id })
+        .from(dishRecipes)
+        .where(eq(dishRecipes.stockSku, existing.sku))
+        .get();
+      if (hasMovement || hasRecipe) {
+        throw new ApiError(
+          409,
+          "UNIT_SCALE_LOCKED",
+          `Cannot change unit from "${existing.unit}" to "${nextUnit}" because stock movements or dish recipes already reference this item.`,
+        );
+      }
+    }
+
+    const rescaleExisting = (baseQty: number) =>
+      nextScale === existing.baseScale
+        ? baseQty
+        : toBaseUnits(fromBaseUnits(baseQty, existing.baseScale), nextScale);
+
     const nextTrack = input.track !== undefined ? (input.track ? 1 : 0) : existing.track;
     const nextShelfDays = input.shelfDays ?? existing.shelfDays;
 
@@ -793,15 +1080,21 @@ export function updateStockItem(
         supplierId,
         unitCost: input.unitCost ?? existing.unitCost,
         parLevelBase:
-          input.parLevel !== undefined ? toBaseUnits(input.parLevel, nextScale) : existing.parLevelBase,
+          input.parLevel !== undefined
+            ? toBaseUnits(input.parLevel, nextScale)
+            : rescaleExisting(existing.parLevelBase),
         minLevelBase:
-          input.minLevel !== undefined ? toBaseUnits(input.minLevel, nextScale) : existing.minLevelBase,
+          input.minLevel !== undefined
+            ? toBaseUnits(input.minLevel, nextScale)
+            : rescaleExisting(existing.minLevelBase),
         maxLevelBase:
-          input.maxLevel !== undefined ? toBaseUnits(input.maxLevel, nextScale) : existing.maxLevelBase,
+          input.maxLevel !== undefined
+            ? toBaseUnits(input.maxLevel, nextScale)
+            : rescaleExisting(existing.maxLevelBase),
         reorderQtyBase:
           input.reorderQty !== undefined
             ? toBaseUnits(input.reorderQty, nextScale)
-            : existing.reorderQtyBase,
+            : rescaleExisting(existing.reorderQtyBase),
         shelfDays: nextShelfDays,
         perishable: input.perishable !== undefined ? (input.perishable ? 1 : 0) : existing.perishable,
         track: nextTrack,
@@ -821,7 +1114,10 @@ export function updateStockItem(
     });
 
     const updated = tx.select().from(stockItems).where(eq(stockItems.id, itemId)).get()!;
-    return toStockItemDto(updated, loadSupplierNameMap(tx, auth.branchId), now);
+    const cfg = getBranchStockConfig(tx, auth.branchId);
+    return toStockItemDto(updated, loadSupplierNameMap(tx, auth.branchId), now, {
+      lowStockPct: cfg.lowStockPct,
+    });
   });
 }
 
@@ -908,8 +1204,11 @@ export function adjustStockItemTx(
       .where(eq(stockItems.id, item.id))
       .run();
     const updated = tx.select().from(stockItems).where(eq(stockItems.id, item.id)).get()!;
+    const cfg = getBranchStockConfig(tx, auth.branchId);
     return {
-      item: toStockItemDto(updated, loadSupplierNameMap(tx, auth.branchId), now),
+      item: toStockItemDto(updated, loadSupplierNameMap(tx, auth.branchId), now, {
+        lowStockPct: cfg.lowStockPct,
+      }),
       movement: null,
       applied: false,
     };
@@ -965,13 +1264,16 @@ export function adjustStockItemTx(
   }
 
   const updated = tx.select().from(stockItems).where(eq(stockItems.id, item.id)).get()!;
+  const cfg = getBranchStockConfig(tx, auth.branchId);
   const moveRow =
     ins.changes > 0
       ? tx.select().from(stockMovements).where(eq(stockMovements.id, moveId)).get()
       : null;
 
   return {
-    item: toStockItemDto(updated, loadSupplierNameMap(tx, auth.branchId), now),
+    item: toStockItemDto(updated, loadSupplierNameMap(tx, auth.branchId), now, {
+      lowStockPct: cfg.lowStockPct,
+    }),
     movement: moveRow
       ? {
           id: moveRow.id,

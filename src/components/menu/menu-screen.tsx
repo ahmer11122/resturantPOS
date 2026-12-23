@@ -12,7 +12,9 @@ import { useMediaQuery } from "@/hooks/use-mobile";
 import { useMenu, costOf, marginOf } from "./menu-store";
 import { ItemEditor, blankItem } from "./item-editor";
 import { PriceDialog } from "./price-dialog";
-import { categories, type CategoryId, type MenuItem } from "@/lib/menu-data";
+import { DealScreen } from "@/components/items/deal-screen";
+import { type CategoryId, type MenuItem } from "@/lib/menu-data";
+import { useSections } from "@/lib/menu-sections";
 import { fmt } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
@@ -27,7 +29,6 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: "lowmargin", label: "Low margin" },
 ];
 const LOW_MARGIN = 0.6;
-const realCategories = categories.filter((c) => c.id !== "all" && c.id !== "popular");
 
 function priceLabel(i: MenuItem, currency = true) {
   const rs = currency ? "Rs " : "";
@@ -54,12 +55,14 @@ function MarginBadge({ item }: { item: MenuItem }) {
 
 export function MenuScreen() {
   const { items, isLoading, isError, error, refetch, toggleSoldOut, togglePopular } = useMenu();
+  const sections = useSections();
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [cat, setCat] = useState<CategoryId | "all">("all");
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   // which dish is open in the editor; "new" holds a fresh draft
   const [editing, setEditing] = useState<{ id: string } | { draft: MenuItem; key: number } | null>(null);
+  const [editingDeal, setEditingDeal] = useState<MenuItem | null>(null);
 
   const q = query.trim().toLowerCase();
   const shown = items.filter((i) => {
@@ -76,12 +79,22 @@ export function MenuScreen() {
   const avgMargin = items.length ? items.reduce((a, i) => a + marginOf(i), 0) / items.length : null;
   const low = items.filter((i) => marginOf(i) < LOW_MARGIN).length;
   const stats = [
-    { label: "Dishes", value: String(items.length), sub: `${realCategories.length} categories` },
+    { label: "Dishes", value: String(items.length), sub: `${sections.length} categories` },
     { label: "Available", value: String(items.length - soldOut), sub: soldOut ? `${soldOut} sold out` : "nothing sold out" },
     { label: "Popular", value: String(items.filter((i) => i.popular).length), sub: "shown first on POS" },
     { label: "Avg margin", value: avgMargin !== null ? `${Math.round(avgMargin * 100)}%` : "—", sub: avgMargin !== null ? "after food cost" : "no dishes yet" },
     { label: "Low margin", value: String(low), sub: `below ${LOW_MARGIN * 100}%` },
   ];
+
+  const openForEdit = (i: MenuItem) => {
+    if (i.deal?.length) {
+      setEditing(null);
+      setEditingDeal(i);
+    } else {
+      setEditingDeal(null);
+      setEditing({ id: i.id });
+    }
+  };
 
   const current = editing && "id" in editing ? items.find((i) => i.id === editing.id) : undefined;
   const editor = editing ? (
@@ -92,10 +105,25 @@ export function MenuScreen() {
     ) : null
   ) : null;
 
-  const quickSoldOut = (i: MenuItem) => {
-    toggleSoldOut(i.id);
-    toast.success(i.soldOut ? `${i.name} is back on the menu` : `${i.name} marked sold out`, { description: "Cashiers see this immediately." });
+  const quickSoldOut = async (i: MenuItem) => {
+    const ok = await toggleSoldOut(i.id);
+    if (ok) {
+      toast.success(i.soldOut ? `${i.name} is back on the menu` : `${i.name} marked sold out`, { description: "Cashiers see this immediately." });
+    }
   };
+
+  if (editingDeal) {
+    return (
+      <div className="flex h-[calc(100svh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
+        <DealScreen
+          key={editingDeal.id}
+          editing={editingDeal}
+          onClose={() => setEditingDeal(null)}
+          onSaved={() => setEditingDeal(null)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-[calc(100svh-4rem)] min-h-0 md:h-[calc(100svh-1.25rem)]">
@@ -165,7 +193,7 @@ export function MenuScreen() {
 
           {/* categories; pulled out on the left only, so the row ends with the page instead of pushing it sideways */}
           <div className="-ml-1 flex gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none]">
-            {[{ id: "all" as const, label: "All dishes", emoji: "🍽️" }, ...realCategories].map((c) => {
+            {[{ id: "all" as const, label: "All dishes", emoji: "🍽️" }, ...sections].map((c) => {
               const n = c.id === "all" ? items.length : items.filter((i) => i.category === c.id).length;
               return (
                 <button
@@ -230,7 +258,7 @@ export function MenuScreen() {
                         initial={{ opacity: 0 }}
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
-                        onClick={() => setEditing({ id: i.id })}
+                        onClick={() => openForEdit(i)}
                         className={cn("cursor-pointer transition-colors hover:bg-muted/40", sel && "bg-brand-soft/60 hover:bg-brand-soft/60", i.soldOut && "text-muted-foreground")}
                       >
                         <td>
@@ -241,7 +269,8 @@ export function MenuScreen() {
                             <div className="min-w-0">
                               <p className={cn("truncate font-medium", !i.soldOut && "text-foreground")}>{i.name}</p>
                               <p className="truncate text-xs text-muted-foreground">
-                                {realCategories.find((c) => c.id === i.category)?.label}
+                                {sections.find((c) => c.id === i.category)?.label ?? i.category}
+                                {i.deal?.length ? " · Deal" : ""}
                                 <span className="2xl:hidden"> · {i.station}</span>
                                 {i.variants?.length ? ` · ${i.variants.length} sizes` : ""}
                                 {i.modifiers?.length ? ` · ${i.modifiers.length} option groups` : ""}
@@ -269,7 +298,7 @@ export function MenuScreen() {
                           </button>
                         </td>
                         <td onClick={(e) => e.stopPropagation()}>
-                          <Switch checked={!i.soldOut} onCheckedChange={() => quickSoldOut(i)} aria-label={`${i.name} available`} />
+                          <Switch checked={!i.soldOut} onCheckedChange={() => void quickSoldOut(i)} aria-label={`${i.name} available`} />
                         </td>
                       </motion.tr>
                     );
@@ -297,7 +326,7 @@ export function MenuScreen() {
           {/* cards (phones) */}
           <div className="grid gap-2 md:hidden">
             {shown.map((i) => (
-              <div key={i.id} onClick={() => setEditing({ id: i.id })} className="flex items-center gap-3 rounded-2xl border bg-card p-3">
+              <div key={i.id} onClick={() => openForEdit(i)} className="flex items-center gap-3 rounded-2xl border bg-card p-3">
                 <span className={cn("grid size-11 shrink-0 place-items-center rounded-xl bg-muted text-2xl", i.soldOut && "grayscale")} aria-hidden>
                   {i.emoji}
                 </span>
@@ -311,7 +340,7 @@ export function MenuScreen() {
                   </p>
                 </div>
                 <span onClick={(e) => e.stopPropagation()}>
-                  <Switch checked={!i.soldOut} onCheckedChange={() => quickSoldOut(i)} aria-label={`${i.name} available`} />
+                  <Switch checked={!i.soldOut} onCheckedChange={() => void quickSoldOut(i)} aria-label={`${i.name} available`} />
                 </span>
               </div>
             ))}

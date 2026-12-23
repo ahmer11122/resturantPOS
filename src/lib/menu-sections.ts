@@ -4,6 +4,7 @@
    straight away. */
 
 import { useSyncExternalStore } from "react";
+import type { AddOn } from "./add-ons";
 import { apiDelete, apiPost } from "./api-client";
 import { COST_RATIO, categories, type BuiltInCategoryId, type CategoryId, type MenuItem } from "./menu-data";
 import { onStorageKey, readJson, writeJson } from "./persist";
@@ -29,6 +30,8 @@ export interface MenuSection {
   typePhoto?: string;
   /** where new dishes in it are cooked by default */
   station: Station;
+  /** section-level priced add-ons hydrated from the server */
+  addOns?: AddOn[];
   /** typical food-cost share, for margin estimates */
   costRatio: number;
   /** one line shown on dishes that have no description */
@@ -61,6 +64,7 @@ const KEY = "spice-route:sections:v1";
 /** the order staff dragged the categories into (ids); any not listed follow in their usual order */
 const ORDER_KEY = "spice-route:section-order:v1";
 let custom: MenuSection[] = [];
+let hydrated: MenuSection[] | null = null;
 let order: string[] = [];
 let all: MenuSection[] = BUILT_IN;
 let loaded = false;
@@ -82,7 +86,8 @@ function arrange() {
     const i = order.indexOf(id);
     return i < 0 ? order.length : i;
   };
-  return [...BUILT_IN, ...custom].sort((a, b) => rank(a.id) - rank(b.id));
+  const source = hydrated ?? [...BUILT_IN, ...custom];
+  return [...source].sort((a, b) => rank(a.id) - rank(b.id));
 }
 
 function emit() {
@@ -127,93 +132,103 @@ export interface ServerMenuSectionSnapshot {
   tint: string;
   foodType: string;
   defaultStation: Station;
+  addOns?: AddOn[];
   costRatio: number;
   note: string;
   sortOrder: number;
   isCustom: boolean;
 }
 
-const pendingCustom = new Map<string, MenuSection>();
+function fromServerSection(s: ServerMenuSectionSnapshot, extra?: Partial<Pick<MenuSection, "sizes" | "typeName" | "typePhoto">>): MenuSection {
+  return {
+    id: s.id,
+    label: s.label,
+    emoji: s.emoji,
+    photo: s.photoUrl || undefined,
+    tint: s.tint || undefined,
+    foodType: (s.foodType as FoodType) || "desi",
+    station: s.defaultStation,
+    addOns: Array.isArray(s.addOns) ? s.addOns : [],
+    costRatio: s.costRatio,
+    note: s.note || undefined,
+    custom: s.isCustom,
+    ...extra,
+  };
+}
 
-/** Hydrates sections and their persisted sort order from `GET /api/menu`. */
+/** Hydrates ALL server sections (built-in updates, addOns, custom sections) and sort order from `GET /api/menu`. */
 export function hydrateSectionsFromServer(sections: ServerMenuSectionSnapshot[]) {
-  if (!sections.length) return;
   loaded = true;
-  const sorted = [...sections].sort((a, b) => a.sortOrder - b.sortOrder);
-  order = sorted.map((s) => s.id);
-  const serverCustom: MenuSection[] = sorted
-    .filter((s) => s.isCustom)
-    .map((s) => ({
-      id: s.id,
-      label: s.label,
-      emoji: s.emoji,
-      photo: s.photoUrl || undefined,
-      tint: s.tint || undefined,
-      foodType: (s.foodType as FoodType) || "desi",
-      station: s.defaultStation,
-      costRatio: s.costRatio,
-      note: s.note || undefined,
-      custom: true,
-    }));
-  const serverIds = new Set(serverCustom.map((s) => s.id));
-  for (const [id, pending] of pendingCustom) {
-    if (serverIds.has(id)) {
-      pendingCustom.delete(id);
-    } else {
-      serverCustom.push(pending);
-      order.push(id);
-    }
+  if (!sections.length) {
+    hydrated = [];
+    custom = [];
+    order = [];
+    writeJson(ORDER_KEY, order);
+    emit();
+    return;
   }
-  custom = serverCustom;
+  const sorted = [...sections].sort((a, b) => a.sortOrder - b.sortOrder);
+  const existingExtras = new Map(
+    (hydrated ?? custom).map((s) => [s.id, { sizes: s.sizes, typeName: s.typeName, typePhoto: s.typePhoto }]),
+  );
+  const mapped = sorted.map((s) => fromServerSection(s, existingExtras.get(s.id)));
+  hydrated = mapped;
+  custom = mapped.filter((s) => s.custom);
+  order = sorted.map((s) => s.id);
   writeJson(ORDER_KEY, order);
   emit();
 }
 
-/** Add a section and return it. The id is made from the name and kept unique. */
-export function addSection(s: Omit<MenuSection, "id" | "custom">): MenuSection {
+/** Add a section on the server and commit it to local reactive state only after confirmation. */
+export async function addSection(s: Omit<MenuSection, "id" | "custom">): Promise<MenuSection> {
   load();
-  const base = `x-${slug(s.label)}`;
+  const cleanLabel = s.label.trim().replace(/\s+/g, " ");
+  const base = `x-${slug(cleanLabel)}`;
   let id = base;
   for (let n = 2; all.some((x) => x.id === id); n++) id = `${base}-${n}`;
-  const section: MenuSection = { ...s, label: s.label.trim().replace(/\s+/g, " "), id, custom: true };
-  pendingCustom.set(section.id, section);
-  custom = [...custom, section];
-  emit();
-  if (typeof window !== "undefined") {
-    void apiPost("/api/menu/sections", {
-      id: section.id,
-      label: section.label,
-      emoji: section.emoji,
-      photoUrl: section.photo ?? "",
-      tint: section.tint ?? "",
-      foodType: section.foodType,
-      defaultStation: section.station,
-      costRatio: section.costRatio,
-      note: section.note ?? "",
-      isCustom: true,
-    })
-      .then(() => {
-        pendingCustom.delete(section.id);
-      })
-      .catch((err) => {
-        pendingCustom.delete(section.id);
-        custom = custom.filter((x) => x.id !== section.id);
-        emit();
-        toast.error("Category not saved", {
-          description: err instanceof Error ? err.message : "Check permissions and try again.",
-        });
-      });
+
+  const created = await apiPost<ServerMenuSectionSnapshot>("/api/menu/sections", {
+    id,
+    label: cleanLabel,
+    emoji: s.emoji,
+    photoUrl: s.photo ?? "",
+    tint: s.tint ?? "",
+    foodType: s.foodType,
+    defaultStation: s.station,
+    addOns: s.addOns ?? [],
+    costRatio: s.costRatio,
+    note: s.note ?? "",
+    isCustom: true,
+  });
+
+  const section = fromServerSection(created, {
+    sizes: s.sizes,
+    typeName: s.typeName,
+    typePhoto: s.typePhoto,
+  });
+
+  if (hydrated) {
+    hydrated = [...hydrated.filter((x) => x.id !== section.id), section];
+    custom = hydrated.filter((x) => x.custom);
+  } else {
+    custom = [...custom.filter((x) => x.id !== section.id), section];
   }
+  if (!order.includes(section.id)) order = [...order, section.id];
+  writeJson(ORDER_KEY, order);
+  emit();
   return section;
 }
 
 export function removeSection(id: CategoryId) {
   load();
+  const prevHydrated = hydrated;
   const prevCustom = custom;
+  if (hydrated) hydrated = hydrated.filter((s) => s.id !== id);
   custom = custom.filter((s) => s.id !== id);
   emit();
   if (typeof window !== "undefined") {
     void apiDelete(`/api/menu/sections/${encodeURIComponent(id)}`).catch((err) => {
+      hydrated = prevHydrated;
       custom = prevCustom;
       emit();
       toast.error("Could not delete category", {

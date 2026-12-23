@@ -409,7 +409,7 @@ export function createMenuItem(
     const isDeal = opts.input.isDeal ?? dealParts.length > 0;
 
     if (existing) {
-      // Revive a previously soft-deleted item (e.g. Undo delete)
+      // Revive a previously soft-deleted item (e.g. Undo delete), preserving dish_recipes unless explicitly replaced
       tx.update(menuItems)
         .set({
           sectionId: section.id,
@@ -431,7 +431,9 @@ export function createMenuItem(
         })
         .where(eq(menuItems.id, id))
         .run();
-      tx.delete(dishRecipes).where(eq(dishRecipes.menuItemId, id)).run();
+      if (opts.input.recipes !== undefined) {
+        tx.delete(dishRecipes).where(eq(dishRecipes.menuItemId, id)).run();
+      }
     } else {
       const minSort = tx
         .select({ min: sql<number>`COALESCE(MIN(${menuItems.sortOrder}), 1)` })
@@ -462,17 +464,18 @@ export function createMenuItem(
         .run();
     }
 
-    const recipes = opts.input.recipes ?? [];
-    for (const r of recipes) {
-      tx.insert(dishRecipes)
-        .values({
-          id: newId(),
-          menuItemId: id,
-          variantId: r.variantId ?? null,
-          stockSku: r.stockSku,
-          qtyBasePerUnit: r.qtyBasePerUnit,
-        })
-        .run();
+    if (opts.input.recipes !== undefined) {
+      for (const r of opts.input.recipes) {
+        tx.insert(dishRecipes)
+          .values({
+            id: newId(),
+            menuItemId: id,
+            variantId: r.variantId ?? null,
+            stockSku: r.stockSku,
+            qtyBasePerUnit: r.qtyBasePerUnit,
+          })
+          .run();
+      }
     }
 
     writeAuditLog(tx, {

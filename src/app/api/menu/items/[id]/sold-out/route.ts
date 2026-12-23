@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { soldOutBodySchema } from "@/lib/validators/menu";
 import { requireAuth, requirePerm } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { ApiError, ok, withHandler } from "@/server/http";
 import { setMenuItemSoldOut } from "@/server/services/menu";
 
@@ -30,6 +31,11 @@ export const PATCH = withHandler(
       actorId: auth.member.id,
       id,
       soldOut,
+    });
+    publishPosEvent(auth.branchId, "menu.updated", {
+      action: "item_sold_out",
+      itemId: data.id,
+      soldOut: data.soldOut,
     });
     return ok(data);
   },

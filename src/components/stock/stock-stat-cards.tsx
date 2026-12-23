@@ -36,7 +36,15 @@ const soon = (exp: number | undefined) => exp !== undefined && exp > 0 && exp <=
  * Total stock, out of stock, low stock and expiring soon, as photo cards on the Dashboard card frame.
  * Shows live snapshot counts and shares only (no synthetic day-over-day deltas).
  */
-export function StockStatCards({ stock, className }: { stock: LiveStockItem[]; className?: string }) {
+export function StockStatCards({
+  stock,
+  lowStockPct = 20,
+  className,
+}: {
+  stock: LiveStockItem[];
+  lowStockPct?: number;
+  className?: string;
+}) {
   const n = stock.length;
   const value = stock.reduce((t, s) => t + s.value, 0);
   const counts = {
@@ -68,7 +76,7 @@ export function StockStatCards({ stock, className }: { stock: LiveStockItem[]; c
       label: "Low Stock",
       value: counts.low,
       meta: n ? `${pct(counts.low, n).toFixed(0)}% of stock` : "No items",
-      hint: `${counts.low} of ${n} items are below half of par`,
+      hint: `${counts.low} of ${n} items are at or below min level or ${lowStockPct}% of par`,
       tone: "amber",
       icon: TriangleAlert,
       photo: "/images/stock/low.webp",

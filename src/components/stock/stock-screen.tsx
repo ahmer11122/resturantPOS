@@ -220,9 +220,9 @@ function StockBody() {
     }
   };
 
-  const createItem = (n: NewStockItem) => {
-    void stockApi
-      .createItem({
+  const createItem = async (n: NewStockItem) => {
+    try {
+      const createdItem = await stockApi.createItem({
         name: n.name,
         category: n.category,
         unit: n.unit,
@@ -234,42 +234,40 @@ function StockBody() {
         minLevel: n.min,
         maxLevel: n.max,
         reorderQty: n.reorder,
-        shelfDays: n.shelfDays,
+        shelfDays: n.track ? n.shelfDays : 0,
         perishable: n.track,
         track: true,
-      })
-      .then((createdItem) => {
-        pin(createdItem.id);
-        toast.success(`${createdItem.name} added to stock`, {
-          description: `${createdItem.sku} · ${fmtQty(createdItem.onHand, createdItem.unit)} in ${createdItem.location}.`,
-        });
-      })
-      .catch((err) => {
-        toast.error(err instanceof ApiClientError ? err.message : "Could not add stock item");
       });
+      pin(createdItem.id);
+      toast.success(`${createdItem.name} added to stock`, {
+        description: `${createdItem.sku} · ${fmtQty(createdItem.onHand, createdItem.unit)} in ${createdItem.location}.`,
+      });
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not add stock item");
+      throw err;
+    }
   };
 
-  const addStock = (id: string, qty: number, note?: string) => {
-    void stockApi
-      .adjustItem(id, {
+  const addStock = async (id: string, qty: number, note?: string) => {
+    try {
+      const res = await stockApi.adjustItem(id, {
         kind: "purchase",
         qty,
         reason: note || "Manual stock receipt",
-      })
-      .then((res) => {
-        pin(res.item.id);
-        toast.success(`${fmtQty(qty, res.item.unit)} of ${res.item.name} received`, {
-          description: `Now ${fmtQty(res.item.onHand, res.item.unit)} on hand.`,
-        });
-      })
-      .catch((err) => {
-        toast.error(err instanceof ApiClientError ? err.message : "Could not receive stock");
       });
+      pin(res.item.id);
+      toast.success(`${fmtQty(qty, res.item.unit)} of ${res.item.name} received`, {
+        description: `Now ${fmtQty(res.item.onHand, res.item.unit)} on hand.`,
+      });
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not receive stock");
+      throw err;
+    }
   };
 
-  const saveEdit = (id: string, e: ItemEdit) => {
-    void stockApi
-      .updateItem(id, {
+  const saveEdit = async (id: string, e: ItemEdit) => {
+    try {
+      const updated = await stockApi.updateItem(id, {
         name: e.name,
         unit: e.unit,
         category: e.category,
@@ -277,15 +275,18 @@ function StockBody() {
         supplierId: e.supplierId || null,
         unitCost: Math.round(e.cost),
         parLevel: e.par,
-        shelfDays: e.shelfDays,
+        minLevel: e.min,
+        reorderQty: e.reorder,
+        perishable: e.perishable,
+        track: true,
+        shelfDays: e.track ? e.shelfDays : 0,
         expiresInDays: e.track ? e.shelfDays : null,
-      })
-      .then((updated) => {
-        toast.success(`${updated.name} updated`, { description: "Changes saved to SQLite." });
-      })
-      .catch((err) => {
-        toast.error(err instanceof ApiClientError ? err.message : "Could not update stock item");
       });
+      toast.success(`${updated.name} updated`, { description: "Changes saved to SQLite." });
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not update stock item");
+      throw err;
+    }
   };
 
   const removeItem = (s: LiveStockItem) => {
@@ -459,7 +460,7 @@ function StockBody() {
         </div>
 
         {/* summary cards */}
-        <StockStatCards stock={stock} className="mt-4" />
+        <StockStatCards stock={stock} lowStockPct={stockApi.lowStockPct} className="mt-4" />
 
         {/* search and filters */}
         <div className="mt-6 flex flex-wrap items-center gap-2.5">
@@ -642,6 +643,7 @@ function StockBody() {
         <AddStockDialog
           stock={stock}
           receiveId={receiveId}
+          lowStockPct={stockApi.lowStockPct}
           onClose={() => setAdding(false)}
           onReceive={addStock}
           onCreate={createItem}
@@ -672,6 +674,8 @@ function StockBody() {
           item={editing}
           onClose={() => setEditing(null)}
           onSave={saveEdit}
+          customCats={customCats}
+          onAddCategory={(c) => setCustomCats((p) => [...p, c])}
           customUnits={customUnits}
           onAddUnit={(u) => setCustomUnits((p) => [...p, u])}
           customLocs={customLocs}
