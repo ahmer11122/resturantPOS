@@ -328,9 +328,15 @@ export function VendorDues() {
     try {
       const saved = await payBill(b.id, "bank");
       if (!saved) return;
-      toast.success(`${b.what} marked paid`, {
-        description: `${rs(b.amount)} recorded via ${PAY.bank.name}.`,
-      });
+      if (saved.status === "pending") {
+        toast.success(`${b.what} submitted for approval`, {
+          description: `${rs(b.amount)} · pending manager approval before payment.`,
+        });
+      } else {
+        toast.success(`${b.what} marked paid`, {
+          description: `${rs(b.amount)} recorded via ${PAY.bank.name}.`,
+        });
+      }
     } catch (err) {
       toast.error("Could not mark bill paid", {
         description: expenseErrorMessage(err, "Please try again."),
