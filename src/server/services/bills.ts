@@ -24,6 +24,7 @@ import {
 } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
+import { reverseLoyaltyForRefundTx } from "./customers";
 import {
   insertStationTickets,
   toOrderDto,
@@ -582,6 +583,13 @@ export function refundBillTx(
     }
   }
 
+  const loyaltyReversal = reverseLoyaltyForRefundTx(tx, {
+    auth,
+    orderId: billId,
+    refundAmount: input.amount,
+    orderTotal: order.total,
+  });
+
   writeAuditLog(tx, {
     branchId: auth.branchId,
     actorId: auth.member.id,
@@ -597,6 +605,7 @@ export function refundBillTx(
       shiftId: shift.id,
       originalPaymentId: originalPayment?.id ?? null,
       method: refundMethod,
+      loyaltyPointsReversed: loyaltyReversal.pointsReversed,
     },
   });
 

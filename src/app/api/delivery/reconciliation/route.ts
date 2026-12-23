@@ -1,7 +1,9 @@
+import { and, eq, gte } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { settleRiderCodSchema } from "@/lib/validators/delivery";
 import { requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { auditLogs } from "@/server/db/schema";
 import { publishPosEvent } from "@/server/events/bus";
 import { ApiError, hashPayload, ok, parseJson, withHandler, withIdempotency } from "@/server/http";
 import { getRiderCodSummary, settleRiderCodTx } from "@/server/services/delivery";
@@ -36,6 +38,7 @@ export const POST = withHandler(async (req: NextRequest) => {
 
   const input = await parseJson(req, settleRiderCodSchema);
   const key = req.headers.get("idempotency-key") ?? "";
+  const startedAt = Date.now();
 
   const result = withIdempotency(
     db,
@@ -68,6 +71,30 @@ export const POST = withHandler(async (req: NextRequest) => {
       action: "rider.cod.settled",
       settlementId: result.body.settlement.id,
     });
+    const auto86Rows = db
+      .select({ entityId: auditLogs.entityId })
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.branchId, auth.branchId),
+          eq(auditLogs.kind, "menu_auto_86"),
+          gte(auditLogs.createdAt, startedAt),
+        ),
+      )
+      .all();
+    const auto86MenuItemIds = [
+      ...new Set(auto86Rows.map((r) => r.entityId).filter((id): id is string => Boolean(id))),
+    ];
+    if (auto86MenuItemIds.length > 0) {
+      publishPosEvent(auth.branchId, "menu.updated", {
+        reason: "auto_86",
+        menuItemIds: auto86MenuItemIds,
+      });
+      publishPosEvent(auth.branchId, "notification.created", {
+        kind: "menu_auto_86",
+        menuItemIds: auto86MenuItemIds,
+      });
+    }
   }
 
   return ok(result.body, {

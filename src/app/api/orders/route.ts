@@ -70,6 +70,17 @@ export const POST = withHandler(async (req: NextRequest) => {
         tableNo: body.order.tableNo,
       });
     }
+
+    if (body.auto86MenuItemIds?.length) {
+      publishPosEvent(auth.branchId, "menu.updated", {
+        reason: "auto_86",
+        menuItemIds: body.auto86MenuItemIds,
+      });
+      publishPosEvent(auth.branchId, "notification.created", {
+        kind: "menu_auto_86",
+        menuItemIds: body.auto86MenuItemIds,
+      });
+    }
   }
 
   return ok(body, {

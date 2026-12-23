@@ -43,9 +43,12 @@ interface ServerTicketDto {
     station: Station;
     detail?: string;
     note?: string;
+    done?: boolean;
   }>;
   startedAt: number;
+  preparingAt?: number | null;
   readyAt: number | null;
+  handedAt?: number | null;
   servedAt: number | null;
   claimedById?: string | null;
   claimedByName?: string | null;
@@ -56,6 +59,8 @@ interface ServerKitchenBoardDto {
   tickets: ServerTicketDto[];
   served: ServerTicketDto[];
   allDayCounts: AllDayCount[];
+  avgPrepSec?: number | null;
+  completedPrepCount?: number;
   lockedStation: Station | null;
   role: string;
   serverNow: number;
@@ -132,7 +137,11 @@ interface KitchenState {
   allDayCounts: AllDayCount[];
   lockedStation: Station | null;
   lastBumped: LastBumpedTicket | null;
+  /** Numeric fallback (0 when fewer than 3 completed kot tickets) kept for legacy overview consumers */
   avgPrepSec: number;
+  /** Real avg prep time in seconds from completed kot tickets (excluding void_kot), or null when < 3 samples */
+  realAvgPrepSec: number | null;
+  completedPrepCount: number;
   /** id + tick of the most recent arrival, for chimes and highlights */
   lastArrival: { id: string; at: number } | null;
   now: number;
@@ -143,6 +152,7 @@ interface KitchenState {
   isError: boolean;
   refetch: () => void;
   advance: (id: string) => void;
+  toggleItem: (id: string, itemIndex: number) => void;
   recall: (id: string) => void;
   undoBump: (id?: string) => Promise<boolean>;
   claimTicket: (id: string, release?: boolean) => Promise<boolean>;
@@ -251,7 +261,8 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
             : "new";
 
       const startedTick = toTick(row.startedAt);
-      let cookTick = cookStartByServerId[row.id];
+      const serverCookTick = row.preparingAt != null ? toTick(row.preparingAt) : undefined;
+      let cookTick = serverCookTick ?? cookStartByServerId[row.id];
       if (uiStatus !== "new" && cookTick === undefined) {
         cookTick = startedTick;
       }
@@ -272,7 +283,7 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
           station: i.station,
           detail: i.detail,
           note: i.note,
-          done: uiStatus === "ready",
+          done: Boolean(i.done),
         })),
         status: uiStatus,
         handed: row.serviceType === "dine-in" ? isHanded : undefined,
@@ -321,6 +332,8 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
       active,
       served: servedItems,
       allDayCounts: data.allDayCounts,
+      avgPrepSec: data.avgPrepSec ?? null,
+      completedPrepCount: data.completedPrepCount ?? 0,
       lockedStation: data.lockedStation,
     };
   }, [boardQuery.data, clockState.mountMs, cookStartByServerId]);
@@ -692,9 +705,109 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     [activeList, advance, mutateServerStatus],
   );
 
+  const toggleItem = useCallback(
+    (id: string, itemIndex: number) => {
+      const t = activeList.find((x) => x.id === id || x.serverId === id);
+      if (!t || t.kind === "void_kot" || itemIndex < 0 || itemIndex >= t.items.length) return;
+
+      if (t.serverId) {
+        const sid = t.serverId;
+        const queryKey = ["kitchen", "tickets", session?.branchId ?? "default"] as const;
+        const previous = queryClient.getQueryData<ServerKitchenBoardDto>(queryKey);
+        if (previous) {
+          queryClient.setQueryData<ServerKitchenBoardDto>(queryKey, {
+            ...previous,
+            tickets: previous.tickets.map((row) => {
+              if (row.id !== sid) return row;
+              const nextItems = row.items.map((item, idx) =>
+                idx === itemIndex ? { ...item, done: !item.done } : item,
+              );
+              const allDone = nextItems.length > 0 && nextItems.every((item) => item.done === true);
+              const autoReady = allDone && (row.status === "new" || row.status === "preparing");
+              return {
+                ...row,
+                items: nextItems,
+                status: autoReady ? "ready" : row.status,
+                readyAt: autoReady ? (row.readyAt ?? Date.now()) : row.readyAt,
+              };
+            }),
+          });
+        }
+
+        const wasReady = t.status === "ready";
+        void apiPatch<{ ticket: ServerTicketDto }>(
+          `/api/kitchen/tickets/${encodeURIComponent(sid)}`,
+          { toggleItemIndex: itemIndex },
+        )
+          .then((res) => {
+            invalidateKitchen();
+            if (!wasReady && res.ticket.status === "ready") {
+              const label = res.ticket.ticketNo;
+              setLastBumped({
+                id: t.id,
+                serverId: sid,
+                ticketNo: label,
+                bumpedAtMs: Date.now(),
+              });
+              if (settings.bumpTellsWaiter) {
+                toast.success(`${label} is ready`, {
+                  description: `${t.type === "dine-in" ? "Waiter told to pick up for" : "Counter told:"} ${t.source}`,
+                  action: {
+                    label: "Undo",
+                    onClick: () => {
+                      void undoBump(sid);
+                    },
+                  },
+                });
+              }
+            }
+          })
+          .catch((err) => {
+            if (previous) {
+              queryClient.setQueryData(queryKey, previous);
+            }
+            toast.error(
+              err instanceof ApiClientError ? err.message : "Could not update item status",
+            );
+            invalidateKitchen();
+          });
+        return;
+      }
+
+      const now = secsRef.current;
+      let autoReadied = false;
+      setLocalList((l) =>
+        l.map((x) => {
+          if (x.id !== t.id) return x;
+          const nextItems = x.items.map((item, idx) =>
+            idx === itemIndex ? { ...item, done: !item.done } : item,
+          );
+          const allDone = nextItems.length > 0 && nextItems.every((item) => item.done === true);
+          const autoReady = allDone && x.status !== "ready";
+          if (autoReady) autoReadied = true;
+          return {
+            ...x,
+            items: nextItems,
+            status: autoReady ? "ready" : x.status,
+            cookStartedAt: autoReady ? (x.cookStartedAt ?? now) : x.cookStartedAt,
+            readyAt: autoReady ? (x.readyAt ?? now) : x.readyAt,
+          };
+        }),
+      );
+      if (autoReadied && settings.bumpTellsWaiter) {
+        toast.success(`${t.id} is ready`, {
+          description: `${t.type === "dine-in" ? "Waiter told to pick up for" : "Counter told:"} ${t.source}`,
+        });
+      }
+    },
+    [activeList, invalidateKitchen, queryClient, session?.branchId, settings.bumpTellsWaiter, undoBump],
+  );
+
   const recall = useCallback(
     (id: string) => {
-      const t = served.find((x) => x.id === id || x.serverId === id);
+      const t =
+        served.find((x) => x.id === id || x.serverId === id) ??
+        activeList.find((x) => x.handed === true && (x.id === id || x.serverId === id));
       if (!t) return;
       if (t.serverId) {
         void apiPatch(`/api/kitchen/tickets/${encodeURIComponent(t.serverId)}`, {
@@ -710,20 +823,24 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
           });
         return;
       }
-      const ticket: StoredTicket = {
-        id: t.id,
-        source: t.source,
-        type: t.type,
-        items: t.items,
-        status: "ready",
-        startedAt: t.startedAt,
-        cookStartedAt: t.cookStartedAt,
-        readyAt: t.readyAt,
-      };
-      setLocalServed((s) => s.filter((x) => x.id !== t.id));
-      setLocalList((l) => (l.some((x) => x.id === t.id) ? l : [...l, ticket]));
+      if ("servedAt" in t) {
+        const ticket: StoredTicket = {
+          id: t.id,
+          source: t.source,
+          type: t.type,
+          items: t.items,
+          status: "ready",
+          startedAt: t.startedAt,
+          cookStartedAt: t.cookStartedAt,
+          readyAt: t.readyAt,
+        };
+        setLocalServed((s) => s.filter((x) => x.id !== t.id));
+        setLocalList((l) => (l.some((x) => x.id === t.id) ? l : [...l, ticket]));
+      } else {
+        setLocalList((l) => l.map((x) => (x.id === t.id ? { ...x, handed: false, status: "ready" } : x)));
+      }
     },
-    [served, invalidateKitchen],
+    [served, activeList, invalidateKitchen],
   );
 
   const tickets = useMemo(() => {
@@ -743,7 +860,7 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
           index,
         };
       })
-      .sort((a, b) => b.startedAt - a.startedAt || b.index - a.index);
+      .sort((a, b) => a.startedAt - b.startedAt || a.index - b.index);
   }, [activeList, secs, fromArrival, lateSec]);
 
   const allDayCounts = useMemo<AllDayCount[]>(() => {
@@ -761,10 +878,17 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     return [...totals.values()].sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name));
   }, [serverMapped, activeList]);
 
-  const prepTimes = served.map((s) => s.prepSec).filter((s) => s > 0);
-  const avgPrepSec = prepTimes.length
-    ? Math.round(prepTimes.reduce((a, b) => a + b, 0) / prepTimes.length)
-    : 0;
+  const localPrepTimes = served
+    .filter((s) => s.kind !== "void_kot")
+    .map((s) => s.prepSec)
+    .filter((s) => s > 0);
+  const completedPrepCount = serverMapped ? serverMapped.completedPrepCount : localPrepTimes.length;
+  const realAvgPrepSec = serverMapped
+    ? serverMapped.avgPrepSec
+    : localPrepTimes.length >= 3
+      ? Math.round(localPrepTimes.reduce((a, b) => a + b, 0) / localPrepTimes.length)
+      : null;
+  const avgPrepSec = realAvgPrepSec ?? 0;
 
   const value: KitchenState = {
     tickets,
@@ -774,6 +898,8 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     lockedStation: serverMapped?.lockedStation ?? null,
     lastBumped,
     avgPrepSec,
+    realAvgPrepSec,
+    completedPrepCount,
     lastArrival,
     now: secs,
     lateSec,
@@ -784,6 +910,7 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
       void boardQuery.refetch();
     },
     advance,
+    toggleItem,
     recall,
     undoBump,
     claimTicket,

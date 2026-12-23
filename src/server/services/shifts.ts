@@ -15,6 +15,7 @@ import {
   orderPayments,
   orderRefunds,
   orders,
+  reservations,
   settings,
   shifts,
   staffMembers,
@@ -95,6 +96,7 @@ export interface ShiftReportDto {
   refundCount: number;
   creditCollectionsByMethod: Record<"Cash" | "Card" | "JazzCash" | "Easypaisa" | "Bank", MethodTotals>;
   totalCreditCollections: number;
+  cashDeposits: number;
   drawerMoves: {
     cashIn: number;
     cashOut: number;
@@ -314,10 +316,29 @@ export function buildShiftReport(tx: PosDbOrTx, branchId: string, shiftId: strin
     .where(and(...voidFilters))
     .all().length;
 
+  const depositRows = tx
+    .select({
+      depositAmount: reservations.depositAmount,
+    })
+    .from(reservations)
+    .where(
+      and(
+        eq(reservations.branchId, branchId),
+        eq(reservations.depositShiftId, shiftId),
+        eq(reservations.depositPaid, 1),
+        eq(reservations.depositMethod, "Cash"),
+        isNull(reservations.depositRefundedAt),
+      ),
+    )
+    .all();
+
+  const cashDeposits = depositRows.reduce((sum, r) => sum + r.depositAmount, 0);
+
   const expectedCash =
     shift.openingFloat +
     paymentsByMethod.Cash.total +
     creditCollectionsByMethod.Cash.total +
+    cashDeposits +
     cashIn -
     cashOut -
     refundsByMethod.Cash.total;
@@ -365,6 +386,7 @@ export function buildShiftReport(tx: PosDbOrTx, branchId: string, shiftId: strin
     refundCount: refundRows.length,
     creditCollectionsByMethod,
     totalCreditCollections,
+    cashDeposits,
     drawerMoves: {
       cashIn,
       cashOut,

@@ -233,7 +233,7 @@ function Section({ title, count, hint, children }: { title: string; count: numbe
 
 export function WaiterScreen() {
   const queryClient = useQueryClient();
-  const { tickets, served, advance, claimTicket, undoBump, now, avgPrepSec } = useKitchen();
+  const { tickets, served, advance, claimTicket, undoBump, now, realAvgPrepSec } = useKitchen();
   const { tables, areas } = useTables();
   const { members } = useStaff();
   const session = useSession();
@@ -520,24 +520,43 @@ export function WaiterScreen() {
           </div>
 
           <div className="space-y-8">
-            <Section title="Cooking now" count={cooking.length} hint={avgPrepSec > 0 ? `About ${minutes(avgPrepSec)} min a ticket` : undefined}>
+            <Section
+              title="Cooking now"
+              count={cooking.length}
+              hint={realAvgPrepSec !== null ? `About ${minutes(realAvgPrepSec)} min a ticket` : "Not enough data"}
+            >
               <div className="divide-y rounded-2xl border bg-card">
                 {cooking.length ? (
                   cooking.map((t) => {
                     const done = t.items.filter((i) => i.done).length;
-                    const left = avgPrepSec > 0 ? Math.max(0, avgPrepSec - t.cookSec) : 0;
+                    const left = realAvgPrepSec !== null ? Math.max(0, realAvgPrepSec - t.cookSec) : null;
+                    const progress = done / Math.max(1, t.items.length);
                     return (
                       <div key={t.id} className="px-4 py-3.5">
                         <div className="flex items-baseline justify-between gap-3">
                           <p className="text-[16px] font-semibold">{tableOf(t.source)}</p>
                           <p className={cn("text-[13px] tabular-nums", t.late ? "font-medium text-destructive" : "text-muted-foreground")}>
-                            {t.status === "new" ? "Waiting for the cook" : t.late ? `Running late · ${minutes(t.timerSec)} min` : left > 0 ? `About ${minutes(left)} min left` : "Cooking"}
+                            {t.status === "new"
+                              ? "Waiting for the cook"
+                              : t.late
+                                ? `Running late · ${minutes(t.timerSec)} min`
+                                : left !== null
+                                  ? left > 0
+                                    ? `About ${minutes(left)} min left`
+                                    : "Nearly ready"
+                                  : "Cooking"}
                           </p>
                         </div>
                         <p className="mt-0.5 truncate text-[13px] text-muted-foreground">{t.items.map((i) => `${i.qty}× ${i.name}`).join(", ")}</p>
                         <div className="mt-2 flex items-center gap-2.5">
                           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                            <div className={cn("h-full rounded-full", t.late ? "bg-destructive" : "bg-foreground/70")} style={{ width: `${(done / Math.max(1, t.items.length)) * 100}%` }} />
+                            <div
+                              className={cn(
+                                "h-full w-full origin-left rounded-full transition-transform duration-200 ease-[var(--ease-out)]",
+                                t.late ? "bg-destructive" : "bg-foreground/70",
+                              )}
+                              style={{ transform: `scaleX(${progress})` }}
+                            />
                           </div>
                           <span className="text-[12px] text-muted-foreground tabular-nums">
                             {done} of {t.items.length} done

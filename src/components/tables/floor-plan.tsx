@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useReducedMotion } from "motion/react";
-import { Clock3, Maximize2, Minus, Plus, Receipt, Sparkles, UsersRound } from "lucide-react";
+import { Clock3, Link2, Maximize2, Minus, Plus, Receipt, Sparkles, UsersRound } from "lucide-react";
 import type { LiveTable } from "./tables-store";
 import { FLOOR_H, FLOOR_W, type TableStatus } from "@/lib/pos-data";
 import { compact, rs } from "@/lib/format";
@@ -294,6 +294,21 @@ export function FloorPlan({
   const layout = useMemo(() => resolveDisplayLayout(tables), [tables]);
   const canvasH = layout.canvasH;
   const displayedPos = (t: LiveTable) => layout.positions.get(t.no) ?? { cx: t.cx, cy: t.cy };
+  const { tableNoById, childNosByParentId } = useMemo(() => {
+    const byId = new Map<string, string>();
+    const children = new Map<string, string[]>();
+    for (const tb of tables) {
+      if (tb.id) byId.set(tb.id, tb.no);
+    }
+    for (const tb of tables) {
+      if (tb.mergedIntoTableId) {
+        const list = children.get(tb.mergedIntoTableId) ?? [];
+        list.push(tb.no);
+        children.set(tb.mergedIntoTableId, list);
+      }
+    }
+    return { tableNoById: byId, childNosByParentId: children };
+  }, [tables]);
 
   const autoScale =
     containerW <= 0
@@ -566,8 +581,16 @@ export function FloorPlan({
               const liveRes = t.status === "reserved" ? (reservationFor?.(t) ?? t.reservation) : undefined;
               const overTurn = t.status === "occupied" && turnTarget !== undefined && t.mins > turnTarget;
               const showOverlapWarning = dragging && Boolean(dragMetrics?.overlaps);
+              const mergedParentNo = t.mergedIntoTableId ? tableNoById.get(t.mergedIntoTableId) : undefined;
+              const isMergedChild = Boolean(t.mergedIntoTableId);
+              const mergedChildNos = t.id ? (childNosByParentId.get(t.id) ?? []) : [];
 
               const ariaParts = [tableName(t.no), `${t.seats} seats`, s.label];
+              if (isMergedChild) {
+                ariaParts.push(mergedParentNo ? `merged into ${tableName(mergedParentNo)}` : "merged table");
+              } else if (mergedChildNos.length > 0) {
+                ariaParts.push(`merged with ${mergedChildNos.map(tableName).join(", ")}`);
+              }
               if (t.status === "occupied") {
                 ariaParts.push(`${seated} guests`, `${fmtDuration(t.mins, "full")} seated`);
                 if (overTurn) ariaParts.push(`over ${turnTarget} minute target`);
@@ -673,6 +696,15 @@ export function FloorPlan({
                   </span>
 
                   {/* Floating corner badges rendered as sibling so overflow-hidden never clips them */}
+                  {!editing && (isMergedChild || mergedChildNos.length > 0) && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -top-2.5 -left-2.5 z-10 inline-flex items-center gap-1 rounded-full border border-[#ea580c]/30 bg-[#fff7ed] px-1.5 py-0.5 text-[10px] leading-none font-semibold text-[#9a3412] shadow-sm dark:border-[#fdba74]/30 dark:bg-[#431407] dark:text-[#fdba74]"
+                    >
+                      <Link2 className="size-2.5 shrink-0" strokeWidth={2.2} />
+                      {isMergedChild ? (mergedParentNo ?? "Merged") : `+${mergedChildNos.length}`}
+                    </span>
+                  )}
                   {!editing && overTurn && (
                     <span
                       aria-hidden="true"

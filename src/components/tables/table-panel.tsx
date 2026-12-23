@@ -5,8 +5,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
-import { ArrowRightLeft, CalendarClock, Check, Clock3, Minus, Plus, Receipt, ShoppingBag, Sparkles, UserRound, Users, X } from "lucide-react";
-import { apiGet, apiPatch, ApiClientError } from "@/lib/api-client";
+import { ArrowRightLeft, CalendarClock, Check, Clock3, Link2, Minus, Plus, Receipt, ShoppingBag, Sparkles, Unlink2, UserRound, Users, X } from "lucide-react";
+import { apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import { useSession } from "@/lib/session";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -205,11 +205,29 @@ export function TablePanel({
     serverOptions.find((sv) => (sv.id ?? sv.name) === serverKey) ?? serverOptions[0];
 
   const [moveTo, setMoveTo] = useState<string>("");
+  const [mergeTo, setMergeTo] = useState<string>("");
+  const [merging, setMerging] = useState(false);
+  const [unmerging, setUnmerging] = useState(false);
   const [resv, setResv] = useState({ name: "", at: "20:30", guests: Math.min(t.seats, 2) });
   const [reserving, setReserving] = useState(false);
   const [resvTried, setResvTried] = useState(false);
 
   const free = tablesApi.tables.filter((x) => x.status === "available" && x.no !== t.no && x.seats >= (t.guests ?? 1));
+  const mergedParent = t.mergedIntoTableId
+    ? tablesApi.tables.find((x) => x.id === t.mergedIntoTableId)
+    : undefined;
+  const mergedChildren = t.id
+    ? tablesApi.tables.filter((x) => x.mergedIntoTableId === t.id)
+    : [];
+  const mergeCandidates = tablesApi.tables.filter(
+    (x) =>
+      x.no !== t.no &&
+      x.id !== t.id &&
+      !x.mergedIntoTableId &&
+      !x.hasActiveOrder &&
+      x.status === "available",
+  );
+  const isMerged = Boolean(mergedParent || mergedChildren.length > 0);
   const partyPicks = [
     ...[2, 4, 6, 8].filter((n) => n < t.seats).map((n) => ({ value: n, label: String(n) })),
     ...(t.seats >= 2 ? [{ value: t.seats, label: `Full (${t.seats})` }] : []),
@@ -245,6 +263,64 @@ export function TablePanel({
       void queryClient.invalidateQueries({ queryKey: ["tables"] });
     } finally {
       setClearing(false);
+    }
+  };
+
+  const handleMerge = async () => {
+    if (!mergeTo || merging) return;
+    if (!session || session.locked) {
+      toast.error("Sign in to merge tables");
+      return;
+    }
+    const candidate = mergeCandidates.find((x) => (x.id ?? x.no) === mergeTo);
+    setMerging(true);
+    try {
+      const primaryId = serverTable?.id ?? t.id ?? t.no;
+      await apiPost(`/api/tables/${encodeURIComponent(primaryId)}/merge`, {
+        secondaryTableIds: [mergeTo],
+      });
+      await queryClient.invalidateQueries({ queryKey: ["tables"] });
+      setMergeTo("");
+      toast.success(
+        candidate
+          ? `Merged ${tableName(candidate.no)} into ${tableName(t.no)}`
+          : `Merged table into ${tableName(t.no)}`,
+      );
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : "Could not merge tables";
+      toast.error(msg);
+      void queryClient.invalidateQueries({ queryKey: ["tables"] });
+    } finally {
+      setMerging(false);
+    }
+  };
+
+  const handleUnmerge = async () => {
+    if (unmerging) return;
+    if (!session || session.locked) {
+      toast.error("Sign in to unmerge tables");
+      return;
+    }
+    setUnmerging(true);
+    try {
+      const targetId = serverTable?.id ?? t.id ?? t.no;
+      const res = await apiPost<{
+        primaryTableNo: string;
+        releasedTables: Array<{ id: string; tableNo: string }>;
+      }>(`/api/tables/${encodeURIComponent(targetId)}/unmerge`, {});
+      await queryClient.invalidateQueries({ queryKey: ["tables"] });
+      const count = res.releasedTables.length;
+      toast.success(
+        count > 0
+          ? `Unmerged ${res.releasedTables.map((r) => tableName(r.tableNo)).join(", ")}`
+          : `${tableName(t.no)} is no longer merged`,
+      );
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.message : "Could not unmerge tables";
+      toast.error(msg);
+      void queryClient.invalidateQueries({ queryKey: ["tables"] });
+    } finally {
+      setUnmerging(false);
     }
   };
 
@@ -488,6 +564,76 @@ export function TablePanel({
             </div>
           </div>
         )}
+
+        {(isMerged || (cfg.mergeTables && !mergedParent && t.status !== "cleaning")) && (
+          <div className="space-y-2.5 rounded-2xl border bg-muted/30 p-3.5">
+            {isMerged && (
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="flex items-center gap-1.5 text-sm font-medium">
+                    <Link2 className="size-4 shrink-0 text-[#c2410c] dark:text-[#fdba74]" aria-hidden="true" />
+                    {mergedParent
+                      ? `Merged into ${tableName(mergedParent.no)}`
+                      : `Merged with ${mergedChildren.map((c) => tableName(c.no)).join(", ")}`}
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {mergedParent
+                      ? "Release to return this table to Available."
+                      : "Release to free the joined table(s)."}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={unmerging}
+                  onClick={() => void handleUnmerge()}
+                  className={cn("h-11 shrink-0 rounded-xl px-3.5", SECONDARY)}
+                >
+                  <Unlink2 className="size-4" />
+                  {unmerging ? "Unmerging…" : "Unmerge"}
+                </Button>
+              </div>
+            )}
+
+            {cfg.mergeTables && !mergedParent && t.status !== "cleaning" && (
+              <div className="space-y-2">
+                <p className="text-sm font-medium">Merge another table</p>
+                <div className="grid grid-cols-[1fr_auto] gap-2">
+                  <Select value={mergeTo} onValueChange={setMergeTo}>
+                    <SelectTrigger className="h-11! w-full rounded-xl" aria-label="Merge table">
+                      <SelectValue
+                        placeholder={
+                          mergeCandidates.length ? "Choose an available table" : "No free tables to merge"
+                        }
+                      />
+                    </SelectTrigger>
+                    <SelectContent className="rounded-xl">
+                      {mergeCandidates.map((x) => {
+                        const val = x.id ?? x.no;
+                        const destFloor = floorName(x.area);
+                        return (
+                          <SelectItem key={val} value={val}>
+                            {tableName(x.no)} · {x.seats} seats{destFloor ? ` · ${destFloor}` : ""}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!mergeTo || merging}
+                    onClick={() => void handleMerge()}
+                    className={cn("h-11 rounded-xl px-3.5", SECONDARY)}
+                  >
+                    <Link2 className="size-4" />
+                    {merging ? "Merging…" : "Merge"}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* actions */}
@@ -653,10 +799,24 @@ export function TablePanel({
             {area} · {t.seats} seats
           </p>
           <h2 className="text-2xl font-semibold tracking-tight">{tableName(t.no)}</h2>
-          <span className={cn("mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium", s.chip)}>
-            <span className={cn("size-1.5 rounded-full", s.dot)} aria-hidden="true" />
-            {s.label}
-          </span>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium", s.chip)}>
+              <span className={cn("size-1.5 rounded-full", s.dot)} aria-hidden="true" />
+              {s.label}
+            </span>
+            {mergedParent && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#ffedd5] px-2.5 py-0.5 text-xs font-medium text-[#9a3412] dark:bg-[#ea580c]/20 dark:text-[#fdba74]">
+                <Link2 className="size-3" aria-hidden="true" />
+                Merged into {tableName(mergedParent.no)}
+              </span>
+            )}
+            {!mergedParent && mergedChildren.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#ffedd5] px-2.5 py-0.5 text-xs font-medium text-[#9a3412] dark:bg-[#ea580c]/20 dark:text-[#fdba74]">
+                <Link2 className="size-3" aria-hidden="true" />
+                +{mergedChildren.length} merged
+              </span>
+            )}
+          </div>
         </div>
         {onClose && (
           <Button variant="ghost" size="icon" className={cn("size-11 lg:size-10", SECONDARY)} onClick={onClose} aria-label="Close table details">

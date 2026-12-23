@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Clock3, Minus, Pencil, Trash2, UserRound } from "lucide-react";
+import { Check, Clock3, Link2, Minus, Pencil, Trash2, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { rs } from "@/lib/format";
@@ -103,6 +103,18 @@ export function TablesList({
   }
 
   const sorted = [...tables].sort((a, b) => a.no.localeCompare(b.no, undefined, { numeric: true, sensitivity: "base" }));
+  const tableNoById = new Map<string, string>();
+  const childNosByParentId = new Map<string, string[]>();
+  for (const tb of tables) {
+    if (tb.id) tableNoById.set(tb.id, tb.no);
+  }
+  for (const tb of tables) {
+    if (tb.mergedIntoTableId) {
+      const list = childNosByParentId.get(tb.mergedIntoTableId) ?? [];
+      list.push(tb.no);
+      childNosByParentId.set(tb.mergedIntoTableId, list);
+    }
+  }
   const count = sorted.filter((t) => picked.has(t.no)).length;
   const all = count === sorted.length;
   const head: "on" | "off" | "some" = all ? "on" : count ? "some" : "off";
@@ -173,6 +185,11 @@ export function TablesList({
             const isSeated = t.status === "occupied" || t.status === "billing";
             const overTurn = isSeated && (t.mins ?? 0) > cfg.turnTarget;
             const liveRes = t.status === "reserved" ? (reservationFor?.(t) ?? t.reservation) : undefined;
+            const mergedParentNo = t.mergedIntoTableId
+              ? (tableNoById.get(t.mergedIntoTableId) ?? null)
+              : null;
+            const isMergedChild = Boolean(t.mergedIntoTableId);
+            const mergedChildNos = t.id ? (childNosByParentId.get(t.id) ?? []) : [];
 
             return (
               <tr
@@ -206,7 +223,21 @@ export function TablesList({
                 <td className="pl-1 !text-left">
                   <span className="flex min-w-0 items-center gap-3">
                     <span className={cn("grid size-10 shrink-0 place-items-center rounded-xl text-[13px] font-semibold", s.table, s.ink)}>{t.no}</span>
-                    <span className="min-w-0 truncate text-[14px] font-semibold">{tableName(t.no)}</span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-[14px] font-semibold">{tableName(t.no)}</span>
+                      {isMergedChild && (
+                        <span className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-[#ffedd5] px-2 py-0.5 text-[10.5px] font-medium text-[#9a3412] dark:bg-[#ea580c]/20 dark:text-[#fdba74]">
+                          <Link2 className="size-2.5 shrink-0" aria-hidden="true" />
+                          {mergedParentNo ? `Merged into ${tableName(mergedParentNo)}` : "Merged"}
+                        </span>
+                      )}
+                      {!isMergedChild && mergedChildNos.length > 0 && (
+                        <span className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-[#ffedd5] px-2 py-0.5 text-[10.5px] font-medium text-[#9a3412] dark:bg-[#ea580c]/20 dark:text-[#fdba74]">
+                          <Link2 className="size-2.5 shrink-0" aria-hidden="true" />
+                          +{mergedChildNos.join(", ")}
+                        </span>
+                      )}
+                    </span>
                   </span>
                 </td>
                 <td>

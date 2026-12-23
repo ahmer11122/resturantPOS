@@ -52,10 +52,17 @@ export const updateTicketSchema = z
     status: ticketStatusSchema.optional(),
     undo: z.boolean().optional(),
     recall: z.boolean().optional(),
+    toggleItemIndex: z.number().int().min(0).max(500).optional(),
   })
-  .refine((data) => data.undo === true || data.status !== undefined, {
-    message: "Provide either a target status or undo: true",
-  });
+  .refine(
+    (data) =>
+      data.undo === true ||
+      data.status !== undefined ||
+      data.toggleItemIndex !== undefined,
+    {
+      message: "Provide a target status, undo: true, or toggleItemIndex",
+    },
+  );
 
 export const printTicketSchema = z.object({
   printerId: z.string().trim().min(1).optional(),

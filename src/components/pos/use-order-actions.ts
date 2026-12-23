@@ -51,7 +51,10 @@ export function validateOrder(o: Order, s: Settings = getSettings()): string | n
     if (!o.customer.name.trim()) return "Delivery needs the customer's name.";
     if (!o.customer.address.trim()) return "Delivery needs an address.";
     const sub = o.lines.reduce((a, l) => a + l.unitPrice * l.qty, 0);
-    if (s.minDelivery > 0 && sub < s.minDelivery) return `Delivery orders start at Rs ${s.minDelivery.toLocaleString("en-PK")}. Add Rs ${(s.minDelivery - sub).toLocaleString("en-PK")} more.`;
+    const minDel = o.deliveryZone ? o.deliveryZone.minOrder : s.minDelivery;
+    if (minDel > 0 && sub < minDel) {
+      return `Delivery orders${o.deliveryZone ? ` for ${o.deliveryZone.name}` : ""} start at Rs ${minDel.toLocaleString("en-PK")}. Add Rs ${(minDel - sub).toLocaleString("en-PK")} more.`;
+    }
   }
   return null;
 }
@@ -234,10 +237,12 @@ export function useOrderActions() {
         serviceType: order.type,
         payWhen: payWhenOf(order),
         tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+        customerId: order.customer.id || undefined,
         customerName: order.customer.name,
         guests: order.guests,
         deliveryPhone: order.customer.phone,
         deliveryAddress: order.customer.address,
+        deliveryZoneId: order.type === "delivery" ? (order.deliveryZoneId ?? undefined) : undefined,
         sendNow: true,
         lines: payloadLines,
       };
@@ -621,7 +626,9 @@ export function useOrderActions() {
   const hold = () => {
     if (!order.lines.length) return;
     if (!getSettings().holdOrders) return toast.error("Holding orders is switched off", { description: "Turn it on in Settings › Orders." });
-    if (order.serverId && !order.pendingSync) {
+    const localNumber = order.number;
+    const isAuthed = Boolean(session && !session.locked);
+    if (isAuthed && order.serverId && !order.pendingSync) {
       void apiPatch(`/api/orders/${encodeURIComponent(order.serverId)}/park`, { parked: true })
         .then(() => {
           void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
@@ -632,10 +639,80 @@ export function useOrderActions() {
           });
           void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
         });
+    } else if (isAuthed && !order.serverId) {
+      const clientOrderId = order.draftId ?? newId();
+      const parkPayload = {
+        id: clientOrderId,
+        serviceType: order.type,
+        payWhen: payWhenOf(order),
+        tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+        customerId: order.customer.id || undefined,
+        customerName: order.customer.name,
+        guests: order.guests,
+        deliveryPhone: order.customer.phone,
+        deliveryAddress: order.customer.address,
+        deliveryZoneId: order.type === "delivery" ? (order.deliveryZoneId ?? undefined) : undefined,
+        park: true,
+        sendNow: false,
+        lines: order.lines.map((l) => toApiLinePayload(l, l.qty, menu)),
+      };
+      const parkKey = getStableIdemKey("park_create_order", parkPayload);
+      void apiPost<{
+        order: {
+          id: string;
+          billNo: number;
+          lines: Array<{ id: string; unitPrice?: number; detail?: string }>;
+        };
+      }>("/api/orders", parkPayload, { idempotencyKey: parkKey })
+        .then((res) => {
+          clearStableIdemKey("park_create_order", parkPayload);
+          dispatch({
+            type: "bindServer",
+            localNumber,
+            serverId: res.order.id,
+            billNo: res.order.billNo,
+            pendingSync: false,
+            lineIds: order.lines
+              .map((l, idx) => ({
+                key: l.key,
+                serverLineId: res.order.lines[idx]?.id ?? "",
+                unitPrice: res.order.lines[idx]?.unitPrice,
+                detail: res.order.lines[idx]?.detail,
+              }))
+              .filter((x) => x.serverLineId),
+          });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+        })
+        .catch((err) => {
+          if (!isLikelyNetworkError(err)) {
+            clearStableIdemKey("park_create_order", parkPayload);
+          }
+          toast.error("Order held locally, but server park failed", {
+            description: err instanceof ApiClientError ? err.message : "Will stay on this device.",
+          });
+        });
     }
     dispatch({ type: "hold", at: timeText(new Date()) });
     toast(`Order ${orderCode(order.number)} put on hold`, { description: orderLabel(order) });
   };
 
-  return { order, totals, sendToKitchen, cancelSent, completePayment, sendAndKeepOpen, hold };
+  const resumeOrder = (number: number) => {
+    const target = state.held.find((h) => h.number === number);
+    if (!target) return;
+    if (session && !session.locked && target.serverId && !target.pendingSync) {
+      void apiPatch(`/api/orders/${encodeURIComponent(target.serverId)}/park`, { parked: false })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        })
+        .catch((err) => {
+          toast.error("Could not unpark order on server", {
+            description: err instanceof ApiClientError ? err.message : undefined,
+          });
+        });
+    }
+    dispatch({ type: "resume", number });
+  };
+
+  return { order, totals, sendToKitchen, cancelSent, completePayment, sendAndKeepOpen, hold, resumeOrder };
 }

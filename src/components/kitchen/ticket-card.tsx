@@ -1,7 +1,7 @@
 "use client";
 
 import { motion } from "motion/react";
-import { AlertTriangle, ChefHat, Flame, HandPlatter, Printer } from "lucide-react";
+import { AlertTriangle, Check, ChefHat, Flame, HandPlatter, Printer } from "lucide-react";
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
 import type { Station } from "@/lib/pos-data";
 import { mmss } from "@/lib/format";
@@ -39,11 +39,12 @@ interface Props {
   /** kitchen clock (seconds since the screen opened), to print the time the ticket came in */
   now: number;
   onAdvance: () => void;
+  onToggleItem?: (itemIndex: number) => void;
   onReprint?: () => void;
 }
 
-/** A kitchen ticket printed like a KOT: the whole order moves on with the key below. */
-export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprint }: Props) {
+/** A kitchen ticket printed like a KOT: items can be ticked off individually or bumped as a whole. */
+export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onToggleItem, onReprint }: Props) {
   const opened = useOpenedAt();
   const { lateSec, warnSec } = useKitchen();
   const settings = useSettings();
@@ -61,6 +62,9 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
       : u === "ready"
         ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" }
         : null;
+
+  const doneCount = t.items.filter((i) => i.done).length;
+  const canToggleItems = Boolean(onToggleItem && !isVoid && t.handed !== true);
 
   return (
     <motion.article
@@ -87,9 +91,9 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
             onClick={onReprint}
             aria-label={`Reprint KOT ${displayNo}`}
             title="Reprint KOT"
-            className="absolute top-3 left-3 grid size-6 place-items-center rounded text-kot-faint transition-colors hover:bg-black/5 hover:text-kot-ink dark:hover:bg-white/10"
+            className="absolute top-1 left-1 grid size-11 place-items-center rounded-lg text-kot-faint transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-black/5 hover:text-kot-ink active:scale-[0.95] dark:hover:bg-white/10"
           >
-            <Printer className="size-3.5" />
+            <Printer className="size-4" />
           </button>
         )}
         {isVoid ? (
@@ -104,6 +108,7 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
         <span className="mt-0.5 truncate text-center text-[12px] font-bold">{placeOf(t)}</span>
         <span className="mt-0.5 text-center text-[10.5px] text-kot-faint tabular-nums">
           {placed} · {t.items.reduce((a, i) => a + i.qty, 0)} ITEMS
+          {!isVoid && t.items.length > 0 && t.status !== "ready" && ` · ${doneCount}/${t.items.length} DONE`}
         </span>
         {stamp && (
           <span className="mt-2 text-center">
@@ -119,19 +124,62 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
         )}
 
         <span className="-mx-0.5 my-2.5 border-t-[1.5px] border-dashed border-kot-rule" />
-        <ul className="-mx-1.5">
-          {visible.map(({ it, i }) => (
-            <li key={i}>
-              <div className="grid w-full grid-cols-[26px_minmax(0,1fr)_auto] items-start gap-x-1 px-1.5 py-[5px] text-left text-[13px] leading-[1.35]">
-                <b className="font-bold">{it.qty}×</b>
-                <span className="break-words">
+        <ul className="-mx-1.5 space-y-0.5">
+          {visible.map(({ it, i }) => {
+            const isDone = Boolean(it.done);
+            const rowContent = (
+              <>
+                {canToggleItems && (
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-0.5 grid size-5 shrink-0 place-items-center rounded-[5px] border transition-[background-color,border-color,color,transform] duration-150 ease-[var(--ease-out)]",
+                      isDone
+                        ? "border-[#16a34a] bg-[#16a34a] text-white dark:border-[#4ade80] dark:bg-[#4ade80] dark:text-[#1c1917]"
+                        : "border-kot-rule bg-transparent text-transparent",
+                    )}
+                  >
+                    <Check
+                      className={cn(
+                        "size-3.5 transition-[opacity,transform] duration-150 ease-[var(--ease-out)]",
+                        isDone ? "scale-100 opacity-100" : "scale-90 opacity-0",
+                      )}
+                      strokeWidth={3}
+                    />
+                  </span>
+                )}
+                <b className={cn("font-bold tabular-nums", isDone && "line-through opacity-50")}>{it.qty}×</b>
+                <span className={cn("min-w-0 flex-1 break-words transition-opacity duration-150", isDone && "line-through opacity-50")}>
                   {it.name.toUpperCase()}
                   {it.detail && <small className="block text-[11px] text-kot-faint">{it.detail}</small>}
                 </span>
-                {station === "All" && <span className="pt-px text-[9.5px] tracking-[0.08em] text-[#a8a29e] dark:text-kot-faint">{it.station.toUpperCase()}</span>}
-              </div>
-            </li>
-          ))}
+                {station === "All" && (
+                  <span className={cn("pt-px text-[9.5px] tracking-[0.08em] text-[#a8a29e] dark:text-kot-faint", isDone && "opacity-50")}>
+                    {it.station.toUpperCase()}
+                  </span>
+                )}
+              </>
+            );
+            return (
+              <li key={i}>
+                {canToggleItems ? (
+                  <button
+                    type="button"
+                    aria-pressed={isDone}
+                    aria-label={`${isDone ? "Uncheck" : "Check off"} ${it.qty} ${it.name}`}
+                    onClick={() => onToggleItem?.(i)}
+                    className="flex min-h-[44px] w-full items-center gap-2 rounded-md px-1.5 py-2 text-left text-[13px] leading-[1.35] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-black/[0.04] active:scale-[0.98] dark:hover:bg-white/[0.06]"
+                  >
+                    {rowContent}
+                  </button>
+                ) : (
+                  <div className="grid w-full grid-cols-[26px_minmax(0,1fr)_auto] items-start gap-x-1 px-1.5 py-[5px] text-left text-[13px] leading-[1.35]">
+                    {rowContent}
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
         {notes.map((n) => (
           <span key={n} className="mt-1.5 text-center">
@@ -177,8 +225,9 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
               </button>
             )}
             {t.status === "ready" && (
-              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#16a34a] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#15803d] active:scale-[0.97]")}>
-                <HandPlatter className="size-[15px]" strokeWidth={2.2} /> Serve · send to waiter
+              <button type="button" onClick={onAdvance} className={cn(KEY, "min-h-[44px] bg-[#16a34a] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#15803d] active:scale-[0.97]")}>
+                <HandPlatter className="size-[15px]" strokeWidth={2.2} />{" "}
+                {t.type === "dine-in" ? "Serve · send to waiter" : "Mark handed over"}
               </button>
             )}
           </>

@@ -44,13 +44,28 @@ function ProgressRing({ pct, tone }: { pct: number; tone: "brand" | "green" | "m
   );
 }
 
-function QueueCard({ t, avgPrepSec, onServe }: { t: LiveTicket; avgPrepSec: number; onServe: () => void }) {
+function QueueCard({
+  t,
+  avgPrepSec,
+  onServe,
+}: {
+  t: LiveTicket;
+  avgPrepSec: number | null;
+  onServe: () => void;
+}) {
   const { title, tag } = describe(t);
   const items = t.items.reduce((a, i) => a + i.qty, 0);
   const ready = t.status === "ready";
   const queued = t.status === "new";
-  const pct = ready ? 100 : queued ? 0 : Math.min(95, Math.max(5, Math.round((t.elapsed / avgPrepSec) * 100)));
-  const mins = Math.max(1, Math.round(t.elapsed / 60));
+  const hasRealAvg = avgPrepSec !== null && avgPrepSec > 0;
+  const pct = ready
+    ? 100
+    : queued
+      ? 0
+      : hasRealAvg
+        ? Math.min(95, Math.max(5, Math.round((t.elapsed / avgPrepSec) * 100)))
+        : null;
+  const mins = Math.floor(t.elapsed / 60);
 
   return (
     <motion.article
@@ -67,12 +82,13 @@ function QueueCard({ t, avgPrepSec, onServe }: { t: LiveTicket; avgPrepSec: numb
       )}
     >
       <div className="flex items-center justify-between text-[11px]">
-        <span className={cn("font-medium", ready ? "text-green-600" : "text-[#e2541b]")}>{t.id}</span>
+        <span className={cn("font-medium tabular-nums", ready ? "text-green-600" : "text-[#e2541b]")}>{t.id}</span>
         <span className="text-muted-foreground">{tag}</span>
       </div>
       <h3 className="mt-2 truncate text-[14px] font-semibold">{title}</h3>
-      <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
-        <Timer className="size-3" /> {mins} min ago{t.late && <span className="font-medium text-red-600"> · running late</span>}
+      <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums">
+        <Timer className="size-3" /> {mins < 1 ? "Just now" : `${mins} min ago`}
+        {t.late && <span className="font-medium text-red-600"> · running late</span>}
       </p>
 
       <div className="mt-3 flex items-center gap-2 rounded-full border bg-background p-1 pr-1">
@@ -80,21 +96,29 @@ function QueueCard({ t, avgPrepSec, onServe }: { t: LiveTicket; avgPrepSec: numb
           <span className="grid size-8 shrink-0 place-items-center rounded-full bg-green-600/10 text-green-600">
             <BellRing className="size-3.5" />
           </span>
+        ) : pct === null ? (
+          <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[#f26b2a]/10 text-[#e2541b]">
+            <Timer className="size-3.5" />
+          </span>
         ) : (
           <ProgressRing pct={pct} tone={queued ? "muted" : "brand"} />
         )}
         {ready ? (
-          <button type="button" onClick={onServe} className="text-[12px] font-medium text-green-600 hover:underline">
+          <button
+            type="button"
+            onClick={onServe}
+            className="min-h-[36px] px-1 text-[12px] font-medium text-green-600 transition-[opacity,transform] duration-150 ease-[var(--ease-out)] hover:underline active:scale-[0.97]"
+          >
             Serve now
           </button>
         ) : (
-          <span className={cn("text-[12px] font-medium", queued ? "text-muted-foreground" : "text-[#e2541b]")}>
-            {queued ? "In queue" : "On cooking"}
+          <span className={cn("min-w-0 truncate text-[12px] font-medium", queued ? "text-muted-foreground" : "text-[#e2541b]")}>
+            {queued ? "In queue" : pct === null ? "Not enough data" : "On cooking"}
           </span>
         )}
         <Link
           href="/kitchen"
-          className="ml-auto flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[11.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="ml-auto flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1.5 text-[11.5px] text-muted-foreground tabular-nums transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted hover:text-foreground active:scale-[0.97]"
         >
           {items} items <ArrowUpRight className="size-3" />
         </Link>
@@ -104,7 +128,7 @@ function QueueCard({ t, avgPrepSec, onServe }: { t: LiveTicket; avgPrepSec: numb
 }
 
 export function OrderQueue({ query, open, onToggle }: { query: string; open: boolean; onToggle: () => void }) {
-  const { tickets, avgPrepSec, advance } = useKitchen();
+  const { tickets, realAvgPrepSec, advance } = useKitchen();
   const q = query.trim().toLowerCase();
   const list = q
     ? tickets.filter((t) => `${t.id} ${t.source} ${t.items.map((i) => i.name).join(" ")}`.toLowerCase().includes(q))
@@ -144,7 +168,7 @@ export function OrderQueue({ query, open, onToggle }: { query: string; open: boo
             <div className="flex gap-3 overflow-x-auto rounded-[22px] bg-muted/70 p-2.5 [scrollbar-width:thin]">
               <AnimatePresence mode="popLayout">
                 {sorted.map((t) => (
-                  <QueueCard key={t.id} t={t} avgPrepSec={avgPrepSec} onServe={() => advance(t.id)} />
+                  <QueueCard key={t.id} t={t} avgPrepSec={realAvgPrepSec} onServe={() => advance(t.id)} />
                 ))}
               </AnimatePresence>
               {!sorted.length && (
