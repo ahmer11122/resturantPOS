@@ -13,9 +13,17 @@ const RECONNECT_QUERY_KEYS = [
   ["bills"],
   ["printers"],
   ["settings"],
+  ["menu"],
   ["stock"],
   ["qr"],
   ["staff"],
+  ["reservations"],
+  ["customers"],
+  ["expenses"],
+  ["shift", "current"],
+  ["notifications"],
+  ["delivery"],
+  ["system", "health"],
   ["reports", "overview"],
 ] as const;
 
@@ -106,7 +114,34 @@ export function useRealtime(): { status: RealtimeStatus } {
         invalidate(["staff"]);
       });
       source.addEventListener("stock.updated", () => {
-        invalidate(["stock"]);
+        invalidate(["stock"], ["menu"]);
+      });
+      source.addEventListener("menu.updated", () => {
+        invalidate(["menu"], ["qr"]);
+      });
+      source.addEventListener("shift.updated", () => {
+        invalidate(["shift", "current"], ["reports", "overview"]);
+      });
+      source.addEventListener("expense.updated", () => {
+        invalidate(["expenses"], ["reports", "overview"]);
+      });
+      source.addEventListener("reservation.updated", () => {
+        invalidate(["reservations"], ["tables"]);
+      });
+      source.addEventListener("customer.updated", () => {
+        invalidate(["customers"]);
+      });
+      source.addEventListener("delivery.updated", () => {
+        invalidate(["delivery"], ["orders", "open"], ["bills"], ["reports", "overview"]);
+      });
+      source.addEventListener("notification.created", () => {
+        invalidate(["notifications"]);
+      });
+      source.addEventListener("notification.updated", () => {
+        invalidate(["notifications"]);
+      });
+      source.addEventListener("system.restored", () => {
+        invalidateAll();
       });
       source.addEventListener("qr.order.created", () => {
         invalidate(["qr"], ["kitchen", "tickets"], ["orders", "open"], ["tables"]);

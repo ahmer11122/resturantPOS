@@ -97,7 +97,7 @@ export const purchaseOrders = sqliteTable(
     supplierId: text("supplier_id")
       .notNull()
       .references(() => suppliers.id, { onDelete: "restrict" }),
-    status: text("status", { enum: ["draft", "ordered", "received"] })
+    status: text("status", { enum: ["draft", "ordered", "partial", "received", "cancelled"] })
       .notNull()
       .default("ordered"),
     linesJson: text("lines_json").notNull().default("[]"),

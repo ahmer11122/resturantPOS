@@ -1,4 +1,5 @@
-import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const branches = sqliteTable("branches", {
   id: text("id").primaryKey(),
@@ -90,8 +91,56 @@ export const printers = sqliteTable(
   (t) => [index("idx_printers_branch").on(t.branchId)],
 );
 
+export const notifications = sqliteTable(
+  "notifications",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    severity: text("severity", { enum: ["info", "warn", "urgent"] })
+      .notNull()
+      .default("info"),
+    title: text("title").notNull(),
+    body: text("body").notNull().default(""),
+    href: text("href").notNull().default("/"),
+    entityType: text("entity_type").notNull().default(""),
+    entityId: text("entity_id").notNull().default(""),
+    dedupKey: text("dedup_key"),
+    targetRolesJson: text("target_roles_json").notNull().default("[]"),
+    targetMemberId: text("target_member_id"),
+    createdAt: integer("created_at").notNull(),
+    resolvedAt: integer("resolved_at"),
+  },
+  (t) => [
+    index("idx_notifications_branch_created").on(t.branchId, t.createdAt),
+    uniqueIndex("uq_notifications_active_dedup")
+      .on(t.branchId, t.dedupKey)
+      .where(sql`${t.dedupKey} IS NOT NULL AND ${t.resolvedAt} IS NULL`),
+  ],
+);
+
+export const notificationReads = sqliteTable(
+  "notification_reads",
+  {
+    notificationId: text("notification_id")
+      .notNull()
+      .references(() => notifications.id, { onDelete: "cascade" }),
+    memberId: text("member_id").notNull(),
+    readAt: integer("read_at"),
+    dismissedAt: integer("dismissed_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.notificationId, t.memberId] }),
+    index("idx_notification_reads_member").on(t.memberId),
+  ],
+);
+
 export type BranchRow = typeof branches.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;
 export type SequenceRow = typeof sequences.$inferSelect;
 export type IdempotencyKeyRow = typeof idempotencyKeys.$inferSelect;
 export type PrinterRow = typeof printers.$inferSelect;
+export type NotificationRow = typeof notifications.$inferSelect;
+export type NotificationReadRow = typeof notificationReads.$inferSelect;

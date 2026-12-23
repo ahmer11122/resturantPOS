@@ -31,6 +31,18 @@ export const orders = sqliteTable(
     guests: integer("guests").notNull().default(1),
     deliveryPhone: text("delivery_phone").notNull().default(""),
     deliveryAddress: text("delivery_address").notNull().default(""),
+    deliveryZoneId: text("delivery_zone_id"),
+    riderId: text("rider_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    dispatchStatus: text("dispatch_status", {
+      enum: ["pending", "assigned", "out_for_delivery", "delivered", "failed"],
+    }),
+    assignedAt: integer("assigned_at"),
+    dispatchedAt: integer("dispatched_at"),
+    deliveredAt: integer("delivered_at"),
+    codExpected: integer("cod_expected").notNull().default(0),
+    codCollected: integer("cod_collected"),
+    deliveryNotes: text("delivery_notes").notNull().default(""),
+    riderSettlementId: text("rider_settlement_id"),
     serverId: text("server_id").references(() => staffMembers.id, { onDelete: "set null" }),
     cashierId: text("cashier_id").references(() => staffMembers.id, { onDelete: "set null" }),
     promoCode: text("promo_code"),
@@ -45,6 +57,10 @@ export const orders = sqliteTable(
     roundOff: integer("round_off").notNull().default(0),
     total: integer("total").notNull().default(0),
     tipAmount: integer("tip_amount").notNull().default(0),
+    loyaltyPointsRedeemed: integer("loyalty_points_redeemed").notNull().default(0),
+    loyaltyDiscountAmount: integer("loyalty_discount_amount").notNull().default(0),
+    loyaltyPointsEarned: integer("loyalty_points_earned").notNull().default(0),
+    depositCreditAmount: integer("deposit_credit_amount").notNull().default(0),
     prepaid: integer("prepaid").notNull().default(0),
     voidReason: text("void_reason"),
     voidedById: text("voided_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
@@ -56,6 +72,8 @@ export const orders = sqliteTable(
   (t) => [
     index("idx_orders_branch_status").on(t.branchId, t.status),
     index("idx_orders_branch_bdate").on(t.branchId, t.businessDate),
+    index("idx_orders_branch_dispatch").on(t.branchId, t.dispatchStatus),
+    index("idx_orders_rider_bdate").on(t.riderId, t.businessDate),
     uniqueIndex("uq_orders_branch_bill_no").on(t.branchId, t.billNo),
   ],
 );
@@ -119,8 +137,13 @@ export const kitchenTickets = sqliteTable(
       .default("new"),
     itemsJson: text("items_json").notNull().default("[]"),
     startedAt: integer("started_at").notNull(),
+    preparingAt: integer("preparing_at"),
     readyAt: integer("ready_at"),
+    handedAt: integer("handed_at"),
     servedAt: integer("served_at"),
+    claimedById: text("claimed_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    claimedByName: text("claimed_by_name"),
+    claimedAt: integer("claimed_at"),
   },
   (t) => [
     index("idx_kitchen_tickets_branch_status_station").on(t.branchId, t.status, t.station),
@@ -345,6 +368,84 @@ export const qrRequests = sqliteTable(
   (t) => [index("idx_qr_requests_branch_table_done").on(t.branchId, t.tableNo, t.done)],
 );
 
+export const deliveryZones = sqliteTable(
+  "delivery_zones",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    fee: integer("fee").notNull().default(0),
+    minOrder: integer("min_order").notNull().default(0),
+    freeAbove: integer("free_above"),
+    etaMins: integer("eta_mins").notNull().default(35),
+    active: integer("active").notNull().default(1),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [index("idx_delivery_zones_branch_active").on(t.branchId, t.active)],
+);
+
+export const riderSettlements = sqliteTable(
+  "rider_settlements",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    shiftId: text("shift_id")
+      .notNull()
+      .references(() => shifts.id, { onDelete: "restrict" }),
+    riderId: text("rider_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "restrict" }),
+    businessDate: text("business_date").notNull(),
+    orderCount: integer("order_count").notNull().default(0),
+    expectedCash: integer("expected_cash").notNull().default(0),
+    submittedCash: integer("submitted_cash").notNull().default(0),
+    variance: integer("variance").notNull().default(0),
+    cashDrawerMoveId: text("cash_drawer_move_id").references(() => cashDrawerMoves.id, {
+      onDelete: "set null",
+    }),
+    settledById: text("settled_by_id")
+      .notNull()
+      .references(() => staffMembers.id, { onDelete: "restrict" }),
+    note: text("note").notNull().default(""),
+    settledAt: integer("settled_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("idx_rider_settlements_branch_shift").on(t.branchId, t.shiftId),
+    index("idx_rider_settlements_rider_bdate").on(t.riderId, t.businessDate),
+  ],
+);
+
+export const loyaltyTransactions = sqliteTable(
+  "loyalty_transactions",
+  {
+    id: text("id").primaryKey(),
+    branchId: text("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    customerId: text("customer_id")
+      .notNull()
+      .references(() => customers.id, { onDelete: "cascade" }),
+    orderId: text("order_id").references(() => orders.id, { onDelete: "set null" }),
+    kind: text("kind", {
+      enum: ["earn", "redeem", "refund_reverse", "adjust"],
+    }).notNull(),
+    pointsDelta: integer("points_delta").notNull(),
+    balanceAfter: integer("balance_after").notNull(),
+    rupeeValue: integer("rupee_value").notNull().default(0),
+    note: text("note").notNull().default(""),
+    actorId: text("actor_id").references(() => staffMembers.id, { onDelete: "set null" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("idx_loyalty_tx_customer_created").on(t.customerId, t.createdAt)],
+);
+
 export type OrderRow = typeof orders.$inferSelect;
 export type OrderLineRow = typeof orderLines.$inferSelect;
 export type KitchenTicketRow = typeof kitchenTickets.$inferSelect;
@@ -357,3 +458,6 @@ export type OrderRefundRow = typeof orderRefunds.$inferSelect;
 export type CustomerCreditPaymentRow = typeof customerCreditPayments.$inferSelect;
 export type QrOrderRow = typeof qrOrders.$inferSelect;
 export type QrRequestRow = typeof qrRequests.$inferSelect;
+export type DeliveryZoneRow = typeof deliveryZones.$inferSelect;
+export type RiderSettlementRow = typeof riderSettlements.$inferSelect;
+export type LoyaltyTransactionRow = typeof loyaltyTransactions.$inferSelect;
