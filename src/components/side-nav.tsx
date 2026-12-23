@@ -7,6 +7,7 @@ import { motion } from "motion/react";
 import { toast } from "@/lib/toast";
 import {
   Armchair,
+  Bike,
   Boxes,
   CalendarClock,
   ChartNoAxesColumn,
@@ -60,6 +61,7 @@ const SECTIONS: { label?: string; items: Item[] }[] = [
       { title: "Tables & floor", icon: Armchair, href: "/tables" },
       { title: "Kitchen", icon: ChefHat, href: "/kitchen", kitchen: true },
       { title: "Waiter", icon: HandPlatter, href: "/waiter", pickup: true },
+      { title: "Delivery", icon: Bike, href: "/delivery" },
       { title: "Reservations", icon: CalendarClock, href: "/reservations" },
       { title: "Menu", icon: UtensilsCrossed, href: "/items" },
       { title: "QR menu", icon: QrCode, href: "/qr-menu", qr: true },
@@ -69,7 +71,7 @@ const SECTIONS: { label?: string; items: Item[] }[] = [
     label: "Inventory",
     items: [
       { title: "Stock", icon: Boxes, href: "/stock" },
-      { title: "Adjustments", icon: ClipboardList },
+      { title: "Adjustments", icon: ClipboardList, href: "/stock/adjustments" },
     ],
   },
   {
