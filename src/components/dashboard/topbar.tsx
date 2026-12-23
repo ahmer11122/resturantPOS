@@ -17,7 +17,7 @@ import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 export { Logo };
 
 const ICON_BTN =
-  "relative grid size-10 shrink-0 place-items-center rounded-full text-[#2b1d16] transition-colors hover:bg-[#f7efe9] hover:text-[#e2541b] dark:text-white/75 dark:hover:bg-white/[0.06] dark:hover:text-white";
+  "relative grid size-10 shrink-0 place-items-center rounded-full text-[#2b1d16] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f7efe9] hover:text-[#e2541b] active:scale-[0.94] dark:text-white/75 dark:hover:bg-white/[0.06] dark:hover:text-white";
 const DIVIDER = "h-7 w-px shrink-0 bg-[#ece3dc] dark:bg-white/10";
 
 function ThemeButton() {
@@ -82,10 +82,11 @@ export function Topbar({ query, onQuery, placeholder = "Search live orders…", 
     <header
       ref={headerRef}
       data-scrolled={scrolled || undefined}
+      data-glass={scrolled || undefined}
       className={cn(
-        "sticky top-0 z-20 flex h-16 shrink-0 items-center gap-2 bg-[#fdfbf9] px-3 shadow-[0_1px_0_#efe7e0] transition-[background-color,box-shadow,backdrop-filter] duration-300 sm:gap-3 sm:px-4 md:h-[76px] md:gap-4 md:rounded-[24px] md:px-7 md:shadow-[0_10px_28px_-14px_rgba(90,50,25,0.22),0_0_0_1px_rgba(236,226,218,0.7)] dark:bg-card dark:md:shadow-[0_0_0_1px_rgba(255,255,255,0.08)]",
+        "sticky top-0 z-20 flex h-16 shrink-0 items-center gap-2 bg-[#fdfbf9] px-3 pt-[env(safe-area-inset-top)] shadow-[0_1px_0_#efe7e0] transition-[background-color,box-shadow,backdrop-filter] duration-200 ease-[var(--ease-out)] sm:gap-3 sm:px-4 md:h-[76px] md:gap-4 md:rounded-[24px] md:px-7 md:pt-0 md:shadow-[0_10px_28px_-14px_rgba(90,50,25,0.22),0_0_0_1px_rgba(236,226,218,0.7)] dark:bg-card dark:md:shadow-[0_0_0_1px_rgba(255,255,255,0.08)]",
         scrolled &&
-          "bg-[#fdfbf9]/70 backdrop-blur-xl backdrop-saturate-150 md:shadow-[0_14px_34px_-16px_rgba(90,50,25,0.28),0_0_0_1px_rgba(236,226,218,0.55)] dark:bg-card/70",
+          "bg-[#fdfbf9]/72 backdrop-blur-xl backdrop-saturate-150 md:shadow-[0_14px_34px_-16px_rgba(90,50,25,0.26),0_0_0_1px_rgba(236,226,218,0.55),inset_0_1px_0_rgba(255,255,255,0.85)] dark:bg-card/72 dark:md:shadow-[0_14px_34px_-16px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.08),inset_0_1px_0_rgba(255,255,255,0.08)]",
         className,
       )}
     >
@@ -103,17 +104,25 @@ export function Topbar({ query, onQuery, placeholder = "Search live orders…", 
           placeholder={placeholder}
           className={cn(SEARCH_INPUT, "text-[14px] placeholder:text-[#8a7a70]")}
         />
-        {value && (
-          <button type="button" onClick={() => setValue("")} aria-label="Clear search" className="grid size-6 place-items-center rounded-full text-muted-foreground hover:bg-muted">
-            <X className="size-3.5" />
-          </button>
-        )}
+        <span className="grid size-6 shrink-0 place-items-center">
+          {value && (
+            <button
+              type="button"
+              onClick={() => setValue("")}
+              aria-label="Clear search"
+              className="grid size-6 place-items-center rounded-full text-muted-foreground transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.94]"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+        </span>
       </label>
 
       <div className="ml-auto flex items-center gap-1.5 sm:gap-2 md:ml-0">
         {(
           <Link
             href="/pos"
+            aria-label={totals.items ? `Open order (${totals.items} items)` : "New order"}
             onClick={(e) => {
               // already on the order screen: start by finding a dish
               if (pathname === "/pos") {
@@ -121,7 +130,7 @@ export function Topbar({ query, onQuery, placeholder = "Search live orders…", 
                 search.current?.focus();
               }
             }}
-            className="flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-[#ec5d1e] px-3.5 text-[15px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(236,93,30,0.8)] transition-colors hover:bg-[#d24e14] sm:px-4"
+            className="flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-[#ec5d1e] px-3.5 text-[15px] font-bold text-white shadow-[0_6px_14px_-8px_rgba(236,93,30,0.8)] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#d24e14] active:scale-[0.97] sm:px-4"
           >
             <ShoppingCart className="size-[18px]" strokeWidth={2.2} />
             <span className="hidden sm:inline">{totals.items ? "Open order" : "New order"}</span>

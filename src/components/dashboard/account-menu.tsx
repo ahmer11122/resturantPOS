@@ -63,18 +63,25 @@ export function AccountMenu() {
           <button
             type="button"
             aria-label={me ? `Signed in as ${me.name}` : "Account"}
-            className="flex shrink-0 items-center gap-3 rounded-full py-1 pr-2 pl-1 text-left transition-colors hover:bg-[#f7efe9] dark:hover:bg-white/[0.06]"
+            className="flex shrink-0 items-center gap-3 rounded-full py-1 pr-2 pl-1 text-left transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f7efe9] active:scale-[0.97] dark:hover:bg-white/[0.06]"
           >
             <span className="relative size-9 shrink-0">
               <Avatar me={me} className="size-full text-[13px]" />
               {/* signed in and on the till */}
               {me && <span className="absolute -right-0.5 -bottom-0.5 size-[11px] rounded-full bg-[#22c55e] ring-2 ring-[#fdfbf9] dark:ring-card" />}
             </span>
-            {me && (
+            {me ? (
               <span className="hidden max-w-[150px] min-w-0 leading-tight lg:grid">
                 <span className="truncate text-[14px] font-semibold text-[#2b1d16] dark:text-white">{me.name}</span>
                 <span className="mt-0.5 truncate text-[12px] text-[#8a7466] dark:text-white/55">{me.title}</span>
               </span>
+            ) : (
+              session && (
+                <span aria-hidden className="hidden w-[96px] space-y-1.5 lg:grid">
+                  <span className="h-3.5 w-24 animate-pulse rounded bg-[#efe8e2] dark:bg-white/10" />
+                  <span className="h-2.5 w-14 animate-pulse rounded bg-[#f5f0eb] dark:bg-white/[0.06]" />
+                </span>
+              )
             )}
             <ChevronDown className="ml-1 hidden size-4 shrink-0 text-[#6b5a4f] lg:block dark:text-muted-foreground" />
           </button>
@@ -83,6 +90,7 @@ export function AccountMenu() {
         <DropdownMenuContent
           align="end"
           sideOffset={4}
+          data-glass
           className="w-[238px] rounded-[24px] border border-[#eae7e3] bg-[#fffdfb]/85 p-1.5 shadow-[0_18px_40px_-14px_rgba(43,29,22,0.28)] ring-0 backdrop-blur-2xl backdrop-saturate-150 dark:border-white/10 dark:bg-[#1d1714]/85"
         >
           {/* who is signed in */}
@@ -310,7 +318,7 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
               disabled={!k || saving}
               onClick={() => type(k)}
               aria-label={k === "⌫" ? "Delete last digit" : undefined}
-              className="h-12 rounded-2xl text-[18px] font-semibold tabular-nums transition-colors enabled:bg-[#f6f6f7] enabled:hover:bg-[#ededf0] disabled:opacity-0 dark:enabled:bg-white/[0.06] dark:enabled:hover:bg-white/10"
+              className="h-12 rounded-2xl text-[18px] font-semibold tabular-nums transition-[background-color,transform] duration-150 ease-[var(--ease-out)] enabled:bg-[#f6f6f7] enabled:hover:bg-[#ededf0] enabled:active:scale-[0.95] disabled:opacity-0 dark:enabled:bg-white/[0.06] dark:enabled:hover:bg-white/10"
             >
               {k}
             </button>

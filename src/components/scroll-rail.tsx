@@ -5,10 +5,8 @@ import { cn } from "@/lib/utils";
 
 /**
  * A slim scrollbar drawn beside a rounded card instead of inside it, so the card keeps four clean corners.
- * It drives the visible screen's page scroller: the scrolling element that ends at the card's right and bottom
- * edges (the screen root on most pages, the right-hand pane on Tables and Menu items, the product grid on the
- * POS). Its native scrollbar is hidden from md up (`.rail-scroll` in globals.css). Inner panes that sit away
- * from the edge (the POS grid while the cart is open, the Menu list) keep their own slim bars.
+ * It drives the visible screen's page scroller directly via `transform` and `height` writes (no React
+ * re-renders per scroll frame or pointermove).
  */
 
 const scrolls = (el: Element) => {
@@ -35,8 +33,10 @@ function findScroller(host: HTMLElement): HTMLElement | null {
 
 export function ScrollRail({ hostRef, watch, className }: { hostRef: RefObject<HTMLElement | null>; watch?: unknown; className?: string }) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLDivElement>(null);
+  const metricsRef = useRef({ top: 0, height: 0, ratio: 1 });
   const [target, setTarget] = useState<HTMLElement | null>(null);
-  const [thumb, setThumb] = useState<{ top: number; height: number } | null>(null);
+  const [hasThumb, setHasThumb] = useState(false);
   const [dragging, setDragging] = useState(false);
   const pickRef = useRef(() => {});
 
@@ -72,9 +72,23 @@ export function ScrollRail({ hostRef, watch, className }: { hostRef: RefObject<H
       if (!track) return;
       const { scrollTop, scrollHeight, clientHeight } = target;
       const room = track.clientHeight;
-      if (scrollHeight <= clientHeight + 1 || !room) return setThumb(null);
+      if (scrollHeight <= clientHeight + 1 || !room) {
+        setHasThumb((prev) => (prev ? false : prev));
+        return;
+      }
       const height = Math.max(40, (clientHeight / scrollHeight) * room);
-      setThumb({ top: (scrollTop / (scrollHeight - clientHeight)) * (room - height), height });
+      const maxTop = Math.max(1, room - height);
+      const top = (scrollTop / (scrollHeight - clientHeight)) * maxTop;
+      metricsRef.current = {
+        top,
+        height,
+        ratio: (scrollHeight - clientHeight) / maxTop,
+      };
+      setHasThumb((prev) => (prev ? prev : true));
+      if (thumbRef.current) {
+        thumbRef.current.style.height = `${height}px`;
+        thumbRef.current.style.transform = `translate3d(-50%, ${top}px, 0)`;
+      }
     };
     update();
     target.addEventListener("scroll", update, { passive: true });
@@ -89,46 +103,62 @@ export function ScrollRail({ hostRef, watch, className }: { hostRef: RefObject<H
       target.removeEventListener("scroll", update);
       ro.disconnect();
       target.classList.remove("rail-scroll");
-      setThumb(null);
+      setHasThumb(false);
     };
   }, [target]);
 
-  const range = () => (target!.scrollHeight - target!.clientHeight) / (trackRef.current!.clientHeight - thumb!.height);
+  // apply initial measured geometry once the thumb element mounts
+  useEffect(() => {
+    if (!hasThumb || !thumbRef.current) return;
+    const { top, height } = metricsRef.current;
+    thumbRef.current.style.height = `${height}px`;
+    thumbRef.current.style.transform = `translate3d(-50%, ${top}px, 0)`;
+  }, [hasThumb]);
 
-  const onThumbDown = (e: ReactPointerEvent) => {
-    if (!target) return;
+  const onThumbDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!target || !e.isPrimary) return;
     e.preventDefault();
     e.stopPropagation();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
     const startY = e.clientY;
     const startTop = target.scrollTop;
-    const ratio = range();
-    const move = (ev: PointerEvent) => (target.scrollTop = startTop + (ev.clientY - startY) * ratio);
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
+    const ratio = metricsRef.current.ratio;
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== e.pointerId) return;
+      target.scrollTop = startTop + (ev.clientY - startY) * ratio;
+    };
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId !== e.pointerId) return;
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+      if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
       setDragging(false);
     };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
     setDragging(true);
   };
 
   // a click on the track jumps there, like a native scrollbar
-  const onTrackDown = (e: ReactPointerEvent) => {
-    if (!thumb || !target || !trackRef.current) return;
+  const onTrackDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!hasThumb || !target || !trackRef.current || !e.isPrimary) return;
     const r = trackRef.current.getBoundingClientRect();
-    target.scrollTo({ top: (e.clientY - r.top - thumb.height / 2) * range(), behavior: "smooth" });
+    const { height, ratio } = metricsRef.current;
+    target.scrollTo({ top: (e.clientY - r.top - height / 2) * ratio, behavior: "smooth" });
   };
 
   return (
-    <div ref={trackRef} aria-hidden className={cn("group/rail relative select-none", className)} onPointerDown={onTrackDown} onWheel={(e) => target?.scrollBy({ top: e.deltaY })}>
-      {thumb && (
+    <div ref={trackRef} aria-hidden className={cn("group/rail relative touch-none select-none", className)} onPointerDown={onTrackDown} onWheel={(e) => target?.scrollBy({ top: e.deltaY })}>
+      {hasThumb && (
         <div
+          ref={thumbRef}
           onPointerDown={onThumbDown}
-          style={{ top: thumb.top, height: thumb.height }}
           className={cn(
-            "absolute left-1/2 w-1.5 -translate-x-1/2 cursor-default rounded-full bg-[#d6d0c9] transition-[width,background-color] group-hover/rail:w-2 hover:bg-[#b9b1a8] dark:bg-white/[0.16] dark:hover:bg-white/25",
-            dragging && "w-2 bg-[#b9b1a8]",
+            "absolute top-0 left-1/2 w-1.5 cursor-default rounded-full bg-[#d6d0c9] transition-[width,background-color] duration-150 ease-[var(--ease-out)] group-hover/rail:w-2 hover:bg-[#b9b1a8] dark:bg-white/[0.16] dark:hover:bg-white/25",
+            dragging && "w-2 bg-[#b9b1a8] transition-none",
           )}
         />
       )}

@@ -134,7 +134,7 @@ function NavRow({ item, active, collapsed, count, onNavigate }: { item: Item; ac
   );
 
   const cls = cn(
-    "group flex items-center gap-3 rounded-full text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]/45",
+    "group flex items-center gap-3 rounded-full text-left transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]/45 active:scale-[0.98]",
     collapsed ? "size-11 justify-center" : "h-11 w-full pr-2 pl-1.5",
     active ? ACTIVE : "hover:bg-[#fff3ea] dark:hover:bg-white/[0.04]",
     collapsed && active && "[&>span:first-child]:bg-transparent [&>span:first-child]:ring-0",
@@ -193,7 +193,7 @@ export function SideNav({ className, onNavigate }: { className?: string; onNavig
     <motion.aside
       animate={{ width: collapsed ? 76 : 256 }}
       initial={false}
-      transition={{ duration: 0.25, ease: "easeOut" }}
+      transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
       className={cn(
         "relative shrink-0 rounded-tr-[28px] bg-gradient-to-b from-white via-white to-[#fff6ef] ring-1 ring-[#f1e6de] dark:bg-none dark:bg-card dark:ring-white/[0.06]",
         onNavigate && "rounded-none ring-0",
@@ -205,13 +205,13 @@ export function SideNav({ className, onNavigate }: { className?: string; onNavig
           type="button"
           onClick={() => setChoice(!collapsed)}
           aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
-          className="absolute top-[22px] -right-4 z-10 grid size-8 place-items-center rounded-full bg-white text-[#3f2a1f] shadow-[0_4px_14px_-4px_rgba(43,29,22,0.3)] ring-1 ring-[#f1e6de] transition-colors hover:text-[#e2541b] dark:bg-[#2a221e] dark:text-white/80 dark:ring-white/10"
+          className="absolute top-[22px] -right-4 z-10 grid size-8 place-items-center rounded-full bg-white text-[#3f2a1f] shadow-[0_4px_14px_-4px_rgba(43,29,22,0.3)] ring-1 ring-[#f1e6de] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:text-[#e2541b] active:scale-[0.94] dark:bg-[#2a221e] dark:text-white/80 dark:ring-white/10"
         >
           <ChevronsLeft className={cn("size-4 transition-transform", collapsed && "rotate-180")} />
         </button>
       )}
 
-      <nav aria-label="Main" className={cn("h-full overflow-y-auto pt-4 pb-4 [scrollbar-width:none]", collapsed ? "px-4" : "pr-5 pl-3.5")}>
+      <nav aria-label="Main" className={cn("h-full overflow-y-auto overscroll-y-contain pt-4 pb-4 [scrollbar-width:none]", collapsed ? "px-4" : "pr-5 pl-3.5")}>
         {SECTIONS.map((s, i) => (
           <Fragment key={s.label ?? i}>
             {s.label && <SectionLabel label={s.label} collapsed={collapsed} />}

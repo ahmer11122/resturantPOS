@@ -120,7 +120,7 @@ export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
           sideOffset={10}
           collisionPadding={12}
           aria-label="Notifications"
-          className="z-50 flex max-h-[min(480px,calc(100svh-90px))] w-[min(340px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-[18px] bg-white text-foreground shadow-[0_24px_60px_-18px_rgba(43,29,22,0.28)] ring-1 ring-[#efe4dc] outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 dark:bg-popover dark:ring-white/10"
+          className="z-50 flex max-h-[min(480px,calc(100svh-90px))] w-[min(340px,calc(100vw-1.5rem))] origin-(--radix-popover-content-transform-origin) flex-col overflow-hidden rounded-[18px] bg-white text-foreground shadow-[0_24px_60px_-18px_rgba(43,29,22,0.28)] ring-1 ring-[#efe4dc] duration-[160ms] ease-[var(--ease-out)] outline-none data-[state=closed]:pointer-events-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 data-closed:duration-[120ms] data-closed:pointer-events-none dark:bg-popover dark:ring-white/10"
         >
           {/* header */}
           <div className="flex items-start gap-3 border-b border-[#f3ece6] px-4 pt-3 pb-2.5 dark:border-white/[0.07]">
@@ -132,7 +132,7 @@ export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
               type="button"
               onClick={markAll}
               disabled={!unread}
-              className="-mr-1.5 inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-semibold text-[#c2410c] transition-colors hover:bg-[#fff3ea] disabled:pointer-events-none disabled:text-[#c9bcb2] dark:text-[#fdba74] dark:hover:bg-white/[0.06] dark:disabled:text-white/25"
+              className="-mr-1.5 inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-semibold text-[#c2410c] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fff3ea] active:scale-[0.97] disabled:pointer-events-none disabled:text-[#c9bcb2] dark:text-[#fdba74] dark:hover:bg-white/[0.06] dark:disabled:text-white/25"
             >
               <CheckCheck className="size-3.5" /> Mark all read
             </button>
@@ -140,7 +140,7 @@ export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
 
           {/* list */}
           {list.length ? (
-            <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5 [scrollbar-width:thin]">
+            <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-y-contain p-1.5 [scrollbar-width:thin]">
               {list.map((n) => {
                 const Icon = ICON[n.kind];
                 const isNew = !read.has(n.id);
@@ -161,7 +161,7 @@ export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
                         {isNew && <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-[#ea580c]" aria-label="Unread" />}
                       </span>
                       <span className="block text-[11.5px] leading-4 text-[#78716c] dark:text-white/55">{n.body}</span>
-                      <span className="mt-1 block text-[9.5px] font-semibold tracking-[0.08em] text-[#a8a29e] uppercase dark:text-white/55 dark:text-white/35">{n.time}</span>
+                      <span className="mt-1 block text-[9.5px] font-semibold tracking-[0.08em] text-[#a8a29e] uppercase dark:text-white/40">{n.time}</span>
                     </span>
                   </>
                 );
@@ -204,7 +204,7 @@ export function NotificationsMenu({ buttonClass }: { buttonClass: string }) {
               type="button"
               onClick={clearRead}
               disabled={!readCount}
-              className="-mr-2 inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-semibold text-[#c2410c] transition-colors hover:bg-[#fff3ea] disabled:pointer-events-none disabled:text-[#c9bcb2] dark:text-[#fdba74] dark:hover:bg-white/[0.06] dark:disabled:text-white/25"
+              className="-mr-2 inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-semibold text-[#c2410c] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fff3ea] active:scale-[0.97] disabled:pointer-events-none disabled:text-[#c9bcb2] dark:text-[#fdba74] dark:hover:bg-white/[0.06] dark:disabled:text-white/25"
             >
               Clear read <ChevronRight className="size-3.5" />
             </button>
