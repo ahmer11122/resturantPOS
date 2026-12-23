@@ -2,18 +2,20 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { AlertCircle, Armchair, GanttChart, PanelsLeftBottom, Plus, RefreshCw, Search } from "lucide-react";
+import { AlertCircle, Armchair, CalendarDays, GanttChart, PanelsLeftBottom, Plus, RefreshCw, Search } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { STAT_GRID } from "@/components/stat-card-style";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { useTables } from "@/components/tables/tables-store";
+import { apiPatch } from "@/lib/api-client";
 import { useReservations } from "./reservations-store";
 import { BOOKING_STATUS } from "./book-ui";
 import { Timeline, type Shift } from "./timeline";
 import { BookingDialog } from "./booking-dialog";
-import { NewBookingDialog, type FormSeed } from "./booking-form";
+import { NewBookingDialog, type BookingDialogRequest, type FormSeed } from "./booking-form";
 import { ReservationStatCards } from "./reservation-stat-cards";
 import { BookList } from "./book-list";
 import { ReservationCalendar, type CalView } from "./calendar";
@@ -22,10 +24,15 @@ import { cn } from "@/lib/utils";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
 import { ScreenHeading } from "@/components/screen-heading";
 
-type Panel = { kind: "none" } | { kind: "view"; id: string } | { kind: "new"; seed: FormSeed; key: number };
+type Panel =
+  | { kind: "none" }
+  | { kind: "view"; id: string }
+  | { kind: "new"; seed: FormSeed; key: number }
+  | { kind: "edit"; booking: Booking; key: number };
 type View = "book" | "timeline";
 
-const DAYS = 7;
+const STRIP_DAYS = 7;
+const ADVANCE_BOOKING_DAYS = 365;
 const SHIFTS: { id: Shift; label: string }[] = [
   { id: "lunch", label: "Lunch" },
   { id: "dinner", label: "Dinner" },
@@ -58,9 +65,10 @@ function Segmented<T extends string>({ value, options, onChange, label, id }: { 
 }
 
 export function ReservationsScreen() {
+  const queryClient = useQueryClient();
   const { branch, now } = useDashboard();
   const { tables } = useTables();
-  const { bookings, isLoading, isError, error, refetch, setStatus } = useReservations();
+  const { bookings, isLoading, isError, error, refetch } = useReservations();
 
   const [day, setDay] = useState(0);
   const [view, setView] = useState<View>("book");
@@ -70,7 +78,6 @@ export function ReservationsScreen() {
   const nowMin = now ? now.getHours() * 60 + now.getMinutes() : null;
   const todayNow = day === 0 ? nowMin : null;
   const [chosenShift, setShift] = useState<Shift | null>(null);
-  // open on the shift that is running now; other days open on dinner
   const shift: Shift = chosenShift ?? (todayNow !== null && todayNow < 16 * 60 ? "lunch" : "dinner");
 
   const search = useRef<HTMLInputElement>(null);
@@ -94,7 +101,7 @@ export function ReservationsScreen() {
       day: "numeric",
       month: "short",
     });
-    return d < 2 && date ? `${shortDay(d)}, ${date}` : (date ?? shortDay(d));
+    return d < 2 && d >= 0 && date ? `${shortDay(d)}, ${date}` : (date ?? shortDay(d));
   };
   const fullDate =
     dateOf(day)?.toLocaleDateString("en-GB", {
@@ -107,17 +114,35 @@ export function ReservationsScreen() {
   const ofDay = bookings.filter((b) => b.day === day && b.status !== "cancelled");
   const matches = (b: Booking) => !q || b.name.toLowerCase().includes(q) || b.phone.replace(/\s/g, "").includes(q.replace(/\s/g, "")) || b.table.toLowerCase() === q;
   const shown = ofDay.filter(matches);
-  // the calendar keeps cancelled bookings too, marked as such
-  const weekShown = bookings.filter((b) => b.day >= 0 && b.day < DAYS && matches(b));
+  const weekShown = bookings.filter((b) => b.day >= 0 && b.day < ADVANCE_BOOKING_DAYS && matches(b));
 
-  const week = Array.from({ length: DAYS }, (_, d) => bookings.filter((b) => b.day === d && isActive(b)).reduce((a, b) => a + b.guests, 0));
+  const week = Array.from({ length: STRIP_DAYS }, (_, d) => bookings.filter((b) => b.day === d && isActive(b)).reduce((a, b) => a + b.guests, 0));
   const weekTop = Math.max(1, ...week);
 
   const openNew = (seed: FormSeed) => setPanel({ kind: "new", seed, key: Date.now() });
+  const openEdit = (booking: Booking) => setPanel({ kind: "edit", booking, key: Date.now() });
   const selected = panel.kind === "view" ? bookings.find((b) => b.id === panel.id) : undefined;
-  const seat = (b: Booking) => {
-    setStatus(b.id, "arrived");
-    toast.success(`${b.name} seated at ${b.table}`);
+
+  const dialogRequest: BookingDialogRequest | null =
+    panel.kind === "new"
+      ? { mode: "create", seed: panel.seed, key: panel.key }
+      : panel.kind === "edit"
+        ? { mode: "edit", booking: panel.booking, key: panel.key }
+        : null;
+
+  const seat = async (b: Booking) => {
+    try {
+      await apiPatch(`/api/reservations/${encodeURIComponent(b.id)}`, { status: "arrived" });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["reservations"] }),
+        queryClient.invalidateQueries({ queryKey: ["tables"] }),
+      ]);
+      toast.success(`${b.name} seated at ${b.table}`);
+    } catch (err) {
+      toast.error("Could not seat guests", {
+        description: err instanceof Error ? err.message : "Please try again.",
+      });
+    }
   };
 
   const timelineCard = (
@@ -144,7 +169,7 @@ export function ReservationsScreen() {
           nowMin={todayNow}
           onSelect={(id) => setPanel({ kind: "view", id })}
           onEmptySlot={(table, start) => {
-            if (todayNow !== null && start < todayNow - 15) return toast.info("That slot has already passed.");
+            if (day === 0 && todayNow !== null && start < todayNow - 15) return toast.info("That slot has already passed.");
             openNew({ day, table, start });
           }}
         />
@@ -155,12 +180,11 @@ export function ReservationsScreen() {
   return (
     <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
       <div className="space-y-5 p-4 sm:p-6 md:px-px md:pt-px">
-        {/* heading, the week, search and views; 16px above the cards, as on every screen */}
         <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-4">
           <ScreenHeading className="shrink-0" trail={[{ label: "Restaurant" }, { label: "Reservations" }]} title="Reservations" description={`${branch.name} · reservation book`} />
 
-          <div className="order-last flex max-w-full gap-1.5 overflow-x-auto rounded-2xl border bg-muted/40 p-[5px] [scrollbar-width:none] min-[1760px]:order-none" role="tablist" aria-label="Day">
-            {Array.from({ length: DAYS }, (_, d) => (
+          <div className="order-last flex max-w-full items-center gap-1.5 overflow-x-auto rounded-2xl border bg-muted/40 p-[5px] [scrollbar-width:none] min-[1760px]:order-none" role="tablist" aria-label="Day">
+            {Array.from({ length: STRIP_DAYS }, (_, d) => (
               <button
                 key={d}
                 role="tab"
@@ -170,7 +194,7 @@ export function ReservationsScreen() {
                   setPanel({ kind: "none" });
                 }}
                 className={cn(
-                  "w-[84px] shrink-0 rounded-xl px-2.5 pt-[7px] pb-2 text-left text-xs transition-colors",
+                  "w-[84px] shrink-0 rounded-xl px-2.5 pt-[7px] pb-2 text-left text-xs transition-[color,background-color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
                   day === d ? "bg-foreground text-background/70 shadow-[0_6px_14px_-8px_rgba(28,25,23,0.6)]" : "text-muted-foreground hover:bg-background/70",
                 )}
               >
@@ -186,6 +210,14 @@ export function ReservationsScreen() {
                 </span>
               </button>
             ))}
+            {(day < 0 || day >= STRIP_DAYS) && (
+              <span className="inline-flex h-[58px] shrink-0 flex-col justify-center rounded-xl bg-foreground px-3 text-left text-xs text-background/75 shadow-[0_6px_14px_-8px_rgba(28,25,23,0.6)]">
+                <span className="flex items-center gap-1 font-medium">
+                  <CalendarDays className="size-3" /> Selected
+                </span>
+                <b className="mt-0.5 text-[14px] font-semibold text-background tabular-nums">{longLabel(day)}</b>
+              </span>
+            )}
           </div>
 
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2.5 sm:flex-nowrap">
@@ -204,14 +236,14 @@ export function ReservationsScreen() {
                 { id: "timeline", label: "Timeline", icon: GanttChart },
               ]}
             />
-            <Link href="/tables" className="inline-flex h-[42px] items-center gap-1.5 rounded-xl border px-3.5 text-[13.5px] font-medium text-muted-foreground transition-colors hover:text-foreground">
+            <Link href="/tables" className="inline-flex h-[42px] items-center gap-1.5 rounded-xl border px-3.5 text-[13.5px] font-medium text-muted-foreground transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:text-foreground active:scale-[0.97]">
               <Armchair className="size-4" />
               Floor
             </Link>
             <button
               type="button"
               onClick={() => openNew({ day })}
-              className="inline-flex h-[42px] items-center gap-2 rounded-xl bg-brand px-4 text-sm font-semibold whitespace-nowrap text-brand-foreground shadow-[0_8px_18px_-10px_var(--brand)] transition-colors hover:bg-brand/90"
+              className="inline-flex h-[42px] items-center gap-2 rounded-xl bg-brand px-4 text-sm font-semibold whitespace-nowrap text-brand-foreground shadow-[0_8px_18px_-10px_var(--brand)] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-brand/90 active:scale-[0.97]"
             >
               <Plus className="size-4" />
               New booking
@@ -255,7 +287,6 @@ export function ReservationsScreen() {
         <ReservationStatCards bookings={ofDay} today={day === 0} />
 
         {view === "book" ? (
-          // the month grid takes the whole row and carries the chosen day's list itself; day and week sit beside the book
           <div className={cn("grid items-start gap-5", calView === "month" ? "grid-cols-1" : "lg:grid-cols-[minmax(380px,480px)_1fr]")}>
             {calView !== "month" && (
               <BookList
@@ -265,7 +296,7 @@ export function ReservationsScreen() {
                 dateLabel={fullDate}
                 selectedId={selected?.id ?? null}
                 onSelect={(id) => setPanel({ kind: "view", id })}
-                onSeat={seat}
+                onSeat={(b) => void seat(b)}
                 emptyText={q ? "No booking matches your search." : "No bookings for this day yet."}
               />
             )}
@@ -275,7 +306,7 @@ export function ReservationsScreen() {
                 now={now}
                 nowMin={nowMin}
                 day={day}
-                days={DAYS}
+                days={STRIP_DAYS}
                 view={calView}
                 onView={setCalView}
                 onDay={(d) => {
@@ -299,19 +330,22 @@ export function ReservationsScreen() {
         )}
       </div>
 
-      {/* a booking opens in a centred window, like the terminal's add-to-cart */}
-      <BookingDialog booking={selected} dayLabel={selected ? longLabel(selected.day) : ""} onClose={() => setPanel({ kind: "none" })} />
+      <BookingDialog
+        booking={selected}
+        dayLabel={selected ? longLabel(selected.day) : ""}
+        onEdit={openEdit}
+        onClose={() => setPanel({ kind: "none" })}
+      />
 
-      {/* a new booking opens in a centred window too: the form on the left, the floor to pick a table at the right */}
       <NewBookingDialog
-        request={panel.kind === "new" ? { seed: panel.seed, key: panel.key } : null}
-        days={DAYS}
+        request={dialogRequest}
+        days={ADVANCE_BOOKING_DAYS}
         today={dateOf(0)}
         dayLabel={longLabel}
         nowMin={nowMin}
-        onDone={(b) => {
-          setDay(b.day);
-          setPanel({ kind: "view", id: b.id });
+        onDone={(id, targetDay) => {
+          setDay(targetDay);
+          setPanel({ kind: "view", id });
         }}
         onClose={() => setPanel({ kind: "none" })}
       />

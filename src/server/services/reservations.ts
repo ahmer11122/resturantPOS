@@ -1,19 +1,34 @@
-import { and, asc, eq, gt, inArray, lt, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne } from "drizzle-orm";
+import { z } from "zod";
 import { newId } from "@/lib/id";
 import type { CreateReservationInput, UpdateReservationInput } from "@/lib/validators/tables";
+import type { AuthContext } from "@/server/auth/guard";
 import type { PosDb, PosDbOrTx } from "@/server/db";
-import { diningTables, reservations, type ReservationRow } from "@/server/db/schema";
+import { diningTables, orders, reservations, type ReservationRow } from "@/server/db/schema";
+import { publishPosEvent } from "@/server/events/bus";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
+import { getOpenShift, requireOpenShift } from "./shifts";
 import { findBranchTable } from "./tables";
 
 const ACTIVE_RESERVATION_STATUSES = ["booked", "confirmed", "arrived"] as const;
+
+export const depositMethodSchema = z.enum(["Cash", "Card", "JazzCash", "Easypaisa", "Bank"]);
+
+export const recordReservationDepositSchema = z.object({
+  amount: z.number().int().min(1).max(1_000_000),
+  method: depositMethodSchema,
+});
+
+export type RecordReservationDepositInput = z.infer<typeof recordReservationDepositSchema>;
 
 export interface ReservationDto {
   id: string;
   branchId: string;
   tableId: string | null;
   tableNo: string | null;
+  customerId: string | null;
+  linkedOrderId: string | null;
   customerName: string;
   phone: string;
   guests: number;
@@ -25,8 +40,21 @@ export interface ReservationDto {
   note: string;
   depositAmount: number;
   depositPaid: boolean;
+  depositMethod: ReservationRow["depositMethod"];
+  depositPaidAt: number | null;
+  depositShiftId: string | null;
+  depositAppliedOrderId: string | null;
+  depositRefundedAt: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface ReservationDepositCredit {
+  reservationId: string;
+  amount: number;
+  method: ReservationRow["depositMethod"];
+  paidAt: number | null;
+  customerName: string;
 }
 
 function toDto(row: ReservationRow, tableNo: string | null): ReservationDto {
@@ -35,6 +63,8 @@ function toDto(row: ReservationRow, tableNo: string | null): ReservationDto {
     branchId: row.branchId,
     tableId: row.tableId,
     tableNo,
+    customerId: row.customerId ?? null,
+    linkedOrderId: row.linkedOrderId ?? null,
     customerName: row.customerName,
     phone: row.phone,
     guests: row.guests,
@@ -46,6 +76,11 @@ function toDto(row: ReservationRow, tableNo: string | null): ReservationDto {
     note: row.note,
     depositAmount: row.depositAmount,
     depositPaid: row.depositPaid === 1,
+    depositMethod: row.depositMethod ?? null,
+    depositPaidAt: row.depositPaidAt ?? null,
+    depositShiftId: row.depositShiftId ?? null,
+    depositAppliedOrderId: row.depositAppliedOrderId ?? null,
+    depositRefundedAt: row.depositRefundedAt ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -88,7 +123,19 @@ function assertNoOverlap(
   }
 }
 
-export function listReservations(db: PosDb, branchId: string): ReservationDto[] {
+export function listReservations(
+  db: PosDb,
+  branchId: string,
+  opts: { from?: number; to?: number } = {},
+): ReservationDto[] {
+  const conditions = [eq(reservations.branchId, branchId)];
+  if (opts.from !== undefined) {
+    conditions.push(gte(reservations.startsAt, opts.from));
+  }
+  if (opts.to !== undefined) {
+    conditions.push(lte(reservations.startsAt, opts.to));
+  }
+
   const rows = db
     .select({
       reservation: reservations,
@@ -96,7 +143,7 @@ export function listReservations(db: PosDb, branchId: string): ReservationDto[] 
     })
     .from(reservations)
     .leftJoin(diningTables, eq(reservations.tableId, diningTables.id))
-    .where(eq(reservations.branchId, branchId))
+    .where(and(...conditions))
     .orderBy(asc(reservations.startsAt))
     .all();
 
@@ -107,7 +154,7 @@ export function createReservation(
   db: PosDb,
   opts: { branchId: string; actorId: string; input: CreateReservationInput },
 ): ReservationDto {
-  return db.transaction((tx) => {
+  const created = db.transaction((tx) => {
     const p = opts.input;
     const tableRef = p.tableId ?? p.tableNo;
     let tableId: string | null = null;
@@ -146,6 +193,7 @@ export function createReservation(
         note: p.note,
         depositAmount: p.depositAmount,
         depositPaid: p.depositPaid ? 1 : 0,
+        depositPaidAt: p.depositPaid ? now : null,
         createdAt: now,
         updatedAt: now,
       })
@@ -168,16 +216,24 @@ export function createReservation(
       summary: `Booked ${tableNo ? `Table ${tableNo} for ` : ""}${p.customerName} (${p.guests} guests)`,
     });
 
-    const created = tx.select().from(reservations).where(eq(reservations.id, id)).get()!;
-    return toDto(created, tableNo);
+    const row = tx.select().from(reservations).where(eq(reservations.id, id)).get()!;
+    return toDto(row, tableNo);
   });
+
+  publishPosEvent(opts.branchId, "reservation.updated", {
+    reservationId: created.id,
+    action: "created",
+    tableId: created.tableId,
+  });
+
+  return created;
 }
 
 export function updateReservation(
   db: PosDb,
   opts: { branchId: string; actorId: string; id: string; patch: UpdateReservationInput },
 ): ReservationDto {
-  return db.transaction((tx) => {
+  const updated = db.transaction((tx) => {
     const existing = tx
       .select()
       .from(reservations)
@@ -245,7 +301,10 @@ export function updateReservation(
     if (p.occasion !== undefined) values.occasion = p.occasion;
     if (p.note !== undefined) values.note = p.note;
     if (p.depositAmount !== undefined) values.depositAmount = p.depositAmount;
-    if (p.depositPaid !== undefined) values.depositPaid = p.depositPaid ? 1 : 0;
+    if (p.depositPaid !== undefined) {
+      values.depositPaid = p.depositPaid ? 1 : 0;
+      if (p.depositPaid && !existing.depositPaidAt) values.depositPaidAt = now;
+    }
 
     tx.update(reservations).set(values).where(eq(reservations.id, existing.id)).run();
 
@@ -281,7 +340,194 @@ export function updateReservation(
       summary: `Updated reservation for ${p.customerName ?? existing.customerName} (${nextStatus})`,
     });
 
-    const updated = tx.select().from(reservations).where(eq(reservations.id, existing.id)).get()!;
-    return toDto(updated, nextTableNo);
+    const row = tx.select().from(reservations).where(eq(reservations.id, existing.id)).get()!;
+    return toDto(row, nextTableNo);
   });
+
+  publishPosEvent(opts.branchId, "reservation.updated", {
+    reservationId: updated.id,
+    action: "updated",
+    status: updated.status,
+    tableId: updated.tableId,
+  });
+
+  return updated;
+}
+
+/**
+ * Records a verified deposit payment on a reservation.
+ * Cash deposits strictly require an open shift so drawer cash reconciles in the Z-report.
+ */
+export function recordReservationDeposit(
+  db: PosDb,
+  opts: { auth: AuthContext; id: string; input: RecordReservationDepositInput },
+): ReservationDto {
+  const updated = db.transaction((tx) => {
+    const { auth, id, input } = opts;
+    const existing = tx
+      .select()
+      .from(reservations)
+      .where(and(eq(reservations.id, id), eq(reservations.branchId, auth.branchId)))
+      .get();
+    if (!existing) {
+      throw new ApiError(404, "RESERVATION_NOT_FOUND", `Reservation "${id}" not found`);
+    }
+    if (existing.status === "cancelled" || existing.status === "no-show") {
+      throw new ApiError(
+        409,
+        "RESERVATION_CLOSED",
+        "Cannot record a deposit for a cancelled or no-show reservation",
+      );
+    }
+    if (existing.depositPaid === 1 && existing.depositPaidAt !== null) {
+      throw new ApiError(
+        409,
+        "DEPOSIT_ALREADY_PAID",
+        "Deposit has already been recorded for this reservation",
+      );
+    }
+
+    const openShift =
+      input.method === "Cash"
+        ? requireOpenShift(tx, auth.branchId)
+        : getOpenShift(tx, auth.branchId);
+
+    const now = Date.now();
+    const nextStatus = existing.status === "booked" ? "confirmed" : existing.status;
+
+    tx.update(reservations)
+      .set({
+        depositAmount: input.amount,
+        depositPaid: 1,
+        depositMethod: input.method,
+        depositPaidAt: now,
+        depositShiftId: openShift?.id ?? null,
+        status: nextStatus,
+        updatedAt: now,
+      })
+      .where(eq(reservations.id, existing.id))
+      .run();
+
+    writeAuditLog(tx, {
+      branchId: auth.branchId,
+      actorId: auth.member.id,
+      kind: "reservation_deposit_paid",
+      entityType: "reservation",
+      entityId: existing.id,
+      amount: input.amount,
+      summary: `Recorded Rs ${input.amount} (${input.method}) deposit for ${existing.customerName}`,
+      meta: {
+        method: input.method,
+        shiftId: openShift?.id ?? null,
+        previousStatus: existing.status,
+        nextStatus,
+      },
+    });
+
+    const row = tx.select().from(reservations).where(eq(reservations.id, existing.id)).get()!;
+    const tableNo = row.tableId
+      ? (tx
+          .select({ tableNo: diningTables.tableNo })
+          .from(diningTables)
+          .where(eq(diningTables.id, row.tableId))
+          .get()?.tableNo ?? null)
+      : null;
+
+    return toDto(row, tableNo);
+  });
+
+  publishPosEvent(opts.auth.branchId, "reservation.updated", {
+    reservationId: updated.id,
+    action: "deposit",
+    tableId: updated.tableId,
+    depositAmount: updated.depositAmount,
+    depositMethod: updated.depositMethod,
+  });
+
+  return updated;
+}
+
+/**
+ * Looks up an unapplied, unrefunded paid reservation deposit applicable to an order.
+ * Checks explicit `linkedOrderId` first, then falls back to an `arrived` reservation on the same table.
+ */
+export function getReservationDepositCreditForOrder(
+  dbOrTx: PosDbOrTx,
+  branchId: string,
+  orderId: string,
+): ReservationDepositCredit | null {
+  const direct = dbOrTx
+    .select({
+      id: reservations.id,
+      depositAmount: reservations.depositAmount,
+      depositMethod: reservations.depositMethod,
+      depositPaidAt: reservations.depositPaidAt,
+      customerName: reservations.customerName,
+    })
+    .from(reservations)
+    .where(
+      and(
+        eq(reservations.branchId, branchId),
+        eq(reservations.linkedOrderId, orderId),
+        eq(reservations.depositPaid, 1),
+        gt(reservations.depositAmount, 0),
+        isNull(reservations.depositAppliedOrderId),
+        isNull(reservations.depositRefundedAt),
+      ),
+    )
+    .orderBy(desc(reservations.depositPaidAt))
+    .get();
+
+  if (direct) {
+    return {
+      reservationId: direct.id,
+      amount: direct.depositAmount,
+      method: direct.depositMethod ?? null,
+      paidAt: direct.depositPaidAt ?? null,
+      customerName: direct.customerName,
+    };
+  }
+
+  const orderRow = dbOrTx
+    .select({ tableId: orders.tableId })
+    .from(orders)
+    .where(and(eq(orders.id, orderId), eq(orders.branchId, branchId)))
+    .get();
+
+  if (!orderRow?.tableId) {
+    return null;
+  }
+
+  const byTable = dbOrTx
+    .select({
+      id: reservations.id,
+      depositAmount: reservations.depositAmount,
+      depositMethod: reservations.depositMethod,
+      depositPaidAt: reservations.depositPaidAt,
+      customerName: reservations.customerName,
+    })
+    .from(reservations)
+    .where(
+      and(
+        eq(reservations.branchId, branchId),
+        eq(reservations.tableId, orderRow.tableId),
+        eq(reservations.status, "arrived"),
+        eq(reservations.depositPaid, 1),
+        gt(reservations.depositAmount, 0),
+        isNull(reservations.depositAppliedOrderId),
+        isNull(reservations.depositRefundedAt),
+      ),
+    )
+    .orderBy(desc(reservations.depositPaidAt))
+    .get();
+
+  if (!byTable) return null;
+
+  return {
+    reservationId: byTable.id,
+    amount: byTable.depositAmount,
+    method: byTable.depositMethod ?? null,
+    paidAt: byTable.depositPaidAt ?? null,
+    customerName: byTable.customerName,
+  };
 }

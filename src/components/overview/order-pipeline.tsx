@@ -7,18 +7,34 @@ import { Check, ChefHat, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, Ha
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
 import { useOverviewReport } from "@/hooks/use-reports-query";
 import { getSettings } from "@/lib/settings";
+import type { MenuItem } from "@/lib/menu-data";
+import { type KitchenItem, type ServiceType, type Station } from "@/lib/pos-data";
+import { rs } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import { KEY, PAPER, PAPER_SHADOW, RAIL, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "@/components/kitchen/kot-paper";
+import { SegmentedControl } from "./segmented-control";
 
 /** Settings › Kitchen: target and warning minutes. */
 const lateAfter = () => getSettings().kdsTarget * 60;
 const warnAfter = () => Math.min(getSettings().kdsWarn, getSettings().kdsTarget) * 60;
-import { useMenu } from "@/components/menu/menu-store";
-import { STATION_CAPACITY } from "@/lib/overview-data";
-import { type KitchenItem, type ServiceType, type Station } from "@/lib/pos-data";
-import { rs } from "@/lib/format";
-import { cn } from "@/lib/utils";
-import { priced } from "./recent-orders";
-import { KEY, PAPER, PAPER_SHADOW, RAIL, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "@/components/kitchen/kot-paper";
-import { SegmentedControl } from "./segmented-control";
+
+/** Kitchen tickets each station can hold before it backs up. */
+export const STATION_CAPACITY = { Kitchen: 8, BBQ: 6, Tandoor: 6, Bar: 4 } as const;
+
+export function customerOf(id: string, source: string) {
+  const who = source.split(" · ")[1]?.trim() ?? "";
+  if (who) return /^[A-Z]\d+$/.test(who) ? `Table ${who}` : who;
+  return source.trim() || id;
+}
+
+/** Menu item and price for a kitchen line, matched by name and the size in its detail. */
+export function priced(menu: MenuItem[], k: KitchenItem) {
+  const item = menu.find((m) => m.name === k.name);
+  if (!item) return { item: undefined, variant: undefined, total: 0 };
+  const size = k.detail?.split(" · ")[0];
+  const variant = item.variants?.find((v) => v.label === size) ?? item.variants?.[0];
+  return { item, variant, total: (variant?.price ?? item.price) * k.qty };
+}
 
 /** The unified card look for this dashboard: white, hairline ring, soft ambient depth. */
 export const PANEL =
@@ -227,8 +243,8 @@ interface BoardRow {
   items: string[];
   /** the dishes as the kitchen sees them (size, notes, ticked off) */
   lines: KitchenItem[];
-  /** bill for the order, from menu prices */
-  total?: number;
+  /** bill total from the linked server order, or null when unavailable */
+  total: number | null;
   count: number;
   late: boolean;
   /** shown time, bar fill (0–1), bar colour and the note beside the time */
@@ -255,7 +271,9 @@ function whereOf(source: string, type: ServiceType) {
 
 function rowOf(t: LiveTicket): BoardRow {
   const [, who = ""] = t.source.split(" · ");
-  const base = { id: t.id, name: who || t.source, where: whereOf(t.source, t.type), type: t.type, items: t.items.map((i) => i.name), lines: t.items, count: t.items.reduce((a, i) => a + i.qty, 0), age: t.elapsed + t.waitingSec };
+  const rawTotal = (t as LiveTicket & { orderTotal?: number | null }).orderTotal;
+  const total = typeof rawTotal === "number" && Number.isFinite(rawTotal) ? rawTotal : null;
+  const base = { id: t.id, name: who || t.source, where: whereOf(t.source, t.type), type: t.type, items: t.items.map((i) => i.name), lines: t.items, total, count: t.items.reduce((a, i) => a + i.qty, 0), age: t.elapsed + t.waitingSec };
   if (t.status === "new") {
     const late = t.elapsed > ACCEPT_SEC;
     return { ...base, stage: "new", late, time: t.elapsed, fill: Math.min(1, t.elapsed / ACCEPT_SEC), tone: late ? RED : GREEN, note: late ? `${mins(t.elapsed - ACCEPT_SEC)} late` : "accept", noteTone: late ? "text-[#b91c1c] font-semibold dark:text-[#fca5a5]" : undefined };
@@ -383,7 +401,7 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
         </span>
         <span className="mt-[3px] flex items-baseline justify-between text-[11px] text-kot-faint">
           <span>BILL</span>
-          <span className="tabular-nums">{r.total ? rs(r.total) : "—"}</span>
+          <span className="tabular-nums">{r.total !== null ? rs(r.total) : "—"}</span>
         </span>
       </div>
 
@@ -408,7 +426,6 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
 
 export function LiveOrders({ query = "", focus: controlledFocus, onFocus }: { query?: string; focus?: Focus; onFocus?: (f: Focus) => void }) {
   const { tickets, advance, undoBump } = useKitchen();
-  const { items: menu } = useMenu();
   const flow = useOrderFlow();
   const [channel, setChannel] = useState<Channel>("all");
   const [internalFocus, setInternalFocus] = useState<Focus>(null);
@@ -418,13 +435,8 @@ export function LiveOrders({ query = "", focus: controlledFocus, onFocus }: { qu
   const setFocus = onFocus ?? setInternalFocus;
 
   const rows = useMemo<BoardRow[]>(() => {
-    return tickets
-      .map((t) => ({
-        ...rowOf(t),
-        total: t.items.reduce((a, k) => a + priced(menu, k).total, 0),
-      }))
-      .sort((a, b) => b.age - a.age);
-  }, [tickets, menu]);
+    return tickets.map(rowOf).sort((a, b) => b.age - a.age);
+  }, [tickets]);
 
   const term = query.trim().toLowerCase();
   const inFocus = (r: BoardRow) => (focus === "late" ? r.late : focus ? r.stage === focus : true);
