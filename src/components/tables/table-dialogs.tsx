@@ -1,12 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { Pencil } from "lucide-react";
+import { Pencil, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { MIN_SEATS } from "@/lib/floor-layout";
 import { cn } from "@/lib/utils";
 import { useTables, type LiveTable } from "./tables-store";
@@ -15,6 +15,10 @@ import { FloorSelect, SeatPicker, TABLES_PRIMARY, useNumberCheck } from "./layou
 
 const PRESS =
   "active:scale-[0.97] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]";
+const PREVIEW_MAT =
+  "bg-[#faf8f5] [background-image:radial-gradient(rgba(28,25,23,0.08)_1px,transparent_1px)] [background-size:16px_16px] dark:bg-white/[0.025] dark:[background-image:radial-gradient(rgba(255,255,255,0.08)_1px,transparent_1px)]";
+const CLOSE_BTN =
+  "grid size-9 shrink-0 place-items-center rounded-full border border-transparent text-muted-foreground transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-border hover:bg-muted hover:text-foreground active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]/60";
 
 /** Edit one table from the list: number, seats and floor, with a live picture of the table. */
 export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTable; onClose: () => void; onRenamed: (no: string) => void }) {
@@ -44,23 +48,34 @@ export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTabl
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="gap-0 overflow-hidden rounded-[28px] p-0 sm:max-w-[760px]">
+      <DialogContent showCloseButton={false} className="gap-0 overflow-hidden rounded-[28px] p-0 sm:max-w-[760px]">
         <form onSubmit={save} className="grid max-h-[90svh] grid-rows-[auto_minmax(0,1fr)_auto]">
-          <div className="flex items-start gap-4 border-b px-6 pt-6 pb-5">
-            <span className="grid size-12 shrink-0 place-items-center rounded-2xl bg-muted text-foreground">
-              <Pencil className="size-5" />
-            </span>
-            <div className="min-w-0 pr-8">
-              <DialogTitle className="text-xl font-semibold tracking-tight">Edit {tableName(table.no)}</DialogTitle>
-              <DialogDescription className="mt-1 flex items-center gap-2">
-                Change the number, seats or floor.
-                <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium", s.chip)}>
-                  <span className={cn("size-1.5 rounded-full", s.dot)} />
-                  {s.label}
-                </span>
-              </DialogDescription>
+          <header className="flex items-center justify-between gap-4 border-b px-6 py-5">
+            <div className="flex min-w-0 items-center gap-3.5">
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-[#f2c3a5]/65 bg-[#fff4ec] text-[#ea580c] dark:border-[#f26b2a]/25 dark:bg-[#f26b2a]/12 dark:text-[#ff8a4c]">
+                <Pencil className="size-4.5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <DialogTitle className="text-[18px] leading-tight font-semibold tracking-[-0.02em]">
+                    Edit {tableName(table.no)}
+                  </DialogTitle>
+                  <span className={cn("inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium", s.chip)}>
+                    <span className={cn("size-1.5 rounded-full", s.dot)} aria-hidden="true" />
+                    {s.label}
+                  </span>
+                </div>
+                <DialogDescription className="mt-0.5 text-[13px] text-muted-foreground">
+                  Change the number, seats or floor.
+                </DialogDescription>
+              </div>
             </div>
-          </div>
+            <DialogClose asChild>
+              <button type="button" aria-label="Close dialog" className={CLOSE_BTN}>
+                <X className="size-4" aria-hidden="true" />
+              </button>
+            </DialogClose>
+          </header>
 
           <div className="grid min-h-0 overflow-y-auto overscroll-contain md:grid-cols-[minmax(0,1fr)_280px]">
             <div className="space-y-6 p-6">
@@ -100,13 +115,13 @@ export function EditTableDialog({ table, onClose, onRenamed }: { table: LiveTabl
               </div>
             </div>
 
-            <div className="flex flex-col border-t bg-[#faf6f0] p-6 md:border-t-0 md:border-l dark:bg-white/[0.03]">
-              <p className="text-xs font-medium text-muted-foreground">Preview</p>
+            <aside aria-label="Live preview" className={cn("flex flex-col border-t p-6 md:border-t-0 md:border-l", PREVIEW_MAT)}>
+              <p className="text-xs font-medium text-muted-foreground">Live preview</p>
               <div className="my-3 grid flex-1 place-items-center">
                 <TableIllustration key={seats} no={code || table.no} seats={seats} fit={{ w: 230, h: 190 }} wood />
               </div>
               <p className="text-[11px] leading-relaxed text-muted-foreground">Drag it on the floor plan (Arrange tables) to move it around.</p>
-            </div>
+            </aside>
           </div>
 
           <div className="flex flex-col-reverse gap-2 border-t bg-muted/40 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
