@@ -78,7 +78,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     const id = (serverBranch?.id ?? (branchId === "all" ? "gulberg" : branchId)) as BranchId;
     return {
       id,
-      name: serverBranch?.name ?? "Gulberg",
+      name: serverBranch?.name ?? "Main branch",
       meta: "Main branch",
       share: 1,
       avgMod: 1,

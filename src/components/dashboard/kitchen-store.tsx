@@ -153,9 +153,6 @@ export const orderIdOf = (ticketId: string) => ticketId.split("-")[0];
 
 const Ctx = createContext<KitchenState | null>(null);
 
-// typical prep times so the average is meaningful before anything is served in this session
-const BASELINE_PREP = [11 * 60, 13 * 60, 9 * 60 + 30, 12 * 60];
-
 function mapServiceType(t: ServerTicketDto["serviceType"]): ServiceType {
   return t === "foodpanda" ? "delivery" : t;
 }
@@ -718,8 +715,10 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
     return [...totals.values()].sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name));
   }, [serverMapped, activeList]);
 
-  const prepTimes = [...served.map((s) => s.prepSec), ...BASELINE_PREP];
-  const avgPrepSec = Math.round(prepTimes.reduce((a, b) => a + b, 0) / prepTimes.length);
+  const prepTimes = served.map((s) => s.prepSec).filter((s) => s > 0);
+  const avgPrepSec = prepTimes.length
+    ? Math.round(prepTimes.reduce((a, b) => a + b, 0) / prepTimes.length)
+    : 0;
 
   const value: KitchenState = {
     tickets,

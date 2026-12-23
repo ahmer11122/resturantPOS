@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { getBusinessDate } from "@/lib/business-date";
-import { upcomingBills, type CatId, type PayId, type UpcomingBill } from "@/lib/expenses-data";
+import type { CatId, ExpenseBranch, PayId, UpcomingBill } from "@/lib/expenses-data";
 import { newId } from "@/lib/id";
 import type {
   CreateExpenseInput,
@@ -710,29 +710,135 @@ export function deleteExpense(
   });
 }
 
+function toExpenseBranch(branchId: string): ExpenseBranch {
+  if (branchId === "gulberg" || branchId === "dha" || branchId === "johar" || branchId === "all") {
+    return branchId;
+  }
+  return "gulberg";
+}
+
+function slugPart(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 20) || "item";
+}
+
+function clampedMonthDueMs(year: number, monthIndex: number, dayOfMonth: number): number {
+  const lastDay = new Date(year, monthIndex + 1, 0).getDate();
+  return new Date(year, monthIndex, Math.min(dayOfMonth, lastDay)).getTime();
+}
+
+/**
+ * Upcoming bills derived strictly from real approved SQLite expenses:
+ * 1) Unpaid or partially paid credit expenses carrying a `dueBy` timestamp (`id: due-<expenseId>`)
+ * 2) Next monthly cycle of recurring expenses (`isRecurring = 1`) not yet recorded for that cycle
+ */
 export function getUpcomingBranchBills(
   db: PosDb,
   branchId: string,
 ): { bills: UpcomingBill[] } {
-  const paidRows = db
-    .select({ recurringKey: expenses.recurringKey })
+  const rows = db
+    .select({
+      id: expenses.id,
+      branchId: expenses.branchId,
+      title: expenses.title,
+      vendor: expenses.vendor,
+      category: expenses.category,
+      amount: expenses.amount,
+      paidAmount: expenses.paidAmount,
+      dueBy: expenses.dueBy,
+      isRecurring: expenses.isRecurring,
+      recurringKey: expenses.recurringKey,
+      spentAt: expenses.spentAt,
+    })
     .from(expenses)
     .where(
       and(
         eq(expenses.branchId, branchId),
+        eq(expenses.status, "approved"),
         isNull(expenses.deletedAt),
-        isNotNull(expenses.recurringKey),
       ),
     )
+    .orderBy(desc(expenses.spentAt))
     .all();
 
   const paidKeys = new Set(
-    paidRows.map((r) => r.recurringKey).filter((k): k is string => Boolean(k)),
+    rows.map((r) => r.recurringKey).filter((k): k is string => Boolean(k)),
   );
 
-  const bills = upcomingBills(Date.now()).filter(
-    (b) => (b.branch === branchId || b.branch === "all") && !paidKeys.has(b.id),
-  );
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  const todayMidnight = todayStart.getTime();
 
+  const bills: UpcomingBill[] = [];
+
+  // 1) Open credit / unpaid balances with an explicit due date
+  for (const row of rows) {
+    if (row.paidAmount < row.amount && row.dueBy != null) {
+      bills.push({
+        id: `due-${row.id}`,
+        what: row.title,
+        who: row.vendor,
+        cat: row.category,
+        branch: toExpenseBranch(row.branchId),
+        due: row.dueBy,
+        amount: row.amount - row.paidAmount,
+      });
+    }
+  }
+
+  // 2) Next monthly cycle for each recurring expense series (latest occurrence only)
+  const latestRecurringByKey = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) {
+    if (row.isRecurring !== 1) continue;
+    const rawKey = row.recurringKey?.replace(/-\d{4}-\d{1,2}$/, "");
+    const baseKey = (
+      rawKey && rawKey.length > 0
+        ? rawKey
+        : `${row.category}-${slugPart(row.vendor)}-${slugPart(row.title)}`
+    ).slice(0, 64);
+    if (!latestRecurringByKey.has(baseKey)) {
+      latestRecurringByKey.set(baseKey, row);
+    }
+  }
+
+  for (const [baseKey, row] of latestRecurringByKey.entries()) {
+    const lastDate = new Date(row.spentAt);
+    const dayOfMonth = lastDate.getDate();
+    let year = lastDate.getFullYear();
+    let month = lastDate.getMonth() + 1;
+
+    let dueMs = clampedMonthDueMs(year, month, dayOfMonth);
+    while (dueMs < todayMidnight) {
+      month += 1;
+      if (month > 11) {
+        month = 0;
+        year += 1;
+      }
+      dueMs = clampedMonthDueMs(year, month, dayOfMonth);
+    }
+
+    const dueDate = new Date(dueMs);
+    const cycleId = `${baseKey}-${dueDate.getFullYear()}-${dueDate.getMonth() + 1}`;
+    const alreadySameMonth =
+      lastDate.getFullYear() === dueDate.getFullYear() &&
+      lastDate.getMonth() === dueDate.getMonth();
+
+    if (!paidKeys.has(cycleId) && !alreadySameMonth) {
+      bills.push({
+        id: cycleId,
+        what: row.title,
+        who: row.vendor,
+        cat: row.category,
+        branch: toExpenseBranch(row.branchId),
+        due: dueMs,
+        amount: row.amount,
+      });
+    }
+  }
+
+  bills.sort((a, b) => a.due - b.due || b.amount - a.amount);
   return { bills };
 }

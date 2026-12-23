@@ -482,31 +482,91 @@ describe("SLICE-09 Unified Expenses & Approvals, Vendor Dues & 1-to-1 Drawer Pay
     );
     expect(blockDel.status).toBe(409);
 
-    // Upcoming bills exclude a bill once paid with its recurringKey
+    // Upcoming bills are derived strictly from real SQLite rows (recurring + unpaid credit with dueBy)
+    const upEmpty = await expensesUpcomingGet(
+      lanReq("/api/expenses/upcoming", { cookie: managerCookie }),
+      {},
+    );
+    expect(upEmpty.status).toBe(200);
+    expect(
+      ((await upEmpty.json()) as { data: { bills: unknown[] } }).data.bills,
+    ).toEqual([]);
+
+    const now = Date.now();
+    const lastMonth = new Date(now);
+    lastMonth.setMonth(lastMonth.getMonth() - 1);
+    const inThreeDays = now + 3 * 86_400_000;
+
+    const prevRecurringRes = await expensesPost(
+      lanReq("/api/expenses", {
+        method: "POST",
+        cookie: managerCookie,
+        body: {
+          title: "Rent · Gulberg branch",
+          vendor: "Gulberg Properties",
+          category: "rent",
+          payMethod: "bank",
+          amount: 250000,
+          isRecurring: true,
+          recurringKey: "rent-gul-prev",
+          spentAt: lastMonth.getTime(),
+        },
+      }),
+      {},
+    );
+    expect(prevRecurringRes.status).toBe(201);
+
+    const creditRes = await expensesPost(
+      lanReq("/api/expenses", {
+        method: "POST",
+        cookie: managerCookie,
+        body: {
+          title: "Mutton bulk delivery",
+          vendor: "Butt Meat Shop",
+          category: "ing",
+          payMethod: "bank",
+          amount: 40000,
+          paidAmount: 0,
+          dueBy: inThreeDays,
+        },
+      }),
+      {},
+    );
+    expect(creditRes.status).toBe(201);
+    const creditExpenseId = (
+      (await creditRes.json()) as { data: { expense: { id: string } } }
+    ).data.expense.id;
+
+    // Upcoming bills return both the next recurring cycle and the unpaid credit bill
     const upBefore = await expensesUpcomingGet(
       lanReq("/api/expenses/upcoming", { cookie: managerCookie }),
       {},
     );
     expect(upBefore.status).toBe(200);
-    const firstBill = (
+    const upcomingList = (
       (await upBefore.json()) as {
         data: { bills: Array<{ id: string; what: string; who: string; cat: string; amount: number }> };
       }
-    ).data.bills[0]!;
-    expect(firstBill).toBeTruthy();
+    ).data.bills;
+    expect(upcomingList).toHaveLength(2);
+    const dueBill = upcomingList.find((b) => b.id === `due-${creditExpenseId}`);
+    const recurringBill = upcomingList.find((b) => b.id !== `due-${creditExpenseId}`);
+    expect(dueBill?.amount).toBe(40000);
+    expect(recurringBill?.what).toBe("Rent · Gulberg branch");
 
+    // Paying the recurring bill with its cycle recurringKey removes it from upcoming
     const payBillRes = await expensesPost(
       lanReq("/api/expenses", {
         method: "POST",
         cookie: managerCookie,
         body: {
-          title: firstBill.what,
-          vendor: firstBill.who,
-          category: firstBill.cat,
+          title: recurringBill!.what,
+          vendor: recurringBill!.who,
+          category: recurringBill!.cat,
           payMethod: "bank",
-          amount: firstBill.amount,
+          amount: recurringBill!.amount,
           isRecurring: true,
-          recurringKey: firstBill.id,
+          recurringKey: recurringBill!.id,
         },
       }),
       {},
@@ -515,14 +575,36 @@ describe("SLICE-09 Unified Expenses & Approvals, Vendor Dues & 1-to-1 Drawer Pay
     const paidBillId = ((await payBillRes.json()) as { data: { expense: { id: string } } }).data
       .expense.id;
 
-    const upAfter = await expensesUpcomingGet(
+    const upAfterRecurring = await expensesUpcomingGet(
       lanReq("/api/expenses/upcoming", { cookie: managerCookie }),
       {},
     );
-    const remainingIds = (
-      (await upAfter.json()) as { data: { bills: Array<{ id: string }> } }
+    const afterRecurringIds = (
+      (await upAfterRecurring.json()) as { data: { bills: Array<{ id: string }> } }
     ).data.bills.map((b) => b.id);
-    expect(remainingIds).not.toContain(firstBill.id);
+    expect(afterRecurringIds).not.toContain(recurringBill!.id);
+    expect(afterRecurringIds).toContain(`due-${creditExpenseId}`);
+
+    // Settling the credit expense removes its `due-<id>` entry from upcoming
+    const settleCreditRes = await expensePayPost(
+      lanReq(`/api/expenses/${creditExpenseId}/pay`, {
+        method: "POST",
+        cookie: managerCookie,
+        body: { amount: 40000, payMethod: "bank" },
+      }),
+      { params: Promise.resolve({ id: creditExpenseId }) },
+    );
+    expect(settleCreditRes.status).toBe(200);
+
+    const upAfterAll = await expensesUpcomingGet(
+      lanReq("/api/expenses/upcoming", { cookie: managerCookie }),
+      {},
+    );
+    const afterAllIds = (
+      (await upAfterAll.json()) as { data: { bills: Array<{ id: string }> } }
+    ).data.bills.map((b) => b.id);
+    expect(afterAllIds).not.toContain(recurringBill!.id);
+    expect(afterAllIds).not.toContain(`due-${creditExpenseId}`);
 
     // Patch metadata & soft-delete unlinked bank expense cleanly
     const patchRes = await expensePatch(

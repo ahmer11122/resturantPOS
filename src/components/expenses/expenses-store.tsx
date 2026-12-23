@@ -388,6 +388,11 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
     (id: string) => {
       const b = billsRef.current.find((x) => x.id === id);
       if (!b) return undefined;
+      if (b.id.startsWith("due-")) {
+        const expenseId = b.id.slice(4);
+        settle(expenseId, b.amount, "bank");
+        return expensesRef.current.find((x) => x.id === expenseId);
+      }
       return createExpenseRemote(
         {
           at: Date.now(),
@@ -404,7 +409,7 @@ export function ExpensesProvider({ children }: { children: ReactNode }) {
         b.id,
       );
     },
-    [createExpenseRemote],
+    [createExpenseRemote, settle],
   );
 
   const approve = useCallback(
