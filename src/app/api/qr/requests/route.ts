@@ -24,6 +24,20 @@ export const POST = withHandler(async (req: NextRequest) => {
       tableNo: result.tableNo,
       kind: result.request.kind,
     });
+    if (result.tableUpdated) {
+      publishPosEvent(result.branchId, "table.updated", {
+        tableId: result.tableId,
+        tableNo: result.tableNo,
+        status: result.tableStatus,
+      });
+    }
+    if (result.notificationCreated && result.notificationKind) {
+      publishPosEvent(result.branchId, "notification.created", {
+        kind: result.notificationKind,
+        entityId: result.request.id,
+        tableNo: result.tableNo,
+      });
+    }
   }
 
   return ok(

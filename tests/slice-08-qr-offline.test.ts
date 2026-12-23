@@ -43,8 +43,10 @@ import { resetPinRateLimits } from "@/server/auth/rate-limit";
 import { SESSION_COOKIE_NAME } from "@/server/auth/session";
 import { closeDb, getDb } from "@/server/db";
 import {
+  branches,
   diningTables,
   kitchenTickets,
+  notifications,
   orders,
   qrOrders,
   stockMovements,
@@ -527,11 +529,23 @@ describe("SLICE-08 QR Guest Menu (Stable Table Tokens, Auto-KOT, Guest SSE) & De
       {},
     );
 
+    // Requesting the bill without an active open order returns 409 NO_ACTIVE_BILL
+    const noBillRes = await qrRequestsPost(
+      lanReq("/api/qr/requests", {
+        method: "POST",
+        body: { tableToken: t1Token, table: "T1", kind: "bill" },
+      }),
+      {},
+    );
+    expect(noBillRes.status).toBe(409);
+    const noBillBody = (await noBillRes.json()) as { error: { code: string } };
+    expect(noBillBody.error.code).toBe("NO_ACTIVE_BILL");
+
     // Activity on T1 MUST arrive on T1's stream (and none of T2's events should appear before it)
     const t1ReqRes = await qrRequestsPost(
       lanReq("/api/qr/requests", {
         method: "POST",
-        body: { tableToken: t1Token, table: "T1", kind: "bill" },
+        body: { tableToken: t1Token, table: "T1", kind: "waiter" },
       }),
       {},
     );
@@ -590,6 +604,169 @@ describe("SLICE-08 QR Guest Menu (Stable Table Tokens, Auto-KOT, Guest SSE) & De
     expect(combined).toContain("event: kitchen.ticket.updated");
     expect(combined).toContain("event: token.revoked");
     ac.abort();
+  });
+
+  it("enforces branch pause, isolates table sessions, keeps per-round kitchen stages, returns real bill, and handles bill requests", async () => {
+    const managerCookie = await loginAs("S-02", "1234");
+    const waiterCookie = await loginAs("S-03", "3333");
+    const t1Token = getTableToken("T1");
+    const db = getDb();
+
+    await settingsPatch(
+      lanReq("/api/settings", {
+        method: "PATCH",
+        cookie: managerCookie,
+        body: { prefs: { qrMode: "auto", qrOpen: true } },
+      }),
+      {},
+    );
+
+    // 1. Paused branch rejects QR ordering with 409 BRANCH_PAUSED and marks public menu view-only
+    db.update(branches).set({ isOpen: 0 }).run();
+    const pausedPub = await qrPublicGet(
+      lanReq(`/api/qr/public?t=T1&token=${encodeURIComponent(t1Token)}`),
+      {},
+    );
+    expect(pausedPub.status).toBe(200);
+    const pausedPubBody = (await pausedPub.json()) as {
+      data: { branchOpen: boolean; config: { open: boolean } };
+    };
+    expect(pausedPubBody.data.branchOpen).toBe(false);
+    expect(pausedPubBody.data.config.open).toBe(false);
+
+    const pausedOrder = await qrOrdersPost(
+      lanReq("/api/qr/orders", {
+        method: "POST",
+        body: { tableToken: t1Token, table: "T1", items: [{ itemId: "naan", qty: 1 }] },
+      }),
+      {},
+    );
+    expect(pausedOrder.status).toBe(409);
+    const pausedOrderBody = (await pausedOrder.json()) as { error: { code: string } };
+    expect(pausedOrderBody.error.code).toBe("BRANCH_PAUSED");
+
+    // Reopen branch
+    db.update(branches).set({ isOpen: 1 }).run();
+
+    // 2. Round 1 order served -> Round 2 starts -> Round 1 must NOT regress
+    const r1Res = await qrOrdersPost(
+      lanReq("/api/qr/orders", {
+        method: "POST",
+        body: { tableToken: t1Token, table: "T1", items: [{ itemId: "tikka", qty: 1 }] },
+      }),
+      {},
+    );
+    expect(r1Res.status).toBe(201);
+    const r1Body = (await r1Res.json()) as {
+      data: {
+        order: { id: string };
+        posOrder: { id: string; billNo: number };
+        tickets: Array<{ id: string }>;
+      };
+    };
+    const r1TicketId = r1Body.data.tickets[0]!.id;
+    for (const status of ["preparing", "ready", "handed", "served"] as const) {
+      const patchRes = await kitchenTicketPatch(
+        lanReq(`/api/kitchen/tickets/${r1TicketId}`, {
+          method: "PATCH",
+          cookie: managerCookie,
+          body: { status },
+        }),
+        { params: Promise.resolve({ id: r1TicketId }) },
+      );
+      expect(patchRes.status).toBe(200);
+    }
+
+    const r2Res = await qrOrdersPost(
+      lanReq("/api/qr/orders", {
+        method: "POST",
+        body: { tableToken: t1Token, table: "T1", items: [{ itemId: "naan", qty: 2 }] },
+      }),
+      {},
+    );
+    expect(r2Res.status).toBe(201);
+    const r2Body = (await r2Res.json()) as { data: { order: { id: string } } };
+
+    // 3. Request bill on active table -> 201, table status = billing, persistent notification row
+    const billReqRes = await qrRequestsPost(
+      lanReq("/api/qr/requests", {
+        method: "POST",
+        body: { tableToken: t1Token, table: "T1", kind: "bill" },
+      }),
+      {},
+    );
+    expect(billReqRes.status).toBe(201);
+    const billReqBody = (await billReqRes.json()) as { data: { request: { id: string } } };
+
+    const t1Row = db.select().from(diningTables).where(eq(diningTables.tableNo, "T1")).get()!;
+    expect(t1Row.status).toBe("billing");
+
+    const notifRow = db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.dedupKey, `qr_request:${billReqBody.data.request.id}`))
+      .get();
+    expect(notifRow).toBeTruthy();
+    expect(notifRow!.resolvedAt).toBeNull();
+
+    // Verify public menu returns scoped orders, non-regressed Round 1 stage, and real POS bill
+    const livePub = await qrPublicGet(
+      lanReq(`/api/qr/public?t=T1&token=${encodeURIComponent(t1Token)}`),
+      {},
+    );
+    expect(livePub.status).toBe(200);
+    const liveBody = (await livePub.json()) as {
+      data: {
+        orders: Array<{ id: string; kitchen?: string }>;
+        bill: { billNo: number; status: string; lines: Array<{ name: string }>; subtotal: number; total: number } | null;
+      };
+    };
+    expect(liveBody.data.orders.find((o) => o.id === r1Body.data.order.id)?.kitchen).toBe("served");
+    expect(liveBody.data.orders.find((o) => o.id === r2Body.data.order.id)?.kitchen).toBe("new");
+    expect(liveBody.data.bill).not.toBeNull();
+    expect(liveBody.data.bill!.billNo).toBe(r1Body.data.posOrder.billNo);
+    expect(liveBody.data.bill!.status).toBe("open");
+    expect(liveBody.data.bill!.lines.length).toBeGreaterThanOrEqual(2);
+    expect(liveBody.data.bill!.subtotal).toBeGreaterThan(0);
+    expect(liveBody.data.bill!.total).toBeGreaterThanOrEqual(liveBody.data.bill!.subtotal);
+
+    // Marking bill request done resolves the notification
+    await qrRequestDonePatch(
+      lanReq(`/api/qr/requests/${billReqBody.data.request.id}/done`, {
+        method: "PATCH",
+        cookie: waiterCookie,
+        body: {},
+      }),
+      { params: Promise.resolve({ id: billReqBody.data.request.id }) },
+    );
+    const resolvedNotif = db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.dedupKey, `qr_request:${billReqBody.data.request.id}`))
+      .get();
+    expect(resolvedNotif!.resolvedAt).not.toBeNull();
+
+    // 4. Close party 1's order and seat party 2 -> party 2 must NOT see party 1's orders or bill
+    db.update(orders)
+      .set({ status: "closed", closedAt: Date.now() })
+      .where(eq(orders.id, r1Body.data.posOrder.id))
+      .run();
+    db.update(diningTables)
+      .set({ status: "available", activeOrderId: null, seatedAt: null })
+      .where(eq(diningTables.tableNo, "T1"))
+      .run();
+
+    const nextGuestPub = await qrPublicGet(
+      lanReq(`/api/qr/public?t=T1&token=${encodeURIComponent(t1Token)}`),
+      {},
+    );
+    expect(nextGuestPub.status).toBe(200);
+    const nextGuestBody = (await nextGuestPub.json()) as {
+      data: { orders: unknown[]; bill: unknown | null; requests: unknown[] };
+    };
+    expect(nextGuestBody.data.orders).toHaveLength(0);
+    expect(nextGuestBody.data.bill).toBeNull();
+    expect(nextGuestBody.data.requests).toHaveLength(0);
   });
 
   it("enforces narrow Dexie offline outbox rules: never queues payments, dedupes on 200, marks failed + pauses child lines on 409, and replays on retry", async () => {

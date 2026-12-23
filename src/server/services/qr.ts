@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, or } from "drizzle-orm";
 import type { AddOn } from "@/lib/add-ons";
 import { getBusinessDate } from "@/lib/business-date";
 import { newId } from "@/lib/id";
@@ -21,6 +21,7 @@ import {
   kitchenTickets,
   menuItems,
   menuSections,
+  notifications,
   orderLines,
   orders,
   qrOrders,
@@ -51,6 +52,7 @@ import { deductStockForEvent } from "./stock";
 import { findBranchTable } from "./tables";
 
 const QR_HISTORY_WINDOW_MS = 16 * 60 * 60 * 1000;
+const ACTIVE_SESSION_FALLBACK_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 interface StoredQrLine extends QrLine {
   variantId?: string | null;
@@ -70,12 +72,36 @@ export interface QrOrderDto extends QrOrder {
   linkedOrderId?: string | null;
 }
 
+export interface PublicQrBillLineDto {
+  id: string;
+  name: string;
+  detail: string;
+  unitPrice: number;
+  qty: number;
+  lineTotal: number;
+  roundNo: number;
+}
+
+export interface PublicQrBillDto {
+  billNo: number;
+  status: OrderRow["status"];
+  lines: PublicQrBillLineDto[];
+  subtotal: number;
+  discountAmount: number;
+  serviceCharge: number;
+  taxAmount: number;
+  roundOff: number;
+  total: number;
+}
+
 export interface PublicQrMenuResponse {
   config: QrConfig;
+  branchOpen: boolean;
   table: { no: string; area: string; seats: number } | null;
   tokenValid: boolean;
   orders: QrOrderDto[];
   requests: QrRequest[];
+  bill: PublicQrBillDto | null;
 }
 
 export interface PosQrSnapshotResponse {
@@ -188,10 +214,116 @@ export function resolveVerifiedTable(
   return row;
 }
 
+interface KotRoundInfo {
+  roundNo: number;
+  tickets: KitchenTicketRow[];
+  startedAt: number;
+  itemNames: Set<string>;
+}
+
+function buildKotRounds(tickets: readonly KitchenTicketRow[]): KotRoundInfo[] {
+  const byRound = new Map<number, KitchenTicketRow[]>();
+  for (const t of tickets) {
+    if (t.kind !== "kot") continue;
+    const list = byRound.get(t.roundNo);
+    if (list) list.push(t);
+    else byRound.set(t.roundNo, [t]);
+  }
+  return [...byRound.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([roundNo, list]) => {
+      const itemNames = new Set<string>();
+      let startedAt = Infinity;
+      for (const t of list) {
+        if (t.startedAt < startedAt) startedAt = t.startedAt;
+        for (const item of parseJsonArray<{ name?: string }>(t.itemsJson)) {
+          if (item.name) itemNames.add(item.name.toLowerCase());
+        }
+      }
+      return { roundNo, tickets: list, startedAt, itemNames };
+    });
+}
+
+function countLineOverlap(lines: readonly StoredQrLine[], names: Set<string>): number {
+  let matches = 0;
+  for (const l of lines) {
+    if (names.has(l.name.toLowerCase())) matches += 1;
+  }
+  return matches;
+}
+
+function assignRoundsToQrOrders(
+  siblings: readonly Pick<QrOrderRow, "id" | "orderNo" | "decidedAt" | "createdAt" | "linesJson">[],
+  tickets: readonly KitchenTicketRow[],
+): Map<string, number> {
+  const assigned = new Map<string, number>();
+  const rounds = buildKotRounds(tickets);
+  if (rounds.length === 0) return assigned;
+
+  const sortedSiblings = [...siblings].sort((a, b) => {
+    const ta = a.decidedAt ?? a.createdAt;
+    const tb = b.decidedAt ?? b.createdAt;
+    if (ta !== tb) return ta - tb;
+    return a.orderNo - b.orderNo;
+  });
+
+  const usedRounds = new Set<number>();
+
+  for (let i = 0; i < sortedSiblings.length; i++) {
+    const qr = sortedSiblings[i];
+    const decidedAt = qr.decidedAt ?? qr.createdAt;
+    const nextDecidedAt =
+      i + 1 < sortedSiblings.length
+        ? (sortedSiblings[i + 1].decidedAt ?? sortedSiblings[i + 1].createdAt)
+        : Infinity;
+    const qrLines = parseJsonArray<StoredQrLine>(qr.linesJson);
+
+    const unused = rounds.filter((r) => !usedRounds.has(r.roundNo));
+    if (unused.length === 0) break;
+
+    const hasStrictNext = nextDecidedAt > decidedAt;
+    let candidates = unused.filter(
+      (r) =>
+        r.startedAt >= decidedAt - 50 &&
+        (!hasStrictNext || r.startedAt <= nextDecidedAt + 50),
+    );
+    if (candidates.length === 0) {
+      candidates = unused.filter((r) => r.startedAt >= decidedAt - 50);
+    }
+    if (candidates.length === 0) {
+      candidates = unused;
+    }
+
+    let best = candidates[0];
+    let bestScore = -1;
+    let bestDelta = Infinity;
+    for (const c of candidates) {
+      const overlap = countLineOverlap(qrLines, c.itemNames);
+      const delta = Math.abs(c.startedAt - decidedAt);
+      if (
+        overlap > bestScore ||
+        (overlap === bestScore && delta < bestDelta) ||
+        (overlap === bestScore && delta === bestDelta && c.roundNo < best.roundNo)
+      ) {
+        best = c;
+        bestScore = overlap;
+        bestDelta = delta;
+      }
+    }
+
+    usedRounds.add(best.roundNo);
+    assigned.set(qr.id, best.roundNo);
+  }
+
+  return assigned;
+}
+
 function deriveKitchenStage(
   tickets: readonly KitchenTicketRow[],
+  roundNo?: number | null,
 ): { kitchen: QrOrder["kitchen"]; ticketNo?: string } {
-  const kots = tickets.filter((t) => t.kind === "kot");
+  const allKots = tickets.filter((t) => t.kind === "kot");
+  const kots = roundNo != null ? allKots.filter((t) => t.roundNo === roundNo) : allKots;
   if (kots.length === 0) return { kitchen: "new" };
 
   const latestTicket = kots[kots.length - 1];
@@ -238,7 +370,11 @@ function stripLineInternals(line: StoredQrLine): QrLine {
   };
 }
 
-function hydrateQrOrders(tx: PosDbOrTx, rows: readonly QrOrderRow[]): QrOrderDto[] {
+function hydrateQrOrders(
+  tx: PosDbOrTx,
+  rows: readonly QrOrderRow[],
+  explicitRounds?: ReadonlyMap<string, number>,
+): QrOrderDto[] {
   if (rows.length === 0) return [];
 
   const linkedOrderIds = [
@@ -249,7 +385,7 @@ function hydrateQrOrders(tx: PosDbOrTx, rows: readonly QrOrderRow[]): QrOrderDto
         .select()
         .from(kitchenTickets)
         .where(inArray(kitchenTickets.orderId, linkedOrderIds))
-        .orderBy(asc(kitchenTickets.startedAt))
+        .orderBy(asc(kitchenTickets.roundNo), asc(kitchenTickets.startedAt))
         .all()
     : [];
 
@@ -258,6 +394,57 @@ function hydrateQrOrders(tx: PosDbOrTx, rows: readonly QrOrderRow[]): QrOrderDto
     const list = ticketsByOrderId.get(t.orderId);
     if (list) list.push(t);
     else ticketsByOrderId.set(t.orderId, [t]);
+  }
+
+  const resolvedRounds = new Map<string, number>();
+  if (explicitRounds) {
+    for (const [k, v] of explicitRounds.entries()) resolvedRounds.set(k, v);
+  }
+
+  const orderIdsNeedingRoundMap = linkedOrderIds.filter((orderId) =>
+    rows.some(
+      (r) =>
+        r.status === "accepted" &&
+        r.linkedOrderId === orderId &&
+        !resolvedRounds.has(r.id),
+    ),
+  );
+  if (orderIdsNeedingRoundMap.length > 0) {
+    const siblingRows = tx
+      .select({
+        id: qrOrders.id,
+        orderNo: qrOrders.orderNo,
+        linkedOrderId: qrOrders.linkedOrderId,
+        decidedAt: qrOrders.decidedAt,
+        createdAt: qrOrders.createdAt,
+        linesJson: qrOrders.linesJson,
+      })
+      .from(qrOrders)
+      .where(
+        and(
+          inArray(qrOrders.linkedOrderId, orderIdsNeedingRoundMap),
+          eq(qrOrders.status, "accepted"),
+        ),
+      )
+      .all();
+
+    const siblingsByOrderId = new Map<string, typeof siblingRows>();
+    for (const s of siblingRows) {
+      if (!s.linkedOrderId) continue;
+      const list = siblingsByOrderId.get(s.linkedOrderId);
+      if (list) list.push(s);
+      else siblingsByOrderId.set(s.linkedOrderId, [s]);
+    }
+
+    for (const orderId of orderIdsNeedingRoundMap) {
+      const assigned = assignRoundsToQrOrders(
+        siblingsByOrderId.get(orderId) ?? [],
+        ticketsByOrderId.get(orderId) ?? [],
+      );
+      for (const [qrId, roundNo] of assigned.entries()) {
+        if (!resolvedRounds.has(qrId)) resolvedRounds.set(qrId, roundNo);
+      }
+    }
   }
 
   const deciderIds = [
@@ -276,7 +463,10 @@ function hydrateQrOrders(tx: PosDbOrTx, rows: readonly QrOrderRow[]): QrOrderDto
     const storedLines = parseJsonArray<StoredQrLine>(row.linesJson);
     const derived =
       row.status === "accepted" && row.linkedOrderId
-        ? deriveKitchenStage(ticketsByOrderId.get(row.linkedOrderId) ?? [])
+        ? deriveKitchenStage(
+            ticketsByOrderId.get(row.linkedOrderId) ?? [],
+            resolvedRounds.get(row.id) ?? null,
+          )
         : null;
 
     return {
@@ -447,6 +637,7 @@ function materializeQrOrderIntoPosTx(
   posOrder: OrderDto;
   tickets: KitchenTicketDto[];
   createdNewPosOrder: boolean;
+  roundNo: number;
 } {
   const { branchId, table, lines, settingsRow } = opts;
   const now = Date.now();
@@ -668,6 +859,7 @@ function materializeQrOrderIntoPosTx(
     posOrder: loadOrderDto(tx, orderId),
     tickets: createdTickets.map(toTicketDto),
     createdNewPosOrder,
+    roundNo,
   };
 }
 
@@ -786,10 +978,11 @@ export function getPublicQrMenu(
     if (item.imageUrl) photos[item.id] = item.imageUrl;
   }
 
+  const branchOpen = branchRow.isOpen === 1;
   const config: QrConfig = {
     name: settingsRow.restaurantName || "Spice Route",
     branch: branchRow.name,
-    open: qrPrefs.open,
+    open: qrPrefs.open && branchOpen,
     mode: qrPrefs.mode,
     sections: sectionRows.map((s) => ({ id: s.id, label: s.label })),
     menu: publicMenu,
@@ -804,11 +997,73 @@ export function getPublicQrMenu(
     updatedAt: settingsRow.updatedAt,
   };
 
-  const cutoff = Date.now() - QR_HISTORY_WINDOW_MS;
+  let activePosOrder: OrderRow | null = null;
+  let bill: PublicQrBillDto | null = null;
   let tableOrders: QrOrderDto[] = [];
   let tableRequests: QrRequest[] = [];
 
   if (verifiedTable) {
+    const now = Date.now();
+    const sessionStart = verifiedTable.seatedAt ?? now - ACTIVE_SESSION_FALLBACK_WINDOW_MS;
+
+    if (verifiedTable.activeOrderId) {
+      const linked = db
+        .select()
+        .from(orders)
+        .where(
+          and(
+            eq(orders.id, verifiedTable.activeOrderId),
+            eq(orders.branchId, branchId),
+          ),
+        )
+        .get();
+      if (linked && (linked.status === "open" || linked.status === "parked")) {
+        activePosOrder = linked;
+      }
+    }
+
+    const isTableActive =
+      Boolean(activePosOrder) ||
+      verifiedTable.status === "occupied" ||
+      verifiedTable.status === "billing";
+
+    if (activePosOrder) {
+      const posLines = db
+        .select()
+        .from(orderLines)
+        .where(eq(orderLines.orderId, activePosOrder.id))
+        .orderBy(asc(orderLines.roundNo), asc(orderLines.createdAt))
+        .all();
+
+      const activeLines: PublicQrBillLineDto[] = [];
+      for (const line of posLines) {
+        const activeQty = line.qty - line.voidedQty;
+        if (activeQty <= 0) continue;
+        activeLines.push({
+          id: line.id,
+          name: line.name,
+          detail: line.detail,
+          unitPrice: line.unitPrice,
+          qty: activeQty,
+          lineTotal: activeQty * line.unitPrice,
+          roundNo: line.roundNo,
+        });
+      }
+
+      bill = {
+        billNo: activePosOrder.billNo,
+        status: activePosOrder.status,
+        lines: activeLines,
+        subtotal: activePosOrder.subtotal,
+        discountAmount: activePosOrder.discountAmount,
+        serviceCharge: activePosOrder.serviceCharge,
+        taxAmount: activePosOrder.taxAmount,
+        roundOff: activePosOrder.roundOff,
+        total: activePosOrder.total,
+      };
+    }
+
+    // Strict session isolation: never leak a previous party's closed orders to the next seated guest
     const orderRows = db
       .select()
       .from(qrOrders)
@@ -816,7 +1071,26 @@ export function getPublicQrMenu(
         and(
           eq(qrOrders.branchId, branchId),
           eq(qrOrders.tableNo, verifiedTable.tableNo),
-          gte(qrOrders.createdAt, cutoff),
+          activePosOrder
+            ? or(
+                eq(qrOrders.linkedOrderId, activePosOrder.id),
+                and(
+                  isNull(qrOrders.linkedOrderId),
+                  inArray(qrOrders.status, ["waiting", "accepted"]),
+                  gte(qrOrders.createdAt, sessionStart),
+                ),
+              )
+            : isTableActive
+              ? and(
+                  isNull(qrOrders.linkedOrderId),
+                  inArray(qrOrders.status, ["waiting", "accepted"]),
+                  gte(qrOrders.createdAt, sessionStart),
+                )
+              : and(
+                  isNull(qrOrders.linkedOrderId),
+                  eq(qrOrders.status, "waiting"),
+                  gte(qrOrders.createdAt, now - ACTIVE_SESSION_FALLBACK_WINDOW_MS),
+                ),
         ),
       )
       .orderBy(desc(qrOrders.createdAt))
@@ -830,7 +1104,12 @@ export function getPublicQrMenu(
         and(
           eq(qrRequests.branchId, branchId),
           eq(qrRequests.tableNo, verifiedTable.tableNo),
-          gte(qrRequests.createdAt, cutoff),
+          isTableActive
+            ? gte(qrRequests.createdAt, sessionStart)
+            : and(
+                eq(qrRequests.done, 0),
+                gte(qrRequests.createdAt, now - ACTIVE_SESSION_FALLBACK_WINDOW_MS),
+              ),
         ),
       )
       .orderBy(desc(qrRequests.createdAt))
@@ -840,6 +1119,7 @@ export function getPublicQrMenu(
 
   return {
     config,
+    branchOpen,
     table: verifiedTable
       ? {
           no: verifiedTable.tableNo,
@@ -850,6 +1130,7 @@ export function getPublicQrMenu(
     tokenValid: Boolean(verifiedTable),
     orders: tableOrders,
     requests: tableRequests,
+    bill,
   };
 }
 
@@ -918,6 +1199,19 @@ export function createQrOrderTx(
   });
 
   const branchId = table.branchId;
+  const branchRow = tx
+    .select({ isOpen: branches.isOpen })
+    .from(branches)
+    .where(eq(branches.id, branchId))
+    .get();
+  if (!branchRow || branchRow.isOpen !== 1) {
+    throw new ApiError(
+      409,
+      "BRANCH_PAUSED",
+      "The restaurant is currently paused for new orders. Please speak to a waiter.",
+    );
+  }
+
   const settingsRow = getSettingsRow(tx, branchId);
   const qrPrefs = extractQrPrefs(settingsRow);
 
@@ -1005,7 +1299,11 @@ export function createQrOrderTx(
     });
 
     const createdRow = tx.select().from(qrOrders).where(eq(qrOrders.id, qrOrderId)).get()!;
-    const [hydrated] = hydrateQrOrders(tx, [createdRow]);
+    const [hydrated] = hydrateQrOrders(
+      tx,
+      [createdRow],
+      new Map([[qrOrderId, materialized.roundNo]]),
+    );
 
     return {
       branchId,
@@ -1179,7 +1477,11 @@ export function decideQrOrder(
     });
 
     const updated = tx.select().from(qrOrders).where(eq(qrOrders.id, existing.id)).get()!;
-    const [hydrated] = hydrateQrOrders(tx, [updated]);
+    const [hydrated] = hydrateQrOrders(
+      tx,
+      [updated],
+      new Map([[existing.id, materialized.roundNo]]),
+    );
     return {
       branchId: auth.branchId,
       tableId: table.id,
@@ -1194,14 +1496,28 @@ export function decideQrOrder(
   });
 }
 
+export interface CreateQrRequestResult {
+  branchId: string;
+  tableId: string;
+  tableNo: string;
+  request: QrRequest;
+  deduplicated: boolean;
+  tableUpdated: boolean;
+  tableStatus: DiningTableRow["status"];
+  notificationCreated: boolean;
+  notificationKind: "qr_bill_request" | "qr_waiter_call" | null;
+}
+
 /**
  * Guest calls a waiter or asks for the bill (`POST /api/qr/requests`).
- * Requires a valid table QR token (`403 INVALID_TABLE_TOKEN`) and deduplicates active calls.
+ * Requires a valid table QR token (`403 INVALID_TABLE_TOKEN`), enforces an active open bill
+ * on `kind: "bill"` (`409 NO_ACTIVE_BILL`), transitions table status to `"billing"`,
+ * inserts a persistent notification row, and deduplicates active calls.
  */
 export function createQrRequest(
   db: PosDb,
   opts: { input: CreateQrRequestInput },
-): { branchId: string; tableNo: string; request: QrRequest; deduplicated: boolean } {
+): CreateQrRequestResult {
   const { input } = opts;
 
   return db.transaction((tx) => {
@@ -1209,6 +1525,28 @@ export function createQrRequest(
       token: input.tableToken ?? input.token,
       requestedTable: input.table ?? input.t,
     });
+
+    if (input.kind === "bill") {
+      const activeOrder = table.activeOrderId
+        ? tx
+            .select({ id: orders.id, status: orders.status })
+            .from(orders)
+            .where(
+              and(
+                eq(orders.id, table.activeOrderId),
+                eq(orders.branchId, table.branchId),
+              ),
+            )
+            .get()
+        : undefined;
+      if (!activeOrder || (activeOrder.status !== "open" && activeOrder.status !== "parked")) {
+        throw new ApiError(
+          409,
+          "NO_ACTIVE_BILL",
+          "There is no open bill for this table yet. Call a waiter if you need help.",
+        );
+      }
+    }
 
     const existingOpen = tx
       .select()
@@ -1226,9 +1564,14 @@ export function createQrRequest(
     if (existingOpen) {
       return {
         branchId: table.branchId,
+        tableId: table.id,
         tableNo: table.tableNo,
         request: toQrRequestDto(existingOpen),
         deduplicated: true,
+        tableUpdated: false,
+        tableStatus: table.status,
+        notificationCreated: false,
+        notificationKind: null,
       };
     }
 
@@ -1264,12 +1607,54 @@ export function createQrRequest(
       })
       .run();
 
+    let tableUpdated = false;
+    let tableStatus: DiningTableRow["status"] = table.status;
+    if (input.kind === "bill" && table.status !== "billing") {
+      tx.update(diningTables)
+        .set({ status: "billing", updatedAt: now })
+        .where(eq(diningTables.id, table.id))
+        .run();
+      tableUpdated = true;
+      tableStatus = "billing";
+    }
+
+    const notificationKind =
+      input.kind === "bill" ? "qr_bill_request" : "qr_waiter_call";
+    const notifRes = tx
+      .insert(notifications)
+      .values({
+        id: newId(),
+        branchId: table.branchId,
+        kind: notificationKind,
+        severity: input.kind === "bill" ? "warn" : "info",
+        title:
+          input.kind === "bill"
+            ? `Table ${table.tableNo} asked for the bill`
+            : `Table ${table.tableNo} called a waiter`,
+        body: waiterName
+          ? `Assigned to ${waiterName} · from QR menu`
+          : "From the table QR menu",
+        href: "/waiter",
+        entityType: "qr_request",
+        entityId: id,
+        dedupKey: `qr_request:${id}`,
+        targetRolesJson: JSON.stringify(["manager", "cashier", "waiter"]),
+        createdAt: now,
+      })
+      .onConflictDoNothing()
+      .run();
+
     const created = tx.select().from(qrRequests).where(eq(qrRequests.id, id)).get()!;
     return {
       branchId: table.branchId,
+      tableId: table.id,
       tableNo: table.tableNo,
       request: toQrRequestDto(created),
       deduplicated: false,
+      tableUpdated,
+      tableStatus,
+      notificationCreated: notifRes.changes > 0,
+      notificationKind,
     };
   });
 }
@@ -1278,7 +1663,7 @@ export function createQrRequest(
 export function markQrRequestDone(
   db: PosDb,
   opts: { branchId: string; actorId: string; requestId: string },
-): { request: QrRequest } {
+): { request: QrRequest; notificationResolved: boolean } {
   return db.transaction((tx) => {
     const existing = tx
       .select()
@@ -1289,12 +1674,28 @@ export function markQrRequestDone(
       throw new ApiError(404, "QR_REQUEST_NOT_FOUND", `QR request "${opts.requestId}" not found`);
     }
 
+    const now = Date.now();
     if (existing.done === 0) {
       tx.update(qrRequests).set({ done: 1 }).where(eq(qrRequests.id, existing.id)).run();
     }
 
+    const notifRes = tx
+      .update(notifications)
+      .set({ resolvedAt: now })
+      .where(
+        and(
+          eq(notifications.branchId, opts.branchId),
+          eq(notifications.dedupKey, `qr_request:${existing.id}`),
+          isNull(notifications.resolvedAt),
+        ),
+      )
+      .run();
+
     const updated = tx.select().from(qrRequests).where(eq(qrRequests.id, existing.id)).get()!;
-    return { request: toQrRequestDto(updated) };
+    return {
+      request: toQrRequestDto(updated),
+      notificationResolved: notifRes.changes > 0,
+    };
   });
 }
 

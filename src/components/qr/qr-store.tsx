@@ -70,7 +70,7 @@ interface QrState {
   /** "loading" until the first query answers; "offline" when the order server can't be reached */
   status: "loading" | "online" | "offline";
   prefs: QrPrefs;
-  setPrefs: (p: Partial<QrPrefs>) => void;
+  setPrefs: (p: Partial<QrPrefs>) => Promise<boolean>;
   accept: (o: QrOrder) => Promise<void>;
   decline: (o: QrOrder, reason: string) => Promise<void>;
   done: (r: QrRequest) => Promise<void>;
@@ -112,6 +112,10 @@ export function QrProvider({ children }: { children: ReactNode }) {
 
   const serverPrefs = query.data?.prefs ?? DEFAULT_PREFS;
   const prefs = optimisticPrefs ?? serverPrefs;
+  const prefsRef = useRef(prefs);
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
 
   const status: QrState["status"] = !enabled
     ? "loading"
@@ -172,32 +176,36 @@ export function QrProvider({ children }: { children: ReactNode }) {
   }, [query.data, router]);
 
   const setPrefs = useCallback(
-    (patch: Partial<QrPrefs>) => {
-      const next: QrPrefs = { ...prefs, ...patch };
+    async (patch: Partial<QrPrefs>): Promise<boolean> => {
+      const prev = prefsRef.current;
+      const next: QrPrefs = { ...prev, ...patch };
+      prefsRef.current = next;
       setOptimisticPrefs(next);
 
-      void apiPatch("/api/settings", {
-        prefs: {
-          qrOpen: next.open,
-          qrMode: next.mode,
-          qrAddress: next.address,
-        },
-      })
-        .then(() => {
-          setOptimisticPrefs(null);
-          void queryClient.invalidateQueries({ queryKey: ["qr"] });
-          void queryClient.invalidateQueries({ queryKey: ["settings"] });
-        })
-        .catch((err) => {
-          setOptimisticPrefs(null);
-          const msg =
-            err instanceof ApiClientError
-              ? err.message
-              : "Could not save QR menu settings";
-          toast.error("QR settings not saved", { description: msg });
+      try {
+        await apiPatch("/api/settings", {
+          prefs: {
+            qrOpen: next.open,
+            qrMode: next.mode,
+            qrAddress: next.address,
+          },
         });
+        setOptimisticPrefs(null);
+        void queryClient.invalidateQueries({ queryKey: ["qr"] });
+        void queryClient.invalidateQueries({ queryKey: ["settings"] });
+        return true;
+      } catch (err) {
+        prefsRef.current = prev;
+        setOptimisticPrefs(null);
+        const msg =
+          err instanceof ApiClientError
+            ? err.message
+            : "Could not save QR menu settings";
+        toast.error("QR settings not saved", { description: msg });
+        return false;
+      }
     },
-    [prefs, queryClient],
+    [queryClient],
   );
 
   const accept = useCallback(
@@ -339,7 +347,23 @@ export function QrProvider({ children }: { children: ReactNode }) {
   const host = origin ? new URL(origin).hostname : "";
   const lan = query.data?.lan ?? null;
   const wifi = Boolean(host && LOCAL.test(host) && lan);
-  const own = prefs.address.trim().replace(/\/+$/, "");
+  const own = useMemo(() => {
+    const raw = prefs.address.trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        parsed.origin &&
+        parsed.origin !== "null"
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed stored address so QR falls back to LAN/origin
+    }
+    return "";
+  }, [prefs.address]);
   const base = own || (wifi ? lan! : origin);
   const link = base ? `${base}/m` : "";
   const onWifi = !own && /^http:\/\/(\d+\.){3}\d+/.test(base);

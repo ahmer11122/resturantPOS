@@ -124,6 +124,26 @@ export async function GET(req: NextRequest): Promise<Response> {
               event.id,
             ),
           );
+          return;
+        }
+
+        if (
+          event.type === "order.updated" ||
+          event.type === "order.paid" ||
+          event.type === "order.cancelled" ||
+          event.type === "table.updated"
+        ) {
+          safeEnqueue(
+            formatSseFrame(
+              event.type,
+              {
+                type: event.type,
+                tableNo,
+                at: event.at,
+              },
+              event.id,
+            ),
+          );
         }
       };
 

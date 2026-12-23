@@ -32,12 +32,36 @@ interface Saved {
   cart?: CartPick[];
 }
 
+interface PublicQrBillLine {
+  id: string;
+  name: string;
+  detail: string;
+  unitPrice: number;
+  qty: number;
+  lineTotal: number;
+  roundNo: number;
+}
+
+interface PublicQrBill {
+  billNo: number;
+  status: "open" | "parked" | "closed" | "cancelled" | "voided";
+  lines: PublicQrBillLine[];
+  subtotal: number;
+  discountAmount: number;
+  serviceCharge: number;
+  taxAmount: number;
+  roundOff: number;
+  total: number;
+}
+
 interface PublicQrPayload {
   config: QrConfig;
+  branchOpen?: boolean;
   table: { no: string; area: string; seats: number } | null;
   tokenValid: boolean;
   orders: QrOrder[];
   requests: QrRequest[];
+  bill?: PublicQrBill | null;
 }
 
 interface ApiEnvelope<T> {
@@ -131,11 +155,15 @@ const needsChoice = (m: MenuItem) => !!(m.variants?.length || m.modifiers?.lengt
 function DishSheet({
   item,
   photos,
+  canOrder,
+  viewOnlyReason,
   onClose,
   onAdd,
 }: {
   item: MenuItem;
   photos?: Record<string, string>;
+  canOrder: boolean;
+  viewOnlyReason?: string;
   onClose: () => void;
   onAdd: (p: QrPick) => void;
 }) {
@@ -146,6 +174,7 @@ function DishSheet({
   const pick: QrPick = { itemId: item.id, variantId, modifierIds: mods, qty, note: note.trim() || undefined };
   const line = priceOf([item], pick);
   const toggle = (groupId: string, optId: string) => {
+    if (!canOrder) return;
     const g = item.modifiers!.find((x) => x.id === groupId)!;
     setMods((m) =>
       g.type === "single" ? [...m.filter((x) => !g.options.some((o) => o.id === x)), optId] : m.includes(optId) ? m.filter((x) => x !== optId) : [...m, optId],
@@ -157,7 +186,12 @@ function DishSheet({
       <div className="flex max-h-[92svh] w-full max-w-[480px] flex-col overflow-hidden rounded-t-[22px] bg-white" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={item.name}>
         <div className="relative shrink-0">
           <Photo item={item} photos={photos} className="h-[220px] w-full text-[64px]" />
-          <button type="button" onClick={onClose} aria-label="Close" className="absolute right-3 top-3 grid size-9 place-items-center rounded-full bg-white text-[#231d19]">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="absolute right-3 top-3 grid size-9 place-items-center rounded-full bg-white text-[#231d19] transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.95]"
+          >
             <X className="size-[18px]" />
           </button>
         </div>
@@ -168,29 +202,36 @@ function DishSheet({
           {item.variants?.length ? (
             <section className="mt-5">
               <p className="text-[13px] font-semibold">
-                Size <span className="font-normal text-[#a39a91]">· Required</span>
+                Size {canOrder && <span className="font-normal text-[#a39a91]">· Required</span>}
               </p>
-              {item.variants.map((v) => (
-                <label key={v.id} className="flex cursor-pointer items-center justify-between border-b border-[#f3efea] py-3 text-[14.5px]">
-                  <span className="flex items-center gap-3">
-                    <input type="radio" name="size" className="peer sr-only" checked={variantId === v.id} onChange={() => setVariant(v.id)} />
-                    <span className={cn("size-[19px] rounded-full", variantId === v.id ? "border-[6px] border-[#231d19]" : "border-2 border-[#d6cfc7]")} />
-                    {v.label}
-                  </span>
-                  <span className="tabular-nums text-[#6f645b]">{rs(v.price)}</span>
-                </label>
-              ))}
+              {item.variants.map((v) =>
+                canOrder ? (
+                  <label key={v.id} className="flex cursor-pointer items-center justify-between border-b border-[#f3efea] py-3 text-[14.5px]">
+                    <span className="flex items-center gap-3">
+                      <input type="radio" name="size" className="peer sr-only" checked={variantId === v.id} onChange={() => setVariant(v.id)} />
+                      <span className={cn("size-[19px] rounded-full", variantId === v.id ? "border-[6px] border-[#231d19]" : "border-2 border-[#d6cfc7]")} />
+                      {v.label}
+                    </span>
+                    <span className="tabular-nums text-[#6f645b]">{rs(v.price)}</span>
+                  </label>
+                ) : (
+                  <div key={v.id} className="flex items-center justify-between border-b border-[#f3efea] py-3 text-[14.5px]">
+                    <span>{v.label}</span>
+                    <span className="tabular-nums text-[#6f645b]">{rs(v.price)}</span>
+                  </div>
+                ),
+              )}
             </section>
           ) : null}
 
           {(item.modifiers ?? []).map((g) => (
             <section key={g.id} className="mt-5">
               <p className="text-[13px] font-semibold">
-                {g.label} <span className="font-normal text-[#a39a91]">· {g.required ? "Required" : g.type === "multi" ? "Optional, pick any" : "Optional"}</span>
+                {g.label} {canOrder && <span className="font-normal text-[#a39a91]">· {g.required ? "Required" : g.type === "multi" ? "Optional, pick any" : "Optional"}</span>}
               </p>
               {g.options.map((o) => {
                 const on = mods.includes(o.id);
-                return (
+                return canOrder ? (
                   <label key={o.id} className="flex cursor-pointer items-center justify-between border-b border-[#f3efea] py-3 text-[14.5px]">
                     <span className="flex items-center gap-3">
                       <input type={g.type === "single" ? "radio" : "checkbox"} className="sr-only" checked={on} onChange={() => toggle(g.id, o.id)} />
@@ -203,46 +244,135 @@ function DishSheet({
                     </span>
                     <span className="tabular-nums text-[#6f645b]">{o.price ? `+ ${rs(o.price)}` : ""}</span>
                   </label>
+                ) : (
+                  <div key={o.id} className="flex items-center justify-between border-b border-[#f3efea] py-3 text-[14.5px]">
+                    <span>{o.label}</span>
+                    <span className="tabular-nums text-[#6f645b]">{o.price ? `+ ${rs(o.price)}` : "Included"}</span>
+                  </div>
                 );
               })}
             </section>
           ))}
 
-          <section className="mt-5">
-            <label htmlFor="dish-note" className="text-[13px] font-semibold">
-              Note for the kitchen <span className="font-normal text-[#a39a91]">· Optional</span>
-            </label>
-            <input
-              id="dish-note"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              maxLength={140}
-              placeholder="Less oil, no coriander…"
-              className="mt-2 h-11 w-full rounded-[12px] border border-[#e7e1da] px-3.5 text-[15px] outline-none placeholder:text-[#b5aca3] focus:border-[#231d19]"
-            />
-          </section>
+          {canOrder && (
+            <section className="mt-5">
+              <label htmlFor="dish-note" className="text-[13px] font-semibold">
+                Note for the kitchen <span className="font-normal text-[#a39a91]">· Optional</span>
+              </label>
+              <input
+                id="dish-note"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                maxLength={140}
+                placeholder="Less oil, no coriander…"
+                className="mt-2 h-11 w-full rounded-[12px] border border-[#e7e1da] px-3.5 text-[15px] outline-none placeholder:text-[#b5aca3] focus:border-[#231d19]"
+              />
+            </section>
+          )}
         </div>
-        <div className="flex shrink-0 gap-2 border-t border-[#f0ebe5] px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
-          <div className="flex h-12 items-center rounded-[14px] border border-[#e7e1da]">
-            <button type="button" aria-label="One less" onClick={() => setQty((q) => Math.max(1, q - 1))} className="grid h-full w-11 place-items-center">
-              <Minus className="size-4" />
-            </button>
-            <span className="w-6 text-center text-[15px] font-medium tabular-nums">{qty}</span>
-            <button type="button" aria-label="One more" onClick={() => setQty((q) => Math.min(50, q + 1))} className="grid h-full w-11 place-items-center">
-              <Plus className="size-4" />
+        {canOrder ? (
+          <div className="flex shrink-0 gap-2 border-t border-[#f0ebe5] px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
+            <div className="flex h-12 items-center rounded-[14px] border border-[#e7e1da]">
+              <button type="button" aria-label="One less" onClick={() => setQty((q) => Math.max(1, q - 1))} className="grid h-full w-11 place-items-center transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.95]">
+                <Minus className="size-4" />
+              </button>
+              <span className="w-6 text-center text-[15px] font-medium tabular-nums">{qty}</span>
+              <button type="button" aria-label="One more" onClick={() => setQty((q) => Math.min(50, q + 1))} className="grid h-full w-11 place-items-center transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.95]">
+                <Plus className="size-4" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => onAdd(pick)}
+              className="flex h-12 flex-1 items-center justify-between rounded-[14px] bg-[#231d19] px-4 text-[15px] font-medium text-white transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:bg-black"
+            >
+              <span>Add to order</span>
+              <span className="tabular-nums">{line ? rs(line.unitPrice * line.qty) : ""}</span>
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => onAdd(pick)}
-            className="flex h-12 flex-1 items-center justify-between rounded-[14px] bg-[#231d19] px-4 text-[15px] font-medium text-white active:bg-black"
-          >
-            <span>Add to order</span>
-            <span className="tabular-nums">{line ? rs(line.unitPrice * line.qty) : ""}</span>
-          </button>
-        </div>
+        ) : (
+          <div className="shrink-0 border-t border-[#f0ebe5] bg-[#faf8f5] px-5 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3.5">
+            <p className="text-[13.5px] leading-[1.45] text-[#6f645b]">
+              {viewOnlyReason || "View-only menu. Scan the QR card on your table to order."}
+            </p>
+            <button
+              type="button"
+              onClick={onClose}
+              className="mt-3 h-11 w-full rounded-[12px] border border-[#e7e1da] bg-white text-[14px] font-medium text-[#231d19] transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.97]"
+            >
+              Close
+            </button>
+          </div>
+        )}
       </div>
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ real bill breakdown */
+
+function BillSummary({ bill }: { bill: PublicQrBill }) {
+  return (
+    <section className="mt-6 rounded-[16px] border border-[#e7e1da] bg-[#faf8f5] px-4 py-4">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-[14px] font-semibold">Current table bill #{bill.billNo}</p>
+        <span className="rounded-full bg-white px-2.5 py-0.5 text-[11.5px] font-medium capitalize text-[#6f645b] border border-[#e7e1da]">
+          {bill.status}
+        </span>
+      </div>
+      {bill.lines.length === 0 ? (
+        <p className="mt-3 text-[13.5px] text-[#8a7f76]">No active items on this bill yet.</p>
+      ) : (
+        <div className="mt-3 divide-y divide-[#ece6df]">
+          {bill.lines.map((l) => (
+            <div key={l.id} className="flex justify-between gap-4 py-2 text-[14px]">
+              <span className="min-w-0">
+                <span className="tabular-nums font-medium">{l.qty} ×</span> {l.name}
+                {l.detail && <span className="block text-[12.5px] text-[#8a7f76]">{l.detail}</span>}
+              </span>
+              <span className="shrink-0 tabular-nums text-[#6f645b]">{rs(l.lineTotal)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      <dl className="mt-3 space-y-1.5 border-t border-[#e7e1da] pt-3 text-[13.5px]">
+        <div className="flex justify-between text-[#6f645b]">
+          <dt>Subtotal</dt>
+          <dd className="tabular-nums">{rs(bill.subtotal)}</dd>
+        </div>
+        {bill.discountAmount > 0 && (
+          <div className="flex justify-between text-[#15803d]">
+            <dt>Discount</dt>
+            <dd className="tabular-nums">− {rs(bill.discountAmount)}</dd>
+          </div>
+        )}
+        {bill.serviceCharge > 0 && (
+          <div className="flex justify-between text-[#6f645b]">
+            <dt>Service charge</dt>
+            <dd className="tabular-nums">{rs(bill.serviceCharge)}</dd>
+          </div>
+        )}
+        {bill.taxAmount > 0 && (
+          <div className="flex justify-between text-[#6f645b]">
+            <dt>Tax</dt>
+            <dd className="tabular-nums">{rs(bill.taxAmount)}</dd>
+          </div>
+        )}
+        {bill.roundOff !== 0 && (
+          <div className="flex justify-between text-[#6f645b]">
+            <dt>Round off</dt>
+            <dd className="tabular-nums">
+              {bill.roundOff > 0 ? "+" : "−"} {rs(Math.abs(bill.roundOff))}
+            </dd>
+          </div>
+        )}
+        <div className="flex justify-between border-t border-[#e7e1da] pt-2.5 text-[15.5px] font-semibold text-[#231d19]">
+          <dt>Total</dt>
+          <dd className="tabular-nums">{rs(bill.total)}</dd>
+        </div>
+      </dl>
+      <p className="mt-2.5 text-[12px] text-[#8a7f76]">Pay at counter or to your waiter.</p>
+    </section>
   );
 }
 
@@ -307,6 +437,7 @@ export function GuestApp() {
   const preview = urlInfo.preview;
 
   const [config, setConfig] = useState<QrConfig | null>(null);
+  const [branchOpen, setBranchOpen] = useState(true);
   const [verifiedTable, setVerifiedTable] = useState<{ no: string; area: string; seats: number } | null>(null);
   const [tokenValid, setTokenValid] = useState(false);
   const [tokenRevoked, setTokenRevoked] = useState(false);
@@ -336,6 +467,7 @@ export function GuestApp() {
   const [flash, setFlash] = useState("");
   const [orders, setOrders] = useState<QrOrder[]>([]);
   const [requests, setRequests] = useState<QrRequest[]>([]);
+  const [bill, setBill] = useState<PublicQrBill | null>(null);
   const [note, setNote] = useState("");
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   const tabsRef = useRef<HTMLDivElement>(null);
@@ -364,6 +496,7 @@ export function GuestApp() {
     try {
       const data = await guestFetch<PublicQrPayload>(buildPublicUrl());
       setConfig(data.config);
+      setBranchOpen(data.branchOpen !== false);
       setVerifiedTable(data.table);
       setTokenValid(data.tokenValid);
       setTokenRevoked(false);
@@ -371,6 +504,7 @@ export function GuestApp() {
       if (data.tokenValid) {
         setOrders(data.orders);
         setRequests(data.requests);
+        setBill(data.bill ?? null);
         if (data.table) {
           setSaved((prev) => {
             if (prev.table === data.table!.no && prev.token === activeToken) return prev;
@@ -381,11 +515,18 @@ export function GuestApp() {
             return next;
           });
         }
+      } else {
+        setOrders([]);
+        setRequests([]);
+        setBill(null);
       }
     } catch (err) {
       if (err instanceof GuestApiError && err.status === 403 && err.code === "INVALID_TABLE_TOKEN") {
         setTokenValid(false);
         setVerifiedTable(null);
+        setOrders([]);
+        setRequests([]);
+        setBill(null);
         setTokenRevoked(true);
         if (!urlInfo.hasTokenParam) {
           save({ token: undefined });
@@ -405,6 +546,7 @@ export function GuestApp() {
         .then((data) => {
           if (cancelled) return;
           setConfig(data.config);
+          setBranchOpen(data.branchOpen !== false);
           setVerifiedTable(data.table);
           setTokenValid(data.tokenValid);
           setTokenRevoked(false);
@@ -412,6 +554,7 @@ export function GuestApp() {
           if (data.tokenValid) {
             setOrders(data.orders);
             setRequests(data.requests);
+            setBill(data.bill ?? null);
             if (data.table) {
               setSaved((prev) => {
                 if (prev.table === data.table!.no && prev.token === activeToken) return prev;
@@ -422,6 +565,10 @@ export function GuestApp() {
                 return next;
               });
             }
+          } else {
+            setOrders([]);
+            setRequests([]);
+            setBill(null);
           }
         })
         .catch((err) => {
@@ -429,6 +576,9 @@ export function GuestApp() {
           if (err instanceof GuestApiError && err.status === 403 && err.code === "INVALID_TABLE_TOKEN") {
             setTokenValid(false);
             setVerifiedTable(null);
+            setOrders([]);
+            setRequests([]);
+            setBill(null);
             setTokenRevoked(true);
             if (!urlInfo.hasTokenParam) {
               save({ token: undefined });
@@ -465,6 +615,10 @@ export function GuestApp() {
     const onRevoked = () => {
       es.close();
       setTokenValid(false);
+      setVerifiedTable(null);
+      setOrders([]);
+      setRequests([]);
+      setBill(null);
       setTokenRevoked(true);
       save({ token: undefined });
     };
@@ -475,6 +629,10 @@ export function GuestApp() {
     es.addEventListener("qr.request.updated", onRefresh);
     es.addEventListener("kitchen.ticket.created", onRefresh);
     es.addEventListener("kitchen.ticket.updated", onRefresh);
+    es.addEventListener("order.updated", onRefresh);
+    es.addEventListener("order.paid", onRefresh);
+    es.addEventListener("order.cancelled", onRefresh);
+    es.addEventListener("table.updated", onRefresh);
     es.addEventListener("settings.updated", onRefresh);
     es.addEventListener("token.revoked", onRevoked);
 
@@ -619,9 +777,16 @@ export function GuestApp() {
     } catch (e) {
       if (e instanceof GuestApiError && e.status === 403 && e.code === "INVALID_TABLE_TOKEN") {
         setTokenValid(false);
+        setVerifiedTable(null);
+        setOrders([]);
+        setRequests([]);
+        setBill(null);
         setTokenRevoked(true);
       } else {
         setFlash((e as Error).message);
+        if (e instanceof GuestApiError && e.status === 409) {
+          void refreshPublic();
+        }
       }
     }
   };
@@ -681,6 +846,45 @@ export function GuestApp() {
   const stage = latest?.kitchen ?? "new";
   const idOf = (o: QrOrder) => orderId(o.no, config?.prefix);
   const openCall = (kind: "waiter" | "bill") => requests.find((r) => r.kind === kind && !r.done);
+  const showCallWaiter = tokenValid;
+  const hasActiveBill = Boolean(
+    bill && bill.status !== "closed" && bill.status !== "cancelled" && bill.status !== "voided",
+  );
+  const showRequestBar = showCallWaiter || hasActiveBill;
+  const viewOnlyReason = !branchOpen
+    ? "The restaurant is currently paused for new orders. Please speak to a waiter."
+    : !config.open
+      ? "Ordering from phones is paused right now. Please order with your waiter."
+      : "View-only menu. Scan the QR card on your table to place an order.";
+
+  const renderRequestButtons = () => {
+    const actions: Array<"waiter" | "bill"> = [];
+    if (showCallWaiter) actions.push("waiter");
+    if (hasActiveBill) actions.push("bill");
+    if (actions.length === 0) return null;
+    return (
+      <div className={cn("grid gap-2 text-[14px] font-medium", actions.length === 2 ? "grid-cols-2" : "grid-cols-1")}>
+        {actions.map((k) => {
+          const call = openCall(k);
+          const I = k === "waiter" ? Bell : ReceiptText;
+          return (
+            <button
+              key={k}
+              type="button"
+              onClick={() => void ask(k)}
+              disabled={!!call}
+              className="flex h-12 flex-col items-center justify-center rounded-[14px] border border-[#e7e1da] bg-white leading-tight transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:bg-[#f7f5f2] disabled:active:scale-100"
+            >
+              <span className="flex items-center gap-1.5">
+                <I className="size-4" /> {k === "waiter" ? "Call waiter" : "Ask for the bill"}
+              </span>
+              {call && <span className="text-[11.5px] font-normal text-[#8a7f76]">Asked {agoText(call.createdAt)}</span>}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <div className="mx-auto min-h-svh max-w-[480px] bg-white font-sans text-[#231d19] antialiased">
@@ -745,7 +949,9 @@ export function GuestApp() {
             )}
             {!config.open && (
               <p className="mt-3 border-l-2 border-[#231d19] pl-3 text-[13px] leading-[1.45] text-[#6f645b]">
-                Ordering from the phone is paused right now. You can still look at the menu and order with your waiter.
+                {!branchOpen
+                  ? "The restaurant is currently paused for new orders. You can still browse the menu and speak to your waiter."
+                  : "Ordering from the phone is paused right now. You can still look at the menu and order with your waiter."}
               </p>
             )}
             {config.open && !tokenValid && !preview && (
@@ -753,23 +959,35 @@ export function GuestApp() {
                 You are browsing the menu. Scan the QR sticker on your table to place an order or call a waiter.
               </p>
             )}
-            {latest && (
-              <button type="button" onClick={() => setView("status")} className="mt-3 flex w-full items-center justify-between rounded-[12px] border border-[#e7e1da] px-3.5 py-2.5 text-left text-[13.5px]">
-                <span>
-                  <span className="font-medium">Order {idOf(latest)}</span>{" "}
-                  <span className="text-[#8a7f76]">
-                    ·{" "}
-                    {latest.status === "waiting"
-                      ? "waiting for a waiter"
-                      : latest.status === "accepted"
-                        ? stage === "served"
-                          ? "served"
-                          : stage === "ready" || stage === "handed"
-                            ? "ready"
-                            : "in the kitchen"
-                        : "not accepted"}
+            {(latest || (hasActiveBill && bill)) && (
+              <button
+                type="button"
+                onClick={() => setView("status")}
+                className="mt-3 flex w-full items-center justify-between rounded-[12px] border border-[#e7e1da] px-3.5 py-2.5 text-left text-[13.5px] transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.98]"
+              >
+                {latest ? (
+                  <span>
+                    <span className="font-medium">Order {idOf(latest)}</span>{" "}
+                    <span className="text-[#8a7f76]">
+                      ·{" "}
+                      {latest.status === "waiting"
+                        ? "waiting for a waiter"
+                        : latest.status === "accepted"
+                          ? stage === "served"
+                            ? "served"
+                            : stage === "ready" || stage === "handed"
+                              ? "ready"
+                              : "in the kitchen"
+                          : "not accepted"}
+                    </span>
+                    {hasActiveBill && bill ? <span className="tabular-nums text-[#6f645b]"> · Bill {rs(bill.total)}</span> : null}
                   </span>
-                </span>
+                ) : (
+                  <span>
+                    <span className="font-medium">Bill #{bill!.billNo}</span>{" "}
+                    <span className="tabular-nums text-[#6f645b]">· {rs(bill!.total)}</span>
+                  </span>
+                )}
                 <span className="font-medium">View</span>
               </button>
             )}
@@ -789,7 +1007,7 @@ export function GuestApp() {
             ))}
           </nav>
 
-          <main className="px-5 pb-32">
+          <main className={cn("px-5", showRequestBar && cartCount > 0 && canPlaceOrders ? "pb-44" : "pb-32")}>
             {groups.length === 0 && <p className="py-16 text-center text-[14px] text-[#8a7f76]">No dishes match “{query}”.</p>}
             {groups.map((g) => (
               <section
@@ -855,25 +1073,28 @@ export function GuestApp() {
                 )}
               </section>
             ))}
-            <p className="pt-8 text-center text-[12px] leading-[1.5] text-[#a39a91]">Prices in rupees. Tax and service charge are added to the bill.</p>
+            <p className="pt-8 text-center text-[12px] leading-[1.5] text-[#a39a91]">Prices in rupees. Tax and service charge are added to the bill. Pay at counter or to your waiter.</p>
           </main>
 
-          {cartCount > 0 && canPlaceOrders && (
-            <div className="fixed inset-x-0 bottom-0 z-30 mx-auto max-w-[480px] bg-gradient-to-t from-white via-white/95 to-white/0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-6">
-              <button
-                type="button"
-                onClick={() => {
-                  setView("cart");
-                  setError("");
-                  window.scrollTo({ top: 0 });
-                }}
-                className="flex h-14 w-full items-center justify-between rounded-[16px] bg-[#231d19] px-5 text-[15px] font-medium text-white active:bg-black"
-              >
-                <span>
-                  View order · {cartCount} {cartCount === 1 ? "item" : "items"}
-                </span>
-                <span className="tabular-nums">{rs(cartTotal)}</span>
-              </button>
+          {(showRequestBar || (cartCount > 0 && canPlaceOrders)) && (
+            <div className="fixed inset-x-0 bottom-0 z-30 mx-auto max-w-[480px] border-t border-[#f0ebe5] bg-white/95 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 backdrop-blur-sm">
+              {showRequestBar && <div className={cn(cartCount > 0 && canPlaceOrders && "mb-2")}>{renderRequestButtons()}</div>}
+              {cartCount > 0 && canPlaceOrders && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setView("cart");
+                    setError("");
+                    window.scrollTo({ top: 0 });
+                  }}
+                  className="flex h-14 w-full items-center justify-between rounded-[16px] bg-[#231d19] px-5 text-[15px] font-medium text-white transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:bg-black"
+                >
+                  <span>
+                    View order · {cartCount} {cartCount === 1 ? "item" : "items"}
+                  </span>
+                  <span className="tabular-nums">{rs(cartTotal)}</span>
+                </button>
+              )}
             </div>
           )}
         </>
@@ -979,188 +1200,207 @@ export function GuestApp() {
                     <span>Total</span>
                     <span className="tabular-nums">{rs(cartTotal)}</span>
                   </div>
-                  <p className="mt-1 text-[12.5px] text-[#8a7f76]">Tax and service charge are added to the final bill. You pay at the end of your meal.</p>
+                  <p className="mt-1 text-[12.5px] text-[#8a7f76]">Tax and service charge are added to the final bill. Pay at counter or to your waiter.</p>
                 </div>
               </>
             )}
           </main>
-          {cart.length > 0 && (
+          {(cart.length > 0 || showRequestBar) && (
             <div className="fixed inset-x-0 bottom-0 z-30 mx-auto max-w-[480px] border-t border-[#f0ebe5] bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
-              {error && (
-                <p role="alert" className="mb-2.5 text-[13.5px] leading-[1.4] text-[#b91c1c]">
-                  {error}
-                </p>
+              {showRequestBar && <div className={cn(cart.length > 0 && "mb-2")}>{renderRequestButtons()}</div>}
+              {cart.length > 0 && (
+                <>
+                  {error && (
+                    <p role="alert" className="mb-2.5 text-[13.5px] leading-[1.4] text-[#b91c1c]">
+                      {error}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void send()}
+                    disabled={sending || !canPlaceOrders}
+                    className="flex h-14 w-full items-center justify-between rounded-[16px] bg-[#e2541b] px-5 text-[15px] font-semibold text-white transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:bg-[#c2410c] disabled:bg-[#d6cfc7] disabled:active:scale-100"
+                  >
+                    <span>
+                      {!config.open
+                        ? "Ordering is paused"
+                        : !tokenValid && !preview
+                          ? "Scan your table card to order"
+                          : sending
+                            ? "Sending…"
+                            : preview
+                              ? "Send order (preview)"
+                              : "Send order"}
+                    </span>
+                    <span className="tabular-nums">{rs(cartTotal)}</span>
+                  </button>
+                </>
               )}
-              <button
-                type="button"
-                onClick={send}
-                disabled={sending || !canPlaceOrders}
-                className="flex h-14 w-full items-center justify-between rounded-[16px] bg-[#e2541b] px-5 text-[15px] font-semibold text-white active:bg-[#c2410c] disabled:bg-[#d6cfc7]"
-              >
-                <span>
-                  {!config.open
-                    ? "Ordering is paused"
-                    : !tokenValid && !preview
-                      ? "Scan your table card to order"
-                      : sending
-                        ? "Sending…"
-                        : preview
-                          ? "Send order (preview)"
-                          : "Send order"}
-                </span>
-                <span className="tabular-nums">{rs(cartTotal)}</span>
-              </button>
             </div>
           )}
         </>
       )}
 
       {/* ------------------------------------------------ status */}
-      {view === "status" && latest && (
+      {view === "status" && (latest || hasActiveBill) && (
         <>
           <header className="flex h-14 items-center gap-2 px-3">
             <button type="button" onClick={() => setView("menu")} aria-label="Back to the menu" className="flex h-10 items-center gap-1.5 px-2 text-[15px] font-medium">
               <ArrowLeft className="size-5" /> Menu
             </button>
           </header>
-          <main className="px-6 pb-40">
-            <div className="rounded-[16px] border border-[#e7e1da] bg-[#faf8f5] px-4 py-3.5">
-              <p className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#8a7f76]">Your order ID</p>
-              <p className="mt-0.5 text-[30px] font-bold leading-none tracking-tight tabular-nums">{idOf(latest)}</p>
-              <p className="mt-2 text-[13px] text-[#6f645b]">
-                Table {latest.table}
-                {latest.waiter ? ` · ${latest.waiter.split(" ")[0]}` : ""} · {clockOf(latest.createdAt)}
-              </p>
-              <p className="mt-1 text-[12.5px] text-[#8a7f76]">Tell your waiter this ID if you need to ask about your order.</p>
-            </div>
-            <h1 className="mt-5 text-[25px] font-semibold leading-[1.15] tracking-tight">
-              {latest.status === "waiting"
-                ? "Sent. A waiter is checking your order."
-                : latest.status === "accepted"
-                  ? stage === "served"
-                    ? "Served. Enjoy your meal"
-                    : stage === "ready" || stage === "handed"
-                      ? "Your food is ready and on its way"
-                      : stage === "preparing"
-                        ? "Your food is being cooked"
-                        : "Your order is in the kitchen"
-                  : "Your order was not accepted"}
-            </h1>
-            <p className="mt-1.5 text-[14px] leading-[1.45] text-[#6f645b]">
-              {latest.status === "waiting"
-                ? "This usually takes a minute. Keep this page open, it updates live."
-                : latest.status === "accepted"
-                  ? stage === "served"
-                    ? "Your order has been served at your table. Ask your waiter if you need anything else."
-                    : stage === "ready" || stage === "handed"
-                      ? "Your waiter is bringing it to your table now."
-                      : "Most dishes are ready in 15 to 25 minutes. We bring them to your table."
-                  : latest.reason
-                    ? `${latest.reason}. Please speak to your waiter.`
-                    : "Please speak to your waiter."}
-            </p>
+          <main className="px-6 pb-44">
+            {latest && (
+              <>
+                <div className="rounded-[16px] border border-[#e7e1da] bg-[#faf8f5] px-4 py-3.5">
+                  <p className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#8a7f76]">Your order ID</p>
+                  <p className="mt-0.5 text-[30px] font-bold leading-none tracking-tight tabular-nums">{idOf(latest)}</p>
+                  <p className="mt-2 text-[13px] text-[#6f645b]">
+                    Table {latest.table}
+                    {latest.waiter ? ` · ${latest.waiter.split(" ")[0]}` : ""} · {clockOf(latest.createdAt)}
+                  </p>
+                  <p className="mt-1 text-[12.5px] text-[#8a7f76]">Tell your waiter this ID if you need to ask about your order.</p>
+                </div>
+                <h1 className="mt-5 text-[25px] font-semibold leading-[1.15] tracking-tight">
+                  {latest.status === "waiting"
+                    ? "Sent. A waiter is checking your order."
+                    : latest.status === "accepted"
+                      ? stage === "served"
+                        ? "Served. Enjoy your meal"
+                        : stage === "ready" || stage === "handed"
+                          ? "Your food is ready and on its way"
+                          : stage === "preparing"
+                            ? "Your food is being cooked"
+                            : "Your order is in the kitchen"
+                      : "Your order was not accepted"}
+                </h1>
+                <p className="mt-1.5 text-[14px] leading-[1.45] text-[#6f645b]">
+                  {latest.status === "waiting"
+                    ? "This usually takes a minute. Keep this page open, it updates live."
+                    : latest.status === "accepted"
+                      ? stage === "served"
+                        ? "Your order has been served at your table. Ask your waiter if you need anything else."
+                        : stage === "ready" || stage === "handed"
+                          ? "Your waiter is bringing it to your table now."
+                          : "Most dishes are ready in 15 to 25 minutes. We bring them to your table."
+                      : latest.reason
+                        ? `${latest.reason}. Please speak to your waiter.`
+                        : "Please speak to your waiter."}
+                </p>
 
-            {latest.status !== "declined" && (
-              <ol className="mt-7">
-                {[
-                  { t: "Sent to the restaurant", s: clockOf(latest.createdAt), done: true },
-                  {
-                    t: latest.status === "accepted" ? `Accepted${latest.by ? ` by ${latest.by.split(" ")[0]}` : ""}` : "Waiting for a waiter to accept",
-                    s: latest.decidedAt ? clockOf(latest.decidedAt) : "",
-                    done: latest.status === "accepted",
-                    now: latest.status === "waiting",
-                  },
-                  {
-                    t: "Being cooked",
-                    s: latest.status === "accepted" && stage !== "served" && stage !== "ready" && stage !== "handed" ? (stage === "preparing" ? "On the fire now" : "In the kitchen") : "",
-                    done: RANK_STAGE[stage] >= 2,
-                    now: latest.status === "accepted" && RANK_STAGE[stage] < 2,
-                  },
-                  {
-                    t: "Ready, on its way to you",
-                    s: stage === "handed" ? "With your waiter" : stage === "ready" ? "Cooked, waiting at the pass" : "",
-                    done: RANK_STAGE[stage] >= 4,
-                    now: stage === "ready" || stage === "handed",
-                  },
-                  { t: "Served at your table", s: stage === "served" ? "Enjoy your meal" : "", done: stage === "served" },
-                ].map((s, i, all) => (
-                  <li key={s.t} className="flex gap-3.5">
-                    <div className="flex flex-col items-center">
-                      <span className={cn("mt-1 size-3 shrink-0 rounded-full", s.done ? "bg-[#231d19]" : s.now ? "border-2 border-[#e2541b] bg-white" : "border-2 border-[#ddd6ce] bg-white")} />
-                      {i < all.length - 1 && <span className={cn("w-[2px] flex-1", s.done ? "bg-[#231d19]" : "bg-[#ece6df]")} />}
+                {latest.status !== "declined" && (
+                  <ol className="mt-7">
+                    {[
+                      { t: "Sent to the restaurant", s: clockOf(latest.createdAt), done: true },
+                      {
+                        t: latest.status === "accepted" ? `Accepted${latest.by ? ` by ${latest.by.split(" ")[0]}` : ""}` : "Waiting for a waiter to accept",
+                        s: latest.decidedAt ? clockOf(latest.decidedAt) : "",
+                        done: latest.status === "accepted",
+                        now: latest.status === "waiting",
+                      },
+                      {
+                        t: "Being cooked",
+                        s: latest.status === "accepted" && stage !== "served" && stage !== "ready" && stage !== "handed" ? (stage === "preparing" ? "On the fire now" : "In the kitchen") : "",
+                        done: RANK_STAGE[stage] >= 2,
+                        now: latest.status === "accepted" && RANK_STAGE[stage] < 2,
+                      },
+                      {
+                        t: "Ready, on its way to you",
+                        s: stage === "handed" ? "With your waiter" : stage === "ready" ? "Cooked, waiting at the pass" : "",
+                        done: RANK_STAGE[stage] >= 4,
+                        now: stage === "ready" || stage === "handed",
+                      },
+                      { t: "Served at your table", s: stage === "served" ? "Enjoy your meal" : "", done: stage === "served" },
+                    ].map((s, i, all) => (
+                      <li key={s.t} className="flex gap-3.5">
+                        <div className="flex flex-col items-center">
+                          <span className={cn("mt-1 size-3 shrink-0 rounded-full", s.done ? "bg-[#231d19]" : s.now ? "border-2 border-[#e2541b] bg-white" : "border-2 border-[#ddd6ce] bg-white")} />
+                          {i < all.length - 1 && <span className={cn("w-[2px] flex-1", s.done ? "bg-[#231d19]" : "bg-[#ece6df]")} />}
+                        </div>
+                        <div className="pb-5">
+                          <p className={cn("text-[14.5px]", s.done || s.now ? "font-medium" : "text-[#a39a91]")}>{s.t}</p>
+                          {s.s && <p className="text-[12.5px] text-[#8a7f76]">{s.s}</p>}
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+
+                {!bill && (
+                  <div className="mt-2 border-t border-[#f0ebe5] pt-3">
+                    {latest.lines.map((l, i) => (
+                      <div key={i} className="flex justify-between gap-4 py-1.5 text-[14px]">
+                        <span>
+                          {l.qty} × {l.name}
+                          {(l.variant || l.modifiers.length > 0) && <span className="text-[#8a7f76]">, {[l.variant, ...l.modifiers].filter(Boolean).join(", ")}</span>}
+                        </span>
+                        <span className="shrink-0 tabular-nums text-[#6f645b]">{rs(l.unitPrice * l.qty)}</span>
+                      </div>
+                    ))}
+                    <div className="mt-2 flex justify-between border-t border-[#f0ebe5] pt-3 text-[15px] font-semibold">
+                      <span>Order total (before tax)</span>
+                      <span className="tabular-nums">{rs(latest.total)}</span>
                     </div>
-                    <div className="pb-5">
-                      <p className={cn("text-[14.5px]", s.done || s.now ? "font-medium" : "text-[#a39a91]")}>{s.t}</p>
-                      {s.s && <p className="text-[12.5px] text-[#8a7f76]">{s.s}</p>}
-                    </div>
-                  </li>
-                ))}
-              </ol>
+                    <p className="mt-1.5 text-[12px] text-[#8a7f76]">Pay at counter or to your waiter.</p>
+                  </div>
+                )}
+              </>
             )}
 
-            <div className="mt-2 border-t border-[#f0ebe5] pt-3">
-              {latest.lines.map((l, i) => (
-                <div key={i} className="flex justify-between gap-4 py-1.5 text-[14px]">
-                  <span>
-                    {l.qty} × {l.name}
-                    {(l.variant || l.modifiers.length > 0) && <span className="text-[#8a7f76]">, {[l.variant, ...l.modifiers].filter(Boolean).join(", ")}</span>}
-                  </span>
-                  <span className="shrink-0 tabular-nums text-[#6f645b]">{rs(l.unitPrice * l.qty)}</span>
-                </div>
-              ))}
-              <div className="mt-2 flex justify-between border-t border-[#f0ebe5] pt-3 text-[15px] font-semibold">
-                <span>Order total</span>
-                <span className="tabular-nums">{rs(latest.total)}</span>
-              </div>
-            </div>
+            {bill && (
+              <>
+                {!latest && (
+                  <div className="mb-2">
+                    <h1 className="text-[25px] font-semibold leading-[1.15] tracking-tight">Your table bill</h1>
+                    <p className="mt-1 text-[14px] text-[#6f645b]">
+                      {tableInfo ? `Table ${tableInfo.no}${tableInfo.area ? ` · ${tableInfo.area}` : ""}` : "Live bill"} · updates automatically as items are added.
+                    </p>
+                  </div>
+                )}
+                <BillSummary bill={bill} />
+              </>
+            )}
 
             {orders.length > 1 && (
               <div className="mt-6">
-                <p className="text-[13px] font-semibold">Earlier at this visit</p>
-                {orders.slice(1).map((o) => (
+                <p className="text-[13px] font-semibold">Phone orders at this visit</p>
+                {orders.map((o) => (
                   <div key={o.id} className="flex justify-between border-b border-[#f3efea] py-2.5 text-[13.5px]">
                     <span>
-                      Order {idOf(o)} <span className="text-[#8a7f76]">· {qrItemCount(o.lines)} items · {o.status === "accepted" ? "accepted" : o.status === "declined" ? "not accepted" : "waiting"}</span>
+                      Order {idOf(o)} <span className="text-[#8a7f76]">· {qrItemCount(o.lines)} items · {o.status === "accepted" ? (o.kitchen === "served" ? "served" : "accepted") : o.status === "declined" ? "not accepted" : "waiting"}</span>
                     </span>
                     <span className="tabular-nums">{rs(o.total)}</span>
                   </div>
                 ))}
-                <div className="flex justify-between pt-2.5 text-[14px] font-semibold">
-                  <span>So far</span>
-                  <span className="tabular-nums">{rs(orders.filter((o) => o.status !== "declined").reduce((a, o) => a + o.total, 0))}</span>
-                </div>
               </div>
             )}
           </main>
           <div className="fixed inset-x-0 bottom-0 z-30 mx-auto max-w-[480px] border-t border-[#f0ebe5] bg-white px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
-            <div className="grid grid-cols-2 gap-2 text-[14px] font-medium">
-              {(["waiter", "bill"] as const).map((k) => {
-                const call = openCall(k);
-                const I = k === "waiter" ? Bell : ReceiptText;
-                return (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => ask(k)}
-                    disabled={!!call}
-                    className="flex h-12 flex-col items-center justify-center rounded-[14px] border border-[#e7e1da] leading-tight disabled:bg-[#f7f5f2]"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <I className="size-4" /> {k === "waiter" ? "Call waiter" : "Ask for the bill"}
-                    </span>
-                    {call && <span className="text-[11.5px] font-normal text-[#8a7f76]">Asked {agoText(call.createdAt)}</span>}
-                  </button>
-                );
-              })}
-            </div>
-            <button type="button" onClick={() => setView("menu")} className="mt-2 h-12 w-full rounded-[14px] bg-[#231d19] text-[15px] font-medium text-white active:bg-black">
-              Order more
+            {showRequestBar && renderRequestButtons()}
+            <button
+              type="button"
+              onClick={() => setView("menu")}
+              className={cn(
+                "h-12 w-full rounded-[14px] bg-[#231d19] text-[15px] font-medium text-white transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] active:bg-black",
+                showRequestBar && "mt-2",
+              )}
+            >
+              {canPlaceOrders ? "Order more" : "Back to menu"}
             </button>
           </div>
         </>
       )}
 
-      {open && <DishSheet item={open} photos={config.photos} onClose={() => setOpen(null)} onAdd={add} />}
+      {open && (
+        <DishSheet
+          item={open}
+          photos={config.photos}
+          canOrder={canPlaceOrders}
+          viewOnlyReason={viewOnlyReason}
+          onClose={() => setOpen(null)}
+          onAdd={add}
+        />
+      )}
 
       {flash && (
         <div role="status" className="fixed inset-x-0 top-4 z-[60] mx-auto w-fit max-w-[90vw] rounded-full bg-[#231d19] px-4 py-2.5 text-[13.5px] font-medium text-white shadow-lg">

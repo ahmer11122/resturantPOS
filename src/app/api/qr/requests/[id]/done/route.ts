@@ -12,7 +12,7 @@ export const PATCH = withHandler(
     requirePerm(auth, "orders");
     const { id } = await ctx.params;
 
-    const { request } = markQrRequestDone(db, {
+    const { request, notificationResolved } = markQrRequestDone(db, {
       branchId: auth.branchId,
       actorId: auth.member.id,
       requestId: id,
@@ -24,6 +24,14 @@ export const PATCH = withHandler(
       kind: request.kind,
       done: true,
     });
+
+    if (notificationResolved) {
+      publishPosEvent(auth.branchId, "notification.updated", {
+        kind: "qr_request",
+        entityId: request.id,
+        tableNo: request.table,
+      });
+    }
 
     return ok({ request }, { headers: { "Cache-Control": "no-store" } });
   },
