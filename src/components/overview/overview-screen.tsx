@@ -24,7 +24,7 @@ export function OverviewScreen() {
   const hostRef = useRef<HTMLDivElement>(null);
 
   return (
-    <div className="flex h-svh flex-col overflow-hidden bg-[#f5f4f2] text-foreground md:pt-3 dark:bg-sidebar dark:[color-scheme:dark]">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#f5f4f2] text-foreground md:pt-3 dark:bg-sidebar dark:[color-scheme:dark]">
       {/* the same top bar as every other screen; its search filters the live orders */}
       <Topbar query={query} onQuery={setQuery} className="md:mx-4" />
 
@@ -34,7 +34,7 @@ export function OverviewScreen() {
         <div className="flex min-w-0 flex-1">
           <div ref={hostRef} className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {/* the page scroller: runs up under the floating bar (which then turns frosted), 1px in from each edge like the other screens */}
-            <main className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pt-4 pb-6 sm:px-6 md:px-px md:pt-[calc(5.5rem+1px)] md:pb-3 md:scroll-pt-[5.5rem]">
+            <main className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-y-contain px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-6 md:px-px md:pt-[calc(5.5rem+1px)] md:pb-3 md:scroll-pt-[5.5rem]">
               <ScreenHeading trail={[{ label: "Home", href: "/" }, { label: "Dashboard" }]} title="Dashboard" description="Live service and today's money at a glance" />
               <StatCards />
               <div className="grid gap-4 xl:grid-cols-[minmax(0,1.62fr)_minmax(0,1fr)]">

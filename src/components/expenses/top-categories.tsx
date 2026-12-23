@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type CSSProperties } from "react";
+import { Wallet } from "lucide-react";
 import { catOf, type CatId } from "@/lib/expenses-data";
 import { PANEL } from "@/components/overview/order-pipeline";
 import { rs } from "@/lib/format";
@@ -78,7 +79,7 @@ export function TopCategories({
   const jump = up ?? down;
 
   return (
-    <section className={cn(PANEL, "flex min-w-0 flex-col rounded-[22px] p-2 shadow-[0_1px_2px_rgba(28,25,23,0.04),0_12px_32px_-24px_rgba(28,25,23,0.35)]")} aria-label={title}>
+    <section className={cn(PANEL, "flex min-w-0 flex-col p-2")} aria-label={title}>
       <div className="flex items-start gap-3 px-3 pt-2.5">
         <div className="min-w-0 flex-1">
           <h2 className="text-[15px] font-semibold tracking-[-0.015em]">{title}</h2>
@@ -111,7 +112,7 @@ export function TopCategories({
                           strokeWidth={STROKE}
                           strokeLinecap="round"
                           strokeDasharray={`${Math.max((len * share(r.amount)) / 100, 0.5)} ${len}`}
-                          className="stroke-(--c) transition-[stroke-dasharray] duration-500 dark:stroke-(--cd)"
+                          className="stroke-(--c) transition-[stroke-dasharray] duration-[260ms] ease-[var(--ease-out)] dark:stroke-(--cd)"
                         />
                       </g>
                     );
@@ -140,7 +141,7 @@ export function TopCategories({
                       aria-pressed={on}
                       title={`Show ${c.name} expenses`}
                       className={cn(
-                        "grid w-full grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-px rounded-[10px] px-2 py-[6px] text-left outline-none transition-colors",
+                        "grid w-full grid-cols-[8px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-px rounded-[10px] px-2 py-[6px] text-left transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] outline-none active:scale-[0.985]",
                         i === focusAt ? "bg-[#faf8f6] dark:bg-white/[0.04]" : "hover:bg-[#faf8f6] dark:hover:bg-white/[0.04]",
                         "focus-visible:ring-2 focus-visible:ring-[#ea580c]/40",
                       )}
@@ -188,7 +189,13 @@ export function TopCategories({
           </div>
         </>
       ) : (
-        <p className={cn("my-auto py-12 text-center text-[13px]", MUTED)}>Nothing spent in this period.</p>
+        <div className="my-auto flex flex-col items-center py-9 text-center">
+          <span className="grid size-11 place-items-center rounded-2xl bg-[#f5f4f2] text-[#78716c] dark:bg-white/[0.06] dark:text-muted-foreground">
+            <Wallet className="size-5" />
+          </span>
+          <p className="mt-3 text-[13.5px] font-medium">Nothing spent in this period</p>
+          <p className="mt-1 text-[12.5px] text-muted-foreground">Category breakdown will appear as expenses are logged.</p>
+        </div>
       )}
     </section>
   );

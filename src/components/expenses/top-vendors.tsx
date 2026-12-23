@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 import Link from "next/link";
-import { ArrowDownRight, ArrowUpRight } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, Store } from "lucide-react";
 import { catOf, type CatId, type Expense, type Period } from "@/lib/expenses-data";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -130,7 +130,7 @@ export function TopVendors({
           <p className={cn("text-[12.5px]", MUTED)}>
             {compact && top.length ? (
               <>
-                <b className="font-semibold text-[#1c1917] tabular-nums dark:text-white">{rs(total)}</b> to {count} vendors · {period.span}
+                <b className="font-semibold text-[#1c1917] tabular-nums dark:text-white">{rs(total)}</b> to {count} {count === 1 ? "vendor" : "vendors"} · {period.span}
               </>
             ) : (
               <>
@@ -178,20 +178,20 @@ export function TopVendors({
               const lead = i === 0;
               return (
                 <li key={v.name}>
-                  <button type="button" onClick={() => onPick(v.name)} aria-label={`${v.name}, ${rs(v.amount)}`} title={`Show ${v.name} expenses`} className={cn(COLS, "group w-full text-left outline-none")}>
+                  <button type="button" onClick={() => onPick(v.name)} aria-label={`${v.name}, ${rs(v.amount)}`} title={`Show ${v.name} expenses`} className={cn(COLS, "group w-full text-left transition-transform duration-150 ease-[var(--ease-out)] outline-none active:scale-[0.99]")}>
                     <span className={cn("text-[12px] font-semibold tabular-nums", RANK, lead ? "text-[#ea580c]" : FAINT)}>{String(i + 1).padStart(2, "0")}</span>
                     <span
                       className={cn(
-                        "relative block min-w-0 overflow-hidden rounded-[13px] bg-[#faf9f7] ring-[#e7e2dc] transition-shadow duration-200 group-hover:ring-1 group-focus-visible:ring-2 group-focus-visible:ring-[#ea580c]/40 dark:bg-white/[0.025] dark:ring-white/10",
+                        "relative block min-w-0 overflow-hidden rounded-[13px] bg-[#faf9f7] ring-[#e7e2dc] transition-[box-shadow,background-color] duration-150 ease-[var(--ease-out)] group-hover:ring-1 group-focus-visible:ring-2 group-focus-visible:ring-[#ea580c]/40 dark:bg-white/[0.025] dark:ring-white/10",
                         compact ? "h-[40px]" : "h-[50px]",
                       )}
                     >
                       <span
                         className={cn(
-                          "absolute inset-y-0 left-0 rounded-[13px] transition-[background-color,width] duration-500",
+                          "absolute inset-0 origin-left rounded-[13px] transition-[transform,background-color] duration-[250ms] ease-[var(--ease-out)]",
                           lead ? "bg-[linear-gradient(90deg,#ffd9bf,#ffe8d8)] dark:bg-[linear-gradient(90deg,rgba(242,107,42,0.32),rgba(242,107,42,0.18))]" : "bg-[#f1ede9] group-hover:bg-[#ebe6e1] dark:bg-white/[0.06] dark:group-hover:bg-white/[0.09]",
                         )}
-                        style={{ width: `${max ? (v.amount / max) * 100 : 0}%` }}
+                        style={{ transform: `scaleX(${max ? v.amount / max : 0})` }}
                       />
                       <span className="relative flex h-full items-center gap-3 px-2.5">
                         <span
@@ -210,7 +210,7 @@ export function TopVendors({
                           {initials(v.name)}
                         </span>
                         <span className="min-w-0 flex-1">
-                          <b className="block truncate text-[13px] font-semibold">{v.name}</b>
+                          <b title={v.name} className="block truncate text-[13px] font-semibold">{v.name}</b>
                           {!compact && <span className={cn("block truncate text-[11.5px]", lead ? "text-[#c2410c]/75 dark:text-[#fdba74]/80" : FAINT)}>{catOf(v.cat).name}</span>}
                         </span>
                         <span className={cn("hidden shrink-0 text-[12px] font-medium tabular-nums @min-[440px]:block", lead ? "text-[#c2410c] dark:text-[#fdba74]" : MUTED)}>{share(v.amount).toFixed(1)}%</span>
@@ -261,7 +261,13 @@ export function TopVendors({
           )}
         </>
       ) : (
-        <p className={cn("py-10 text-center text-[13px]", MUTED)}>{t.empty}</p>
+        <div className="my-auto flex flex-col items-center py-8 text-center">
+          <span className="grid size-11 place-items-center rounded-2xl bg-[#f5f4f2] text-[#78716c] dark:bg-white/[0.06] dark:text-muted-foreground">
+            <Store className="size-5" />
+          </span>
+          <p className="mt-3 text-[13.5px] font-medium">{t.empty}</p>
+          <p className="mt-1 text-[12.5px] text-muted-foreground">Recorded vendor payments will rank here.</p>
+        </div>
       )}
     </section>
   );

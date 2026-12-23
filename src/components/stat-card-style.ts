@@ -11,11 +11,11 @@
 export const STAT_GRID = "grid gap-4 sm:grid-cols-2 xl:grid-cols-4";
 
 export const STAT_CARD =
-  "relative h-[140px] overflow-hidden rounded-[23px] bg-white text-left shadow-[0_6px_18px_-8px_rgba(24,24,27,0.22),0_0_0_1px_rgba(24,24,27,0.03)] dark:bg-card dark:shadow-none dark:ring-1 dark:ring-white/[0.07]";
+  "relative h-[140px] overflow-hidden rounded-[23px] bg-white text-left ring-1 ring-[#ece8e4] shadow-[0_1px_2px_rgba(28,25,23,0.03),0_10px_28px_-22px_rgba(28,25,23,0.22)] dark:bg-card dark:shadow-none dark:ring-1 dark:ring-white/[0.07]";
 
-/** Cards that filter the list below them: a hover lift, a keyboard ring, and the chosen one outlined in orange. */
+/** Cards that filter the list below them: crisp hover cue, tactile press, keyboard ring, and active orange outline. */
 export const STAT_CARD_BUTTON =
-  "outline-none transition-shadow hover:shadow-[0_10px_24px_-10px_rgba(24,24,27,0.3),0_0_0_1px_rgba(24,24,27,0.05)] focus-visible:ring-2 focus-visible:ring-[#f26b2a]/50";
+  "outline-none transition-[transform,border-color,background-color] duration-150 ease-[var(--ease-out)] hover:ring-[#dcd4cc] active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-[#f26b2a]/50";
 export const STAT_CARD_ON =
   "shadow-[0_6px_18px_-8px_rgba(234,88,12,0.35),0_0_0_2px_#ea580c] hover:shadow-[0_10px_24px_-10px_rgba(234,88,12,0.4),0_0_0_2px_#ea580c] dark:ring-2 dark:ring-[#ea580c]";
 
