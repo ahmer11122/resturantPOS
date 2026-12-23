@@ -740,6 +740,20 @@ export function createOrderTx(
   }
 
   const orderId = input.id ?? newId();
+  if (input.id) {
+    const existing = tx
+      .select({ id: orders.id })
+      .from(orders)
+      .where(eq(orders.id, input.id))
+      .get();
+    if (existing) {
+      throw new ApiError(
+        409,
+        "ORDER_ALREADY_EXISTS",
+        "This order has already been created",
+      );
+    }
+  }
   const billNo = nextSequence(tx, `bill:${auth.branchId}`);
   const businessDate = getBusinessDate(now, settingsRow.dayClosesAt, "Asia/Karachi");
   const payWhen = input.payWhen ?? (input.serviceType === "dine-in" ? "after" : "before");

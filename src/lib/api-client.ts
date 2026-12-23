@@ -1,3 +1,5 @@
+import { newId } from "@/lib/id";
+
 export class ApiClientError extends Error {
   constructor(
     public readonly status: number,
@@ -87,6 +89,34 @@ async function request<T>(
       opts.signal.removeEventListener("abort", forwardAbort);
     }
   }
+}
+
+const MAX_IDEM_CACHE = 100;
+const stableIdemKeys = new Map<string, string>();
+
+function idemSignature(scope: string, payload: unknown): string {
+  return `${scope}:${JSON.stringify(payload) ?? "undefined"}`;
+}
+
+/**
+ * Returns a stable Idempotency-Key for a `(scope, payload)` pair so retries after a dropped
+ * response replay cleanly instead of creating duplicate records or failing as conflicts.
+ */
+export function getStableIdemKey(scope: string, payload: unknown): string {
+  const sig = idemSignature(scope, payload);
+  const existing = stableIdemKeys.get(sig);
+  if (existing) return existing;
+  if (stableIdemKeys.size >= MAX_IDEM_CACHE) {
+    const oldest = stableIdemKeys.keys().next().value;
+    if (oldest !== undefined) stableIdemKeys.delete(oldest);
+  }
+  const key = newId();
+  stableIdemKeys.set(sig, key);
+  return key;
+}
+
+export function clearStableIdemKey(scope: string, payload: unknown): void {
+  stableIdemKeys.delete(idemSignature(scope, payload));
 }
 
 export const apiGet = <T>(url: string, opts?: ApiRequestOptions) => request<T>("GET", url, undefined, opts);
