@@ -6,7 +6,7 @@ import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-stor
 import type { Station } from "@/lib/pos-data";
 import { mmss } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { KEY, PAPER, clock, useOpenedAt } from "./kot-paper";
+import { KEY, PAPER, PAPER_SHADOW, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "./kot-paper";
 
 type Urgency = "ok" | "warn" | "late" | "ready";
 
@@ -71,7 +71,8 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
     >
       <div
         className={cn(
-          "relative flex flex-1 flex-col px-4 pt-[22px] pb-[24px] font-ticket text-kot-ink drop-shadow-[0_10px_10px_rgba(28,25,23,0.18)] dark:drop-shadow-[0_10px_12px_rgba(0,0,0,0.45)]",
+          "relative flex flex-1 flex-col px-4 pt-[22px] pb-[24px] font-ticket text-kot-ink ring-1 ring-[#e8e1d9]/70 dark:ring-white/[0.06]",
+          PAPER_SHADOW,
           isVoid && "ring-2 ring-[#dc2626] ring-inset",
         )}
         style={PAPER}
@@ -134,8 +135,12 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
         <span className="-mx-0.5 my-2.5 border-t-[1.5px] border-dashed border-kot-rule" />
         <span className="flex items-baseline justify-between text-[12px]">
           {u === "ready" ? "AT THE PASS" : "TIMER"}
-          <b className={cn("text-[17px] font-bold tabular-nums", INK_DARK[u])} style={{ color: INK[u] }}>
-            {mmss(u === "ready" ? t.waitingSec : t.timerSec)}
+          <b
+            title={formatTicketTimeTitle(u === "ready" ? t.waitingSec : t.timerSec)}
+            className={cn("text-[17px] font-bold whitespace-nowrap tabular-nums", INK_DARK[u])}
+            style={{ color: INK[u] }}
+          >
+            {formatTicketTime(u === "ready" ? t.waitingSec : t.timerSec)}
           </b>
         </span>
         <span className="mt-[3px] flex items-baseline justify-between text-[11px] text-kot-faint">

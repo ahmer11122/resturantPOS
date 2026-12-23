@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { Check, ChefHat, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, HandPlatter, MapPin, Minus, Timer, TrendingUp, X } from "lucide-react";
+import { Check, ChefHat, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, HandPlatter, MapPin, Minus, Search, Timer, TrendingUp, X } from "lucide-react";
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
 import { useOverviewReport } from "@/hooks/use-reports-query";
 import { getSettings } from "@/lib/settings";
@@ -14,13 +14,15 @@ const warnAfter = () => Math.min(getSettings().kdsWarn, getSettings().kdsTarget)
 import { useMenu } from "@/components/menu/menu-store";
 import { STATION_CAPACITY } from "@/lib/overview-data";
 import { type KitchenItem, type ServiceType, type Station } from "@/lib/pos-data";
-import { mmss, rs } from "@/lib/format";
+import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { priced } from "./recent-orders";
-import { PAPER, RAIL, clock, useOpenedAt } from "@/components/kitchen/kot-paper";
+import { KEY, PAPER, PAPER_SHADOW, RAIL, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "@/components/kitchen/kot-paper";
+import { SegmentedControl } from "./segmented-control";
 
-/** The card look for this dashboard: white, hairline border, no heavy shadow. */
-export const PANEL = "rounded-[20px] border border-[#ebe7e3] bg-white dark:border-white/[0.07] dark:bg-card";
+/** The unified card look for this dashboard: white, hairline ring, soft ambient depth. */
+export const PANEL =
+  "rounded-[22px] bg-white ring-1 ring-[#ece8e4] shadow-[0_1px_2px_rgba(28,25,23,0.03),0_10px_28px_-22px_rgba(28,25,23,0.22)] dark:bg-card dark:ring-white/[0.07] dark:shadow-none";
 
 /** New orders should be accepted, and ready ones picked up, within this long. */
 const ACCEPT_SEC = 5 * 60;
@@ -59,6 +61,10 @@ export function useOrderFlow() {
     const late = tickets.filter(isLate);
     const out = overview.data?.liveCounts.out ?? 0;
     const delivered = overview.data?.liveCounts.delivered ?? served.length;
+    const onTimePct =
+      served.length > 0
+        ? Math.round((served.filter((s) => s.prepSec <= lateAfter()).length / served.length) * 100)
+        : null;
     return {
       fresh,
       cooking,
@@ -69,6 +75,7 @@ export function useOrderFlow() {
       open: fresh.length + cooking.length + ready.length + out,
       avgPrepSec,
       avgEtaSec: 0,
+      onTimePct,
     };
   }, [tickets, served, avgPrepSec, overview.data]);
 }
@@ -108,11 +115,14 @@ export function OrderPipeline({ focus, onFocus }: { focus: Focus; onFocus: (f: F
         ETA <em>{mins(f.avgEtaSec)}</em> avg
       </>
     ),
-    delivered: (
-      <>
-        <em>98%</em> on time
-      </>
-    ),
+    delivered:
+      f.onTimePct !== null ? (
+        <>
+          <em>{f.onTimePct}%</em> on time
+        </>
+      ) : (
+        "Closed today"
+      ),
   };
 
   const stages: Stage[] = ["new", "preparing", "ready", "out", "delivered"];
@@ -274,6 +284,13 @@ const NEXT: Record<"new" | "preparing" | "ready", { label: string; icon: typeof 
   ready: { label: "Hand over", icon: HandPlatter, done: (id) => `${id} handed over`, key: "bg-[#16a34a] hover:bg-[#15803d]" },
 };
 
+const TICKET_ACCENT: Record<Exclude<Stage, "delivered">, string> = {
+  new: "bg-[#ea580c]",
+  preparing: "bg-[#d97706]",
+  ready: "bg-[#16a34a]",
+  out: "bg-[#4f46e5]",
+};
+
 /** Ink for the TIMER figure: green on time, amber close, red late, indigo with a rider. */
 const TIMER_INK: Record<string, string> = { [GREEN]: "#15803d", [AMBER]: "#b45309", [RED]: "#dc2626", "#4f46e5": "#4338ca" };
 /** The same inks lifted for the dark ticket sheet. */
@@ -294,30 +311,36 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
   // the kitchen counts seconds from when this screen opened; turn the ticket's age into a time of day
   const placed = opened ? clock(opened + (now - r.age) * 1000) : "--:--";
   const stamp = r.late ? { text: "LATE", cls: "border-[#dc2626] text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" } : r.stage === "ready" ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" } : null;
+  const place = placeOf(r);
+  const accent = r.late ? "bg-[#dc2626]" : TICKET_ACCENT[r.stage];
 
   return (
     <motion.div
       layout
-      initial={{ opacity: 0, y: -14 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -14 }}
-      transition={{ type: "spring", stiffness: 380, damping: 32 }}
+      initial={{ opacity: 0, y: -10, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: -8, scale: 0.97, transition: { duration: 0.16, ease: [0.23, 1, 0.32, 1] } }}
+      transition={{ type: "spring", duration: 0.32, bounce: 0 }}
       className="flex snap-start flex-col"
     >
       <div
-        className="relative flex flex-1 flex-col px-[13px] pt-[22px] pb-[24px] font-ticket text-kot-ink drop-shadow-[0_10px_10px_rgba(28,25,23,0.18)] dark:drop-shadow-[0_10px_12px_rgba(0,0,0,0.45)]"
+        className={cn(
+          "relative flex flex-1 flex-col overflow-hidden px-[13px] pt-[18px] pb-[22px] font-ticket text-kot-ink ring-1 ring-[#e8e1d9]/70 dark:ring-white/[0.06]",
+          PAPER_SHADOW,
+        )}
         style={PAPER}
         aria-label={`Order ${r.id}, ${STAGE[r.stage].label}${r.late ? ", running late" : ""}`}
       >
+        <span aria-hidden className={cn("absolute inset-x-0 top-0 h-[2.5px]", accent)} />
         <span className="text-center text-[10px] tracking-[0.12em] text-kot-faint">SPICE ROUTE · KOT</span>
-        <span className="mt-0.5 text-center text-[19px] leading-tight font-bold">{r.id}</span>
-        <span className="mt-0.5 truncate text-center text-[11px] font-bold">{placeOf(r)}</span>
-        <span className="mt-0.5 truncate text-center text-[10px] text-kot-faint tabular-nums">
+        <span className="mt-0.5 text-center text-[19px] leading-tight font-bold tracking-[-0.02em] tabular-nums">{r.id}</span>
+        <span title={place} className="mt-0.5 truncate text-center text-[11px] font-bold">{place}</span>
+        <span title={`${placed} · ${r.name}`} className="mt-0.5 truncate text-center text-[10px] text-kot-faint tabular-nums">
           {placed} · {r.name.split(" ")[0].toUpperCase()}
         </span>
         {stamp && (
           <span className="mt-[7px] text-center">
-            <span className={cn("inline-block -rotate-6 rounded-md border-2 px-1.5 py-px text-[13px] font-bold tracking-[0.1em] opacity-90", stamp.cls)}>{stamp.text}</span>
+            <span className={cn("inline-block -rotate-6 rounded-md border-2 px-1.5 py-px text-[12.5px] font-bold tracking-[0.1em] opacity-90", stamp.cls)}>{stamp.text}</span>
           </span>
         )}
 
@@ -325,8 +348,8 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
         <ul>
           {r.lines.map((l, i) => (
             <li key={i} className={cn("mt-[5px] grid grid-cols-[22px_minmax(0,1fr)] text-[11.5px] leading-[1.35] first:mt-0", l.done && "text-[#a8a29e] line-through dark:text-kot-faint")}>
-              <b className="font-bold">{l.qty}×</b>
-              <span className="break-words">
+              <b className="font-bold tabular-nums">{l.qty}×</b>
+              <span className="wrap-anywhere">
                 {l.name.toUpperCase()}
                 {l.detail && <small className="block text-[10px] text-kot-faint">{l.detail}</small>}
               </span>
@@ -335,21 +358,31 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
         </ul>
         {notes.map((n) => (
           <span key={n} className="mt-1.5 text-center">
-            <span className="bg-[#fde68a] px-1 text-[10px] font-bold dark:bg-[#fcd34d]/20 dark:text-[#fcd34d]">NOTE: {n.toUpperCase()}</span>
+            <span className="bg-[#fde68a] px-1 text-[10px] font-bold wrap-anywhere dark:bg-[#fcd34d]/20 dark:text-[#fcd34d]">NOTE: {n.toUpperCase()}</span>
           </span>
         ))}
 
         {/* push the totals to the bottom so every ticket on the rail lines up */}
         <span className="flex-1" />
-        <span className="-mx-0.5 my-[9px] border-t-[1.5px] border-dashed border-kot-rule" />
+        <span aria-hidden className="mt-3 block h-[3px] w-full overflow-hidden rounded-full bg-black/[0.06] dark:bg-white/[0.08]">
+          <span
+            className="block h-full w-full origin-left rounded-full transition-transform duration-300 ease-[var(--ease-out)]"
+            style={{ transform: `scaleX(${Math.max(0.03, Math.min(1, r.fill))})`, backgroundColor: r.tone }}
+          />
+        </span>
+        <span className="-mx-0.5 my-[8px] border-t-[1.5px] border-dashed border-kot-rule" />
         <span className="flex items-baseline justify-between text-[11px]">
-          {r.stage === "out" ? "ETA" : "TIMER"}
-          <b className={cn("text-[15px] font-bold tabular-nums", TIMER_INK_DARK[r.tone] ?? "dark:!text-[#4ade80]")} style={{ color: TIMER_INK[r.tone] ?? "#15803d" }}>
-            {mmss(r.time)}
+          <span>{r.stage === "out" ? "ETA" : "TIMER"}</span>
+          <b
+            title={formatTicketTimeTitle(r.time)}
+            className={cn("text-[14.5px] font-bold whitespace-nowrap tabular-nums", TIMER_INK_DARK[r.tone] ?? "dark:!text-[#4ade80]")}
+            style={{ color: TIMER_INK[r.tone] ?? "#15803d" }}
+          >
+            {formatTicketTime(r.time)}
           </b>
         </span>
         <span className="mt-[3px] flex items-baseline justify-between text-[11px] text-kot-faint">
-          BILL
+          <span>BILL</span>
           <span className="tabular-nums">{r.total ? rs(r.total) : "—"}</span>
         </span>
       </div>
@@ -359,16 +392,13 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
           type="button"
           onClick={() => onAct(r)}
           aria-label={`${next.label} ${r.id}`}
-          className={cn(
-            "mt-3 flex h-10 items-center justify-center gap-[7px] rounded-[11px] text-[12.5px] font-bold text-white shadow-[0_3px_0_rgba(0,0,0,0.25),inset_0_1px_0_rgba(255,255,255,0.18)] transition-[transform,background-color] active:translate-y-[2px] active:shadow-[0_1px_0_rgba(0,0,0,0.25)]",
-            next.key,
-          )}
+          className={cn(KEY, "mt-3", next.key)}
         >
           <next.icon className="size-[15px]" strokeWidth={2.2} />
           {next.label}
         </button>
       ) : (
-        <span className="mt-3 flex h-10 items-center justify-center gap-[7px] rounded-[11px] border border-[#e7e5e4] bg-white text-[12.5px] font-bold text-[#4338ca] dark:border-white/10 dark:bg-white/[0.04] dark:text-[#a5b4fc]">
+        <span className="mt-3 flex h-10 items-center justify-center gap-[7px] rounded-[11px] border border-[#e7e5e4] bg-white text-[12.5px] font-semibold text-[#4338ca] dark:border-white/10 dark:bg-white/[0.04] dark:text-[#a5b4fc]">
           <MapPin className="size-[15px]" /> With the rider
         </span>
       )}
@@ -376,12 +406,16 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
   );
 }
 
-export function LiveOrders({ query = "", focus = null, onFocus = () => {} }: { query?: string; focus?: Focus; onFocus?: (f: Focus) => void }) {
-  const { tickets, advance } = useKitchen();
+export function LiveOrders({ query = "", focus: controlledFocus, onFocus }: { query?: string; focus?: Focus; onFocus?: (f: Focus) => void }) {
+  const { tickets, advance, undoBump } = useKitchen();
   const { items: menu } = useMenu();
   const flow = useOrderFlow();
   const [channel, setChannel] = useState<Channel>("all");
+  const [internalFocus, setInternalFocus] = useState<Focus>(null);
   const rail = useRef<HTMLDivElement>(null);
+
+  const focus = controlledFocus !== undefined ? controlledFocus : internalFocus;
+  const setFocus = onFocus ?? setInternalFocus;
 
   const rows = useMemo<BoardRow[]>(() => {
     return tickets
@@ -398,16 +432,34 @@ export function LiveOrders({ query = "", focus = null, onFocus = () => {} }: { q
   const pool = rows.filter((r) => inFocus(r) && matches(r));
   const shown = pool.filter((r) => channel === "all" || r.type === channel);
 
+  const channelCounts = {
+    all: pool.length,
+    "dine-in": pool.filter((r) => r.type === "dine-in").length,
+    takeaway: pool.filter((r) => r.type === "takeaway").length,
+    delivery: pool.filter((r) => r.type === "delivery").length,
+  };
+
   const act = (r: BoardRow) => {
     if (r.stage === "out") return;
     advance(r.id);
-    toast.success(NEXT[r.stage].done(r.id));
+    // kitchen-store already emits an Undo-enabled toast when bumping preparing -> ready with bumpTellsWaiter enabled
+    if (r.stage === "preparing" && getSettings().bumpTellsWaiter) return;
+    toast.success(NEXT[r.stage].done(r.id), {
+      id: `kot-act-${r.id}`,
+      description: placeOf(r),
+      action: {
+        label: "Undo",
+        onClick: () => {
+          void undoBump(r.id);
+        },
+      },
+    });
   };
 
   // one "page" of tickets per arrow press
   const page = (dir: 1 | -1) => rail.current?.scrollBy({ left: dir * rail.current.clientWidth, behavior: "smooth" });
 
-  // which side arrows to show: only where there are more tickets to see
+  // which side arrows and edge fades to show: only where there are more tickets to see
   const [edges, setEdges] = useState({ prev: false, next: false });
   const measure = () => {
     const el = rail.current;
@@ -419,77 +471,71 @@ export function LiveOrders({ query = "", focus = null, onFocus = () => {} }: { q
   useEffect(() => {
     const el = rail.current;
     if (!el) return;
+    measure();
     const ro = new ResizeObserver(() => measure());
     ro.observe(el);
     return () => ro.disconnect();
-  });
+  }, [shown.length]);
 
-  const CHANNELS: { id: Channel; label: string }[] = [
-    { id: "all", label: "All" },
-    { id: "dine-in", label: "Dine-in" },
-    { id: "takeaway", label: "Takeaway" },
-    { id: "delivery", label: "Delivery" },
+  const CHANNELS: { id: Channel; label: string; count: number }[] = [
+    { id: "all", label: "All", count: channelCounts.all },
+    { id: "dine-in", label: "Dine-in", count: channelCounts["dine-in"] },
+    { id: "takeaway", label: "Takeaway", count: channelCounts.takeaway },
+    { id: "delivery", label: "Delivery", count: channelCounts.delivery },
   ];
+
+  const avgPrepLabel = flow.avgPrepSec > 0 ? `${Math.max(1, Math.round(flow.avgPrepSec / 60))} min` : "—";
 
   return (
     <section className={cn(PANEL, "flex min-w-0 flex-col px-[18px] pt-4 pb-[18px]")} aria-label="Live orders">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-2.5 px-1.5">
         <div className="min-w-0">
-          <h2 className="text-[15px] leading-5 font-semibold tracking-[-0.01em]">Live orders</h2>
+          <h2 className="text-[15px] leading-5 font-semibold tracking-[-0.015em]">Live orders</h2>
           <p className="mt-0.5 text-[12.5px] leading-4 text-[#78716c] dark:text-white/55">Tickets on the pass rail</p>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          <AnimatePresence>
+          <AnimatePresence mode="popLayout">
             {focus && (
               <motion.button
-                initial={{ opacity: 0, scale: 0.9 }}
+                key={focus}
+                initial={{ opacity: 0, scale: 0.94 }}
                 animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.9 }}
+                exit={{ opacity: 0, scale: 0.94 }}
+                transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
                 type="button"
-                onClick={() => onFocus(null)}
-                className="flex items-center gap-1 rounded-full bg-[#fff3eb] py-[5px] pr-2 pl-[11px] text-[12px] font-semibold text-[#c2410c] hover:bg-[#ffe8d6] dark:bg-[#ea580c]/15 dark:text-[#fdba74]"
+                onClick={() => setFocus(null)}
+                className="flex items-center gap-1 rounded-full bg-[#fff3eb] py-[5px] pr-2 pl-[11px] text-[12px] font-semibold text-[#c2410c] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#ffe8d6] active:scale-[0.97] dark:bg-[#ea580c]/15 dark:text-[#fdba74]"
               >
                 {focus === "late" ? "Running late" : STAGE[focus].label}
                 <X className="size-3.5" />
               </motion.button>
             )}
           </AnimatePresence>
-          {/* same segmented control as Top dishes' Today / Week / Month */}
-          <div className="flex rounded-full bg-[#f5f3f1] p-[3px] dark:bg-white/[0.06]" role="tablist" aria-label="Order type">
-            {CHANNELS.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                role="tab"
-                aria-selected={channel === c.id}
-                onClick={() => setChannel(c.id)}
-                className={cn(
-                  "rounded-full px-2.5 py-1 text-[11.5px] font-semibold whitespace-nowrap transition-colors",
-                  channel === c.id
-                    ? "bg-white text-[#1c1917] shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:bg-white/15 dark:text-white"
-                    : "text-[#78716c] hover:text-[#1c1917] dark:text-white/55 dark:hover:text-white",
-                )}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl options={CHANNELS} value={channel} onChange={setChannel} label="Order type" />
         </div>
       </div>
 
-      {/* the steel pass rail the tickets hang from */}
+      {/* the warm anodized pass rail the tickets hang from */}
       <div className="@container relative mt-4 px-1.5">
         <div className={cn(RAIL, "z-[3]")} />
-        <div
-          ref={rail}
-          onScroll={measure}
-          className="-mt-3 grid snap-x snap-mandatory scroll-px-2 auto-cols-[calc((100cqw-30px)/2)] @[600px]:auto-cols-[calc((100cqw-44px)/3)] @[980px]:auto-cols-[calc((100cqw-58px)/4)] grid-flow-col gap-3.5 overflow-x-auto px-2 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
-          <AnimatePresence initial={false}>
-            {shown.map((r) => (
-              <Ticket key={`${r.id}-${r.stage}`} r={r} onAct={act} />
-            ))}
-          </AnimatePresence>
+        <div className="relative">
+          <div
+            ref={rail}
+            onScroll={measure}
+            className="-mt-1 grid snap-x snap-mandatory scroll-px-2 auto-cols-[calc((100cqw-30px)/2)] @[600px]:auto-cols-[calc((100cqw-44px)/3)] @[980px]:auto-cols-[calc((100cqw-58px)/4)] grid-flow-col gap-3.5 overflow-x-auto overscroll-x-contain px-2 pt-2 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            <AnimatePresence mode="popLayout" initial={false}>
+              {shown.map((r) => (
+                <Ticket key={r.id} r={r} onAct={act} />
+              ))}
+            </AnimatePresence>
+          </div>
+          {edges.prev && (
+            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-0 z-[2] w-8 bg-gradient-to-r from-white to-transparent dark:from-card" />
+          )}
+          {edges.next && (
+            <div aria-hidden className="pointer-events-none absolute inset-y-0 right-0 z-[2] w-8 bg-gradient-to-l from-white to-transparent dark:from-card" />
+          )}
         </div>
 
         {/* page through the rail: round arrows on each side, centred on the tickets */}
@@ -498,14 +544,14 @@ export function LiveOrders({ query = "", focus = null, onFocus = () => {} }: { q
             {edges[side] && (
               <motion.button
                 type="button"
-                initial={{ opacity: 0, scale: 0.85 }}
+                initial={{ opacity: 0, scale: 0.92 }}
                 animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.85 }}
-                transition={{ duration: 0.15 }}
+                exit={{ opacity: 0, scale: 0.92, transition: { duration: 0.12, ease: [0.23, 1, 0.32, 1] } }}
+                transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
                 onClick={() => page(side === "prev" ? -1 : 1)}
                 aria-label={side === "prev" ? "Earlier tickets" : "Later tickets"}
                 className={cn(
-                  "absolute top-[calc(50%-14px)] z-[4] grid size-10 -translate-y-1/2 place-items-center rounded-full bg-white text-[#1c1917] shadow-[0_8px_20px_-8px_rgba(28,25,23,0.45),0_0_0_1px_rgba(28,25,23,0.06)] transition-colors hover:bg-[#1c1917] hover:text-white dark:bg-[#292524] dark:text-white",
+                  "absolute top-[calc(50%-14px)] z-[4] grid size-10 -translate-y-1/2 place-items-center rounded-full bg-white text-[#1c1917] shadow-[0_6px_18px_-8px_rgba(28,25,23,0.35),0_0_0_1px_rgba(28,25,23,0.06)] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#1c1917] hover:text-white active:scale-[0.94] dark:bg-[#292524] dark:text-white",
                   side === "prev" ? "-left-3" : "-right-3",
                 )}
               >
@@ -514,22 +560,68 @@ export function LiveOrders({ query = "", focus = null, onFocus = () => {} }: { q
             )}
           </AnimatePresence>
         ))}
-        {!shown.length && <p className="py-12 text-center text-[13px] text-[#78716c] dark:text-muted-foreground">{term ? `No order matches “${query}”.` : "The rail is clear. No orders right now."}</p>}
+        {!shown.length && (
+          <div className="flex flex-col items-center py-11 text-center">
+            <span className="grid size-11 place-items-center rounded-2xl bg-[#f5f4f2] text-[#78716c] dark:bg-white/[0.06] dark:text-muted-foreground">
+              {term ? <Search className="size-5" /> : <ChefHat className="size-5" />}
+            </span>
+            <p className="mt-3 text-[13.5px] font-medium">
+              {term ? `No order matches “${query}”` : focus ? "Nothing in this filter right now" : "The pass rail is clear"}
+            </p>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">
+              {term ? "Try an order number, table or dish name." : focus ? "Switch back to view all open tickets." : "New kitchen orders will hang here automatically."}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* the pass at a glance */}
       <div className="mt-auto grid grid-cols-2 gap-2.5 pt-5 sm:grid-cols-4">
-        {[
-          { k: "On the rail", v: String(shown.length), tone: "" },
-          { k: "Running late", v: String(flow.late.length), tone: flow.late.length ? "text-[#b91c1c] dark:text-red-400" : "" },
-          { k: "Avg prep", v: `${Math.max(1, Math.round(flow.avgPrepSec / 60))} min`, tone: "" },
-          { k: "Waiting at the pass", v: String(flow.ready.length), tone: flow.ready.length ? "text-[#15803d] dark:text-green-400" : "" },
-        ].map((x) => (
-          <div key={x.k} className="flex items-center justify-between gap-2 rounded-xl bg-[#f8f7f5] px-3 py-2.5 dark:bg-white/[0.04]">
-            <span className="truncate text-[11.5px] text-[#78716c] dark:text-white/55">{x.k}</span>
-            <b className={cn("text-[15px] font-semibold tabular-nums", x.tone)}>{x.v}</b>
-          </div>
-        ))}
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-[#f8f7f5] px-3 py-2.5 ring-1 ring-[#efebe7]/70 dark:bg-white/[0.04] dark:ring-white/[0.05]">
+          <span className="truncate text-[11.5px] text-[#78716c] dark:text-white/55">On the rail</span>
+          <b className="text-[15px] font-semibold tabular-nums">{shown.length}</b>
+        </div>
+
+        <button
+          type="button"
+          disabled={flow.late.length === 0 && focus !== "late"}
+          aria-pressed={focus === "late"}
+          onClick={() => setFocus(focus === "late" ? null : "late")}
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left ring-1 transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]/45 disabled:cursor-default",
+            focus === "late"
+              ? "bg-[#fef2f2] ring-[#fca5a5] active:scale-[0.97] dark:bg-red-500/15 dark:ring-red-400/40"
+              : flow.late.length > 0
+                ? "bg-[#f8f7f5] ring-[#efebe7]/70 hover:bg-[#fef2f2]/80 hover:ring-[#fecaca] active:scale-[0.97] dark:bg-white/[0.04] dark:ring-white/[0.05] dark:hover:bg-red-500/10"
+                : "bg-[#f8f7f5] ring-[#efebe7]/70 dark:bg-white/[0.04] dark:ring-white/[0.05]",
+          )}
+        >
+          <span className="truncate text-[11.5px] text-[#78716c] dark:text-white/55">Running late</span>
+          <b className={cn("text-[15px] font-semibold tabular-nums", flow.late.length ? "text-[#b91c1c] dark:text-red-400" : "")}>{flow.late.length}</b>
+        </button>
+
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-[#f8f7f5] px-3 py-2.5 ring-1 ring-[#efebe7]/70 dark:bg-white/[0.04] dark:ring-white/[0.05]">
+          <span className="truncate text-[11.5px] text-[#78716c] dark:text-white/55">Avg prep</span>
+          <b className="text-[15px] font-semibold tabular-nums">{avgPrepLabel}</b>
+        </div>
+
+        <button
+          type="button"
+          disabled={flow.ready.length === 0 && focus !== "ready"}
+          aria-pressed={focus === "ready"}
+          onClick={() => setFocus(focus === "ready" ? null : "ready")}
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left ring-1 transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] outline-none focus-visible:ring-2 focus-visible:ring-[#f26b2a]/45 disabled:cursor-default",
+            focus === "ready"
+              ? "bg-[#ecfdf3] ring-[#86efac] active:scale-[0.97] dark:bg-green-500/15 dark:ring-green-400/40"
+              : flow.ready.length > 0
+                ? "bg-[#f8f7f5] ring-[#efebe7]/70 hover:bg-[#ecfdf3]/80 hover:ring-[#bbf7d0] active:scale-[0.97] dark:bg-white/[0.04] dark:ring-white/[0.05] dark:hover:bg-green-500/10"
+                : "bg-[#f8f7f5] ring-[#efebe7]/70 dark:bg-white/[0.04] dark:ring-white/[0.05]",
+          )}
+        >
+          <span className="truncate text-[11.5px] text-[#78716c] dark:text-white/55">Waiting at the pass</span>
+          <b className={cn("text-[15px] font-semibold tabular-nums", flow.ready.length ? "text-[#15803d] dark:text-green-400" : "")}>{flow.ready.length}</b>
+        </button>
       </div>
     </section>
   );
