@@ -2,15 +2,16 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { Check, ChevronDown, ChevronRight, HandCoins } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, ChevronRight, HandCoins, Loader2, Lock, RefreshCw } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
-import { dateLabel, daysUntil, dueWords, owedOf, paidOf, PAY, type Expense, type PayId } from "@/lib/expenses-data";
+import { dateLabel, daysUntil, dueWords, owedOf, paidOf, PAY, type Expense, type PayId, type UpcomingBill } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
-import { useExpenses } from "./expenses-store";
-import { CARD, CatIcon, DueChip, PRIMARY, ViewAll } from "./expense-bits";
+import { expenseErrorMessage, useExpenses } from "./expenses-store";
+import { CARD, CatIcon, DueChip, OUTLINE, PRIMARY, ViewAll } from "./expense-bits";
+import { ComingUp } from "./expense-side";
 import { ScreenHeading } from "@/components/screen-heading";
 
 const MUTED = "text-muted-foreground";
@@ -93,7 +94,7 @@ export function VendorDuesCard({ groups, now, viewAllHref }: { groups: VendorDue
                     <span className={cn("block truncate text-[12.5px]", g.lateCount ? "font-medium text-[#b91c1c] dark:text-red-400" : MUTED)}>{dueLine(g, now)}</span>
                   </span>
                   <b className="text-[14px] font-semibold tabular-nums">{rs(g.owed)}</b>
-                  <ChevronRight className="size-4 text-[#d6cfc8] transition-all group-hover:translate-x-0.5 group-hover:text-[#ea580c]" />
+                  <ChevronRight className="size-4 text-[#d6cfc8] transition-[transform,color] duration-150 ease-[var(--ease-out)] group-hover:translate-x-0.5 group-hover:text-[#ea580c]" />
                 </Link>
               </li>
             ))}
@@ -114,7 +115,7 @@ export function VendorDuesCard({ groups, now, viewAllHref }: { groups: VendorDue
 }
 
 /** A vendor with a balance: closed it is one line, open it lists the bills and takes a payment. */
-function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: number; open: boolean; onToggle: () => void; onPay: (g: VendorDue, amount: number, from: PayId) => void }) {
+function VendorRow({ g, now, open, busy, onToggle, onPay }: { g: VendorDue; now: number; open: boolean; busy?: boolean; onToggle: () => void; onPay: (g: VendorDue, amount: number, from: PayId) => Promise<boolean> }) {
   const [give, setGive] = useState("");
   const [giveFocused, setGiveFocused] = useState(false);
   const [from, setFrom] = useState<PayId>("bank");
@@ -172,9 +173,10 @@ function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: numbe
             className="mt-4 flex flex-wrap items-end gap-3"
             onSubmit={(ev) => {
               ev.preventDefault();
-              if (bad) return;
-              onPay(g, amount, from);
-              setGive("");
+              if (bad || busy) return;
+              void onPay(g, amount, from).then((ok) => {
+                if (ok) setGive("");
+              });
             }}
           >
             <div className="min-w-[200px] flex-1">
@@ -196,7 +198,7 @@ function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: numbe
                     className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold tabular-nums outline-none placeholder:text-[#c9c1b9]"
                   />
                 </div>
-                <button type="button" onClick={() => setGive(String(g.owed))} className="h-11 shrink-0 rounded-xl border border-[#ece8e4] bg-white px-3 text-[12.5px] font-semibold transition-colors hover:bg-[#faf8f5] dark:border-white/10 dark:bg-transparent dark:hover:bg-white/[0.05]">
+                <button type="button" onClick={() => setGive(String(g.owed))} className="h-11 shrink-0 rounded-xl border border-[#ece8e4] bg-white px-3 text-[12.5px] font-semibold transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#faf8f5] active:scale-[0.97] dark:border-white/10 dark:bg-transparent dark:hover:bg-white/[0.05]">
                   Pay all
                 </button>
               </div>
@@ -214,9 +216,9 @@ function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: numbe
                 ))}
               </select>
             </div>
-            <button type="submit" disabled={bad} className={PRIMARY}>
-              <Check className="size-4" />
-              {bad ? "Record payment" : `Pay ${rs(amount)}`}
+            <button type="submit" disabled={bad || busy} className={cn(PRIMARY, "transition-[background-color,transform,opacity] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}>
+              {busy ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+              {busy ? "Recording..." : bad ? "Record payment" : `Pay ${rs(amount)}`}
             </button>
             <p className={cn("basis-full text-[12.5px]", MUTED)}>The payment goes to the oldest bill first.</p>
           </form>
@@ -226,22 +228,62 @@ function VendorRow({ g, now, open, onToggle, onPay }: { g: VendorDue; now: numbe
   );
 }
 
-/** The full page: every vendor that is owed money, what is owed, and a way to pay them. */
+/** The full page: every vendor that is owed money, what is owed, upcoming recurring bills, and a way to pay them. */
 export function VendorDues() {
   const { now: clockNow, branch } = useDashboard();
-  const { expenses, settleMany } = useExpenses();
+  const { expenses, bills, isLoading, isError, error, canRead, canManage, refetch, settleMany, payBill } = useExpenses();
   const now = clockNow?.getTime() ?? null;
-  // opened from a link on the card: start with that vendor's bills showing
   const [openName, setOpenName] = useState<string | null>(() => (typeof window === "undefined" || !window.location.hash ? null : decodeURIComponent(window.location.hash.slice(1))));
+  const [busyVendor, setBusyVendor] = useState<string | null>(null);
+  const [busyBillId, setBusyBillId] = useState<string | null>(null);
 
-  const groups = useMemo(() => (now === null ? [] : dueGroups(expenses.filter((e) => branch.id === "all" || e.branch === branch.id), now)), [expenses, now, branch.id]);
+  const groups = useMemo(() => (now === null ? [] : dueGroups(expenses, now)), [expenses, now]);
 
-  if (now === null) {
+  if (!canRead) {
+    return (
+      <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <ScreenHeading trail={[{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: "Vendor dues" }]} title="Vendor dues" description={branch.name} />
+          <section className={cn(CARD, "mt-5 flex flex-col items-center px-6 py-16 text-center")}>
+            <span className="grid size-12 place-items-center rounded-2xl bg-[#f5f4f2] text-[#78716c] dark:bg-white/[0.06]">
+              <Lock className="size-5" />
+            </span>
+            <p className="mt-3 text-[15px] font-semibold">You do not have permission to view vendor dues</p>
+            <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">Ask a manager if you need access to expenses.</p>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
+  if (now === null || isLoading) {
     return (
       <div className="h-[calc(100svh-4rem)] overflow-y-auto p-4 sm:p-6 md:h-[calc(100svh-1.25rem)] md:scroll-pt-[5.5rem] md:px-px md:pt-[calc(5.5rem+1px)]">
         <Skeleton className="h-14 w-72 rounded-2xl" />
         <Skeleton className="mt-5 h-[96px] w-full rounded-[22px]" />
         <Skeleton className="mt-5 h-[360px] w-full rounded-[22px]" />
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <ScreenHeading trail={[{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: "Vendor dues" }]} title="Vendor dues" description={branch.name} />
+          <section className={cn(CARD, "mt-5 flex flex-col items-center px-6 py-16 text-center")}>
+            <span className="grid size-12 place-items-center rounded-2xl bg-[#fef2f2] text-[#b91c1c] dark:bg-red-500/15 dark:text-red-400">
+              <AlertCircle className="size-5" />
+            </span>
+            <p className="mt-3 text-[15px] font-semibold">Could not load vendor dues</p>
+            <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">
+              {expenseErrorMessage(error, "Check your connection and try again.")}
+            </p>
+            <button type="button" onClick={() => void refetch()} className={cn(OUTLINE, "mt-5 transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}>
+              <RefreshCw className="size-4" /> Retry
+            </button>
+          </section>
+        </div>
       </div>
     );
   }
@@ -252,16 +294,50 @@ export function VendorDues() {
   const week = groups.flatMap((g) => g.bills).filter((b) => b.dueBy !== undefined && daysUntil(b.dueBy, now) >= 0 && daysUntil(b.dueBy, now) <= 7);
   const dueWeek = week.reduce((a, b) => a + owedOf(b), 0);
 
-  const pay = (g: VendorDue, amount: number, from: PayId) => {
-    settleMany(
-      g.bills.map((b) => b.id),
-      amount,
-      from,
-    );
-    const left = g.owed - amount;
-    toast.success(left > 0 ? `${rs(amount)} paid to ${g.vendor}` : `${g.vendor} paid in full`, {
-      description: left > 0 ? `${rs(left)} is still owed, paid from ${PAY[from].name}.` : `Nothing more is owed to ${g.vendor}.`,
-    });
+  const pay = async (g: VendorDue, amount: number, from: PayId): Promise<boolean> => {
+    setBusyVendor(g.vendor);
+    try {
+      const res = await settleMany(
+        g.bills.map((b) => b.id),
+        amount,
+        from,
+      );
+      if (res.cancelled) return false;
+      if (res.error) {
+        if (res.paidAmount > 0) {
+          toast.error(`Only ${rs(res.paidAmount)} paid to ${g.vendor}`, {
+            description: res.error,
+          });
+        } else {
+          toast.error("Could not record vendor payment", { description: res.error });
+        }
+        return false;
+      }
+      const left = g.owed - res.paidAmount;
+      toast.success(left > 0 ? `${rs(res.paidAmount)} paid to ${g.vendor}` : `${g.vendor} paid in full`, {
+        description: left > 0 ? `${rs(left)} is still owed, paid from ${PAY[from].name}.` : `Nothing more is owed to ${g.vendor}.`,
+      });
+      return true;
+    } finally {
+      setBusyVendor(null);
+    }
+  };
+
+  const handlePayUpcoming = async (b: UpcomingBill) => {
+    setBusyBillId(b.id);
+    try {
+      const saved = await payBill(b.id, "bank");
+      if (!saved) return;
+      toast.success(`${b.what} marked paid`, {
+        description: `${rs(b.amount)} recorded via ${PAY.bank.name}.`,
+      });
+    } catch (err) {
+      toast.error("Could not mark bill paid", {
+        description: expenseErrorMessage(err, "Please try again."),
+      });
+    } finally {
+      setBusyBillId(null);
+    }
   };
 
   const stats = [
@@ -295,7 +371,7 @@ export function VendorDues() {
           {groups.length ? (
             <ul className="border-t border-[#f1eeeb] dark:border-white/[0.06]">
               {groups.map((g) => (
-                <VendorRow key={g.vendor} g={g} now={now} open={openName === g.vendor} onToggle={() => setOpenName(openName === g.vendor ? null : g.vendor)} onPay={pay} />
+                <VendorRow key={g.vendor} g={g} now={now} busy={busyVendor === g.vendor} open={openName === g.vendor} onToggle={() => setOpenName(openName === g.vendor ? null : g.vendor)} onPay={pay} />
               ))}
             </ul>
           ) : (
@@ -308,6 +384,16 @@ export function VendorDues() {
             </div>
           )}
         </section>
+
+        <div className="mt-5">
+          <ComingUp
+            id="upcoming-bills"
+            bills={bills}
+            now={now}
+            busyId={busyBillId}
+            onPay={canManage ? (b) => void handlePayUpcoming(b) : undefined}
+          />
+        </div>
       </div>
     </div>
   );

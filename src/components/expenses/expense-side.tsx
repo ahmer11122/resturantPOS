@@ -18,7 +18,7 @@ function Head({ title, sub, right }: { title: string; sub: string; right?: React
 }
 
 /** Monthly bills falling due in the next week, each with a button to record it paid. */
-export function ComingUp({ bills, now, onPay, id, className }: { bills: UpcomingBill[]; now: number; /** leave out to list the bills without a "Mark paid" button */ onPay?: (b: UpcomingBill) => void; id?: string; className?: string }) {
+export function ComingUp({ bills, now, onPay, busyId, id, className }: { bills: UpcomingBill[]; now: number; /** leave out to list the bills without a "Mark paid" button */ onPay?: (b: UpcomingBill) => void; busyId?: string | null; id?: string; className?: string }) {
   const total = bills.reduce((a, b) => a + b.amount, 0);
   return (
     <section id={id} className={cn(CARD, "scroll-mt-6 px-[22px] py-5", className)}>
@@ -32,6 +32,7 @@ export function ComingUp({ bills, now, onPay, id, className }: { bills: Upcoming
           {bills.map((b) => {
             const d = new Date(b.due);
             const left = daysUntil(b.due, now);
+            const busy = busyId === b.id;
             const when =
               left < 0
                 ? `${Math.abs(left)}d overdue`
@@ -73,10 +74,11 @@ export function ComingUp({ bills, now, onPay, id, className }: { bills: Upcoming
                   {onPay && (
                     <button
                       type="button"
+                      disabled={busy || Boolean(busyId)}
                       onClick={() => onPay(b)}
-                      className="inline-flex h-7 items-center rounded-full border border-[#ece8e4] px-2.5 text-[12px] font-semibold transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-[#f26b2a]/40 hover:bg-[#fff1e8] hover:text-[#c2410c] active:scale-[0.96] dark:border-white/10 dark:hover:bg-[#f26b2a]/15 dark:hover:text-[#fdba74]"
+                      className="inline-flex h-7 items-center rounded-full border border-[#ece8e4] px-2.5 text-[12px] font-semibold transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-[#f26b2a]/40 hover:bg-[#fff1e8] hover:text-[#c2410c] active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 dark:border-white/10 dark:hover:bg-[#f26b2a]/15 dark:hover:text-[#fdba74]"
                     >
-                      Mark paid
+                      {busy ? "Paying..." : "Mark paid"}
                     </button>
                   )}
                 </span>

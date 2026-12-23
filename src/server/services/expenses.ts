@@ -14,14 +14,100 @@ import {
   cashDrawerMoves,
   expensePayments,
   expenses,
+  notifications,
   settings,
   staffMembers,
   type ExpensePaymentRow,
   type ExpenseRow,
 } from "@/server/db/schema";
+import { publishPosEvent } from "@/server/events/bus";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
 import { requireOpenShift } from "./shifts";
+
+const KARACHI_TZ = "Asia/Karachi";
+const KARACHI_OFFSET_MS = 5 * 3_600_000;
+const KARACHI_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: KARACHI_TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function karachiParts(epochMs: number): { year: number; month: number; day: number } {
+  const parts = KARACHI_DATE_FMT.formatToParts(new Date(epochMs));
+  let year = 0;
+  let month = 1;
+  let day = 1;
+  for (const part of parts) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+  }
+  return { year, month, day };
+}
+
+function karachiMidnightMs(year: number, month: number, day: number): number {
+  return Date.UTC(year, month - 1, day) - KARACHI_OFFSET_MS;
+}
+
+function parseExpenseApprovalAbove(prefsJson: string | null | undefined): number {
+  if (!prefsJson) return 0;
+  try {
+    const parsed = JSON.parse(prefsJson) as { expenseApprovalAbove?: unknown };
+    const value = Number(parsed?.expenseApprovalAbove);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function assertNotBlobUrl(url: string | undefined): void {
+  if (url && url.trim().toLowerCase().startsWith("blob:")) {
+    throw new ApiError(400, "INVALID_RECEIPT_URL", "Receipt must be uploaded before saving");
+  }
+}
+
+function insertPendingExpenseNotification(
+  tx: PosTx,
+  opts: { branchId: string; expenseId: string; title: string; amount: number; submittedByName: string; now: number },
+): void {
+  tx.insert(notifications)
+    .values({
+      id: newId(),
+      branchId: opts.branchId,
+      kind: "expense_pending",
+      severity: "warn",
+      title: "Expense approval needed",
+      body: `${opts.submittedByName || "Staff"} requested Rs ${opts.amount.toLocaleString("en-PK")} for ${opts.title}`,
+      href: "/expenses/approvals",
+      entityType: "expense",
+      entityId: opts.expenseId,
+      dedupKey: `expense_pending:${opts.expenseId}`,
+      targetRolesJson: JSON.stringify(["manager"]),
+      createdAt: opts.now,
+    })
+    .onConflictDoNothing()
+    .run();
+}
+
+function resolvePendingExpenseNotification(
+  tx: PosTx,
+  opts: { branchId: string; expenseId: string; now: number },
+): boolean {
+  const res = tx
+    .update(notifications)
+    .set({ resolvedAt: opts.now })
+    .where(
+      and(
+        eq(notifications.branchId, opts.branchId),
+        eq(notifications.dedupKey, `expense_pending:${opts.expenseId}`),
+        isNull(notifications.resolvedAt),
+      ),
+    )
+    .run();
+  return res.changes > 0;
+}
 
 export interface ExpensePaymentDto {
   id: string;
@@ -352,20 +438,31 @@ export function listBranchExpenses(db: PosDb, branchId: string): ExpensesListRes
 export function createExpenseTx(
   tx: PosTx,
   opts: { auth: AuthContext; input: CreateExpenseInput; approvalToken?: string | null },
-): { expense: ExpenseDto; cashDrawerMoveId: string | null } {
+): { expense: ExpenseDto; cashDrawerMoveId: string | null; notificationCreated: boolean } {
   const { auth, input } = opts;
+  assertNotBlobUrl(input.receiptUrl);
   const now = Date.now();
   const isManagerial = canManageExpenses(auth);
-  const status: ExpenseRow["status"] =
-    isManagerial && input.status !== "pending" ? "approved" : "pending";
 
   const settingsRow = tx
-    .select({ dayClosesAt: settings.dayClosesAt })
+    .select({ dayClosesAt: settings.dayClosesAt, prefsJson: settings.prefsJson })
     .from(settings)
     .where(eq(settings.branchId, auth.branchId))
     .get();
+  const approvalThreshold = parseExpenseApprovalAbove(settingsRow?.prefsJson);
+
+  const managerRequestsApproval =
+    input.status === "pending" ||
+    input.needsApproval === true ||
+    (approvalThreshold > 0 &&
+      input.amount > approvalThreshold &&
+      input.requestApproval !== false);
+
+  const status: ExpenseRow["status"] =
+    isManagerial && !managerRequestsApproval ? "approved" : "pending";
+
   const spentAt = input.spentAt ?? now;
-  const businessDate = getBusinessDate(spentAt, settingsRow?.dayClosesAt ?? "04:00", "Asia/Karachi");
+  const businessDate = getBusinessDate(spentAt, settingsRow?.dayClosesAt ?? "04:00", KARACHI_TZ);
 
   const expenseId = input.id ?? newId();
   const initialPaid = status === "pending" ? 0 : (input.paidAmount ?? input.amount);
@@ -404,6 +501,7 @@ export function createExpenseTx(
 
   const inserted = getBranchExpenseOrThrow(tx, auth.branchId, expenseId);
   let cashDrawerMoveId: string | null = null;
+  let notificationCreated = false;
 
   if (status === "approved" && initialPaid > 0) {
     const payOut = recordExpensePaymentTx(tx, {
@@ -415,6 +513,16 @@ export function createExpenseTx(
       approvalToken: opts.approvalToken,
     });
     cashDrawerMoveId = payOut.cashDrawerMoveId;
+  } else if (status === "pending") {
+    insertPendingExpenseNotification(tx, {
+      branchId: auth.branchId,
+      expenseId,
+      title: input.title,
+      amount: input.amount,
+      submittedByName: auth.member.name,
+      now,
+    });
+    notificationCreated = true;
   }
 
   writeAuditLog(tx, {
@@ -434,12 +542,13 @@ export function createExpenseTx(
       initialPaid,
       recurringKey: input.recurringKey ?? null,
       cashDrawerMoveId,
+      approvalThreshold,
     },
   });
 
   const finalRow = getBranchExpenseOrThrow(tx, auth.branchId, expenseId);
   const [hydrated] = hydrateExpenses(tx, [finalRow]);
-  return { expense: hydrated!, cashDrawerMoveId };
+  return { expense: hydrated!, cashDrawerMoveId, notificationCreated };
 }
 
 export function decideExpenseTx(
@@ -450,7 +559,11 @@ export function decideExpenseTx(
     input: DecideExpenseInput;
     approvalToken?: string | null;
   },
-): { expense: ExpenseDto; cashDrawerMoveId: string | null } {
+): {
+  expense: ExpenseDto;
+  cashDrawerMoveId: string | null;
+  notificationEvent: "created" | "resolved" | null;
+} {
   const { auth, expenseId, input } = opts;
   if (!canManageExpenses(auth)) {
     throw new ApiError(403, "FORBIDDEN", "Permission to approve or reject expenses is required");
@@ -459,6 +572,8 @@ export function decideExpenseTx(
   const existing = getBranchExpenseOrThrow(tx, auth.branchId, expenseId);
   const now = Date.now();
   let cashDrawerMoveId: string | null = null;
+  let notificationEvent: "created" | "resolved" | null = null;
+  let auditReason: string | null = null;
 
   if (input.decision === "approved") {
     if (existing.status !== "pending") {
@@ -480,8 +595,10 @@ export function decideExpenseTx(
       );
     }
 
-    const nextNote = input.note
-      ? [existing.note, input.note].filter(Boolean).join(" · ")
+    const approvalNote = (input.note ?? "").trim();
+    auditReason = approvalNote || null;
+    const nextNote = approvalNote
+      ? [existing.note, approvalNote].filter(Boolean).join(" · ")
       : existing.note;
 
     tx.update(expenses)
@@ -508,6 +625,10 @@ export function decideExpenseTx(
       });
       cashDrawerMoveId = payOut.cashDrawerMoveId;
     }
+
+    if (resolvePendingExpenseNotification(tx, { branchId: auth.branchId, expenseId: existing.id, now })) {
+      notificationEvent = "resolved";
+    }
   } else if (input.decision === "rejected") {
     if (existing.status !== "pending") {
       throw new ApiError(
@@ -517,8 +638,10 @@ export function decideExpenseTx(
       );
     }
 
-    const nextNote = input.note
-      ? [existing.note, `Rejected: ${input.note}`].filter(Boolean).join(" · ")
+    const reason = (input.rejectionReason ?? input.note ?? "").trim();
+    auditReason = reason || null;
+    const nextNote = reason
+      ? [existing.note, `Rejected: ${reason}`].filter(Boolean).join(" · ")
       : existing.note;
 
     tx.update(expenses)
@@ -531,6 +654,10 @@ export function decideExpenseTx(
       })
       .where(eq(expenses.id, existing.id))
       .run();
+
+    if (resolvePendingExpenseNotification(tx, { branchId: auth.branchId, expenseId: existing.id, now })) {
+      notificationEvent = "resolved";
+    }
   } else {
     // Restore rejected -> pending
     if (existing.status !== "rejected") {
@@ -550,6 +677,16 @@ export function decideExpenseTx(
       })
       .where(eq(expenses.id, existing.id))
       .run();
+
+    insertPendingExpenseNotification(tx, {
+      branchId: auth.branchId,
+      expenseId: existing.id,
+      title: existing.title,
+      amount: existing.amount,
+      submittedByName: existing.submittedByName,
+      now,
+    });
+    notificationEvent = "created";
   }
 
   writeAuditLog(tx, {
@@ -559,14 +696,14 @@ export function decideExpenseTx(
     entityType: "expense",
     entityId: existing.id,
     amount: existing.amount,
-    reason: input.note ?? null,
+    reason: auditReason,
     summary: `Expense "${existing.title}" marked ${input.decision}`,
-    meta: { from: existing.status, to: input.decision, cashDrawerMoveId },
+    meta: { from: existing.status, to: input.decision, cashDrawerMoveId, rejectionReason: input.decision === "rejected" ? auditReason : null },
   });
 
   const finalRow = getBranchExpenseOrThrow(tx, auth.branchId, existing.id);
   const [hydrated] = hydrateExpenses(tx, [finalRow]);
-  return { expense: hydrated!, cashDrawerMoveId };
+  return { expense: hydrated!, cashDrawerMoveId, notificationEvent };
 }
 
 export function payExpenseTx(
@@ -609,10 +746,22 @@ export function updateExpense(
   if (!canManageExpenses(auth)) {
     throw new ApiError(403, "FORBIDDEN", "Permission to edit expenses is required");
   }
+  assertNotBlobUrl(input.receiptUrl);
 
-  return db.transaction((tx) => {
+  const updated = db.transaction((tx) => {
     const existing = getBranchExpenseOrThrow(tx, auth.branchId, input.id);
     const now = Date.now();
+    const amountChanging = input.amount !== undefined && input.amount !== existing.amount;
+    const payMethodChanging = input.payMethod !== undefined && input.payMethod !== existing.payMethod;
+
+    if (existing.paidAmount > 0 && (amountChanging || payMethodChanging)) {
+      throw new ApiError(
+        409,
+        "EXPENSE_ALREADY_PAID",
+        "Amount and payment method cannot be changed after a payment has been recorded",
+      );
+    }
+
     const values: Partial<typeof expenses.$inferInsert> = {
       updatedAt: now,
     };
@@ -620,8 +769,10 @@ export function updateExpense(
     if (input.title !== undefined) values.title = input.title;
     if (input.vendor !== undefined) values.vendor = input.vendor;
     if (input.category !== undefined) values.category = input.category;
+    if (input.amount !== undefined) values.amount = input.amount;
     if (input.payMethod !== undefined) values.payMethod = input.payMethod;
     if (input.dueBy !== undefined) values.dueBy = input.dueBy;
+    if (input.isRecurring !== undefined) values.isRecurring = input.isRecurring ? 1 : 0;
     if (input.hasReceipt !== undefined) values.hasReceipt = input.hasReceipt ? 1 : 0;
     if (input.receiptUrl !== undefined) {
       values.receiptUrl = input.receiptUrl;
@@ -638,7 +789,7 @@ export function updateExpense(
       values.businessDate = getBusinessDate(
         input.spentAt,
         settingsRow?.dayClosesAt ?? "04:00",
-        "Asia/Karachi",
+        KARACHI_TZ,
       );
     }
 
@@ -650,13 +801,17 @@ export function updateExpense(
       kind: "expense_updated",
       entityType: "expense",
       entityId: existing.id,
+      amount: input.amount ?? existing.amount,
       summary: `Updated expense "${input.title ?? existing.title}"`,
     });
 
-    const updated = getBranchExpenseOrThrow(tx, auth.branchId, existing.id);
-    const [hydrated] = hydrateExpenses(tx, [updated]);
+    const row = getBranchExpenseOrThrow(tx, auth.branchId, existing.id);
+    const [hydrated] = hydrateExpenses(tx, [row]);
     return hydrated!;
   });
+
+  publishPosEvent(auth.branchId, "expense.updated", { id: updated.id, action: "updated" });
+  return updated;
 }
 
 export function deleteExpense(
@@ -668,7 +823,7 @@ export function deleteExpense(
     throw new ApiError(403, "FORBIDDEN", "Permission to delete expenses is required");
   }
 
-  return db.transaction((tx) => {
+  const outcome = db.transaction((tx) => {
     const existing = getBranchExpenseOrThrow(tx, auth.branchId, expenseId);
 
     const drawerPayment = tx
@@ -696,6 +851,12 @@ export function deleteExpense(
       .where(eq(expenses.id, existing.id))
       .run();
 
+    const notificationResolved = resolvePendingExpenseNotification(tx, {
+      branchId: auth.branchId,
+      expenseId: existing.id,
+      now,
+    });
+
     writeAuditLog(tx, {
       branchId: auth.branchId,
       actorId: auth.member.id,
@@ -706,15 +867,22 @@ export function deleteExpense(
       summary: `Deleted expense "${existing.title}"`,
     });
 
-    return { id: existing.id, deleted: true };
+    return { id: existing.id, deleted: true as const, notificationResolved };
   });
+
+  publishPosEvent(auth.branchId, "expense.updated", { id: outcome.id, action: "deleted" });
+  if (outcome.notificationResolved) {
+    publishPosEvent(auth.branchId, "notification.updated", {
+      kind: "expense_pending",
+      entityId: outcome.id,
+      resolved: true,
+    });
+  }
+  return { id: outcome.id, deleted: true };
 }
 
 function toExpenseBranch(branchId: string): ExpenseBranch {
-  if (branchId === "gulberg" || branchId === "dha" || branchId === "johar" || branchId === "all") {
-    return branchId;
-  }
-  return "gulberg";
+  return branchId || "main";
 }
 
 function slugPart(raw: string): string {
@@ -726,12 +894,12 @@ function slugPart(raw: string): string {
 }
 
 function clampedMonthDueMs(year: number, monthIndex: number, dayOfMonth: number): number {
-  const lastDay = new Date(year, monthIndex + 1, 0).getDate();
-  return new Date(year, monthIndex, Math.min(dayOfMonth, lastDay)).getTime();
+  const lastDay = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+  return karachiMidnightMs(year, monthIndex + 1, Math.min(dayOfMonth, lastDay));
 }
 
 /**
- * Upcoming bills derived strictly from real approved SQLite expenses:
+ * Upcoming bills derived strictly from real approved SQLite expenses (Asia/Karachi dates):
  * 1) Unpaid or partially paid credit expenses carrying a `dueBy` timestamp (`id: due-<expenseId>`)
  * 2) Next monthly cycle of recurring expenses (`isRecurring = 1`) not yet recorded for that cycle
  */
@@ -768,9 +936,8 @@ export function getUpcomingBranchBills(
     rows.map((r) => r.recurringKey).filter((k): k is string => Boolean(k)),
   );
 
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
-  const todayMidnight = todayStart.getTime();
+  const todayParts = karachiParts(Date.now());
+  const todayMidnight = karachiMidnightMs(todayParts.year, todayParts.month, todayParts.day);
 
   const bills: UpcomingBill[] = [];
 
@@ -805,26 +972,30 @@ export function getUpcomingBranchBills(
   }
 
   for (const [baseKey, row] of latestRecurringByKey.entries()) {
-    const lastDate = new Date(row.spentAt);
-    const dayOfMonth = lastDate.getDate();
-    let year = lastDate.getFullYear();
-    let month = lastDate.getMonth() + 1;
+    const lastParts = karachiParts(row.spentAt);
+    const dayOfMonth = lastParts.day;
+    let year = lastParts.year;
+    let monthIndex = lastParts.month; // 1-indexed month acts as 0-indexed next month
 
-    let dueMs = clampedMonthDueMs(year, month, dayOfMonth);
-    while (dueMs < todayMidnight) {
-      month += 1;
-      if (month > 11) {
-        month = 0;
-        year += 1;
-      }
-      dueMs = clampedMonthDueMs(year, month, dayOfMonth);
+    if (monthIndex > 11) {
+      monthIndex = 0;
+      year += 1;
     }
 
-    const dueDate = new Date(dueMs);
-    const cycleId = `${baseKey}-${dueDate.getFullYear()}-${dueDate.getMonth() + 1}`;
+    let dueMs = clampedMonthDueMs(year, monthIndex, dayOfMonth);
+    while (dueMs < todayMidnight) {
+      monthIndex += 1;
+      if (monthIndex > 11) {
+        monthIndex = 0;
+        year += 1;
+      }
+      dueMs = clampedMonthDueMs(year, monthIndex, dayOfMonth);
+    }
+
+    const dueParts = karachiParts(dueMs);
+    const cycleId = `${baseKey}-${dueParts.year}-${dueParts.month}`;
     const alreadySameMonth =
-      lastDate.getFullYear() === dueDate.getFullYear() &&
-      lastDate.getMonth() === dueDate.getMonth();
+      lastParts.year === dueParts.year && lastParts.month === dueParts.month;
 
     if (!paidKeys.has(cycleId) && !alreadySameMonth) {
       bills.push({

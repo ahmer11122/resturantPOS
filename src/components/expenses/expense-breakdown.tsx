@@ -3,14 +3,14 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowRight } from "lucide-react";
+import { AlertCircle, ArrowRight, Lock, RefreshCw } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
 import { rs } from "@/lib/format";
 import { catOf, dateLabel, periodOf, periodQuery, periodWords, readPeriod, type CatId, type DayRange, type Expense, type PeriodId } from "@/lib/expenses-data";
 import { cn } from "@/lib/utils";
-import { useExpenses } from "./expenses-store";
-import { CARD, CatIcon } from "./expense-bits";
+import { expenseErrorMessage, useExpenses } from "./expenses-store";
+import { CARD, CatIcon, OUTLINE } from "./expense-bits";
 import { METHODS } from "./payment-methods";
 import { PeriodMenu } from "./period-menu";
 import { ScreenHeading } from "@/components/screen-heading";
@@ -41,7 +41,7 @@ const sum = (l: Expense[]) => l.reduce((a, e) => a + e.amount, 0);
 /** The full list behind one of the cards on the Expenses page: every vendor, method or category, biggest first. */
 export function ExpenseBreakdown({ kind }: { kind: BreakdownKind }) {
   const { now: clockNow, branch } = useDashboard();
-  const { expenses } = useExpenses();
+  const { expenses, isLoading, isError, error, canRead, refetch } = useExpenses();
   const sp = useSearchParams();
   const now = clockNow?.getTime() ?? null;
   const [picked] = useState(() => readPeriod((k) => sp.get(k)));
@@ -53,7 +53,7 @@ export function ExpenseBreakdown({ kind }: { kind: BreakdownKind }) {
   const { rows, total, count } = useMemo(() => {
     if (now === null) return { rows: [] as Row[], total: 0, count: 0 };
     const p = periodOf(periodId, now, range);
-    const list = expenses.filter((e) => e.at >= p.from && e.at < p.to && (branch.id === "all" || e.branch === branch.id));
+    const list = expenses.filter((e) => e.at >= p.from && e.at < p.to);
     const q = periodQuery(periodId, range);
     const groups = new Map<string, Expense[]>();
     const add = (key: string, e: Expense) => groups.set(key, [...(groups.get(key) ?? []), e]);
@@ -89,14 +89,53 @@ export function ExpenseBreakdown({ kind }: { kind: BreakdownKind }) {
     }
     out = out.filter((r) => r.count > 0).sort((a, b) => b.amount - a.amount);
     return { rows: out, total: out.reduce((a, r) => a + r.amount, 0), count: out.reduce((a, r) => a + r.count, 0) };
-  }, [kind, expenses, periodId, range, branch.id, now]);
+  }, [kind, expenses, periodId, range, now]);
 
-  if (now === null) {
+  if (!canRead) {
+    return (
+      <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <ScreenHeading className="mr-auto" trail={[{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: copy.title }]} title={copy.title} description={branch.name} />
+          <section className={cn(CARD, "mt-5 flex flex-col items-center px-6 py-16 text-center")}>
+            <span className="grid size-12 place-items-center rounded-2xl bg-[#f5f4f2] text-[#78716c] dark:bg-white/[0.06]">
+              <Lock className="size-5" />
+            </span>
+            <p className="mt-3 text-[15px] font-semibold">You do not have permission to view expenses</p>
+            <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">Ask a manager if you need access to this breakdown.</p>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
+  if (now === null || isLoading) {
     return (
       <div className="h-[calc(100svh-4rem)] overflow-y-auto p-4 sm:p-6 md:h-[calc(100svh-1.25rem)] md:scroll-pt-[5.5rem] md:px-px md:pt-[calc(5.5rem+1px)]">
         <Skeleton className="h-14 w-72 rounded-2xl" />
         <Skeleton className="mt-5 h-[96px] w-full rounded-[22px]" />
         <Skeleton className="mt-5 h-[460px] w-full rounded-[22px]" />
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem]">
+        <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
+          <ScreenHeading className="mr-auto" trail={[{ label: "Finance" }, { label: "Expenses", href: "/expenses" }, { label: copy.title }]} title={copy.title} description={branch.name} />
+          <section className={cn(CARD, "mt-5 flex flex-col items-center px-6 py-16 text-center")}>
+            <span className="grid size-12 place-items-center rounded-2xl bg-[#fef2f2] text-[#b91c1c] dark:bg-red-500/15 dark:text-red-400">
+              <AlertCircle className="size-5" />
+            </span>
+            <p className="mt-3 text-[15px] font-semibold">Could not load {copy.title.toLowerCase()}</p>
+            <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">
+              {expenseErrorMessage(error, "Check your connection and try again.")}
+            </p>
+            <button type="button" onClick={() => void refetch()} className={cn(OUTLINE, "mt-5 transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}>
+              <RefreshCw className="size-4" /> Retry
+            </button>
+          </section>
+        </div>
       </div>
     );
   }

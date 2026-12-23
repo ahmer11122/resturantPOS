@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { createExpenseSchema, updateExpenseSchema } from "@/lib/validators/expenses";
 import { getApprovalTokenHeader, requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
+import { publishPosEvent } from "@/server/events/bus";
 import { ApiError, hashPayload, ok, parseJson, withHandler, withIdempotency } from "@/server/http";
 import {
   canReadExpenses,
@@ -46,6 +47,25 @@ export const POST = withHandler(async (req: NextRequest) => {
       },
       (tx) => createExpenseTx(tx, { auth, input, approvalToken }),
     );
+    if (!result.replayed) {
+      publishPosEvent(auth.branchId, "expense.updated", {
+        id: result.body.expense.id,
+        action: "created",
+        status: result.body.expense.status,
+      });
+      if (result.body.cashDrawerMoveId) {
+        publishPosEvent(auth.branchId, "shift.updated", {
+          reason: "expense_paid",
+          expenseId: result.body.expense.id,
+        });
+      }
+      if (result.body.notificationCreated) {
+        publishPosEvent(auth.branchId, "notification.created", {
+          kind: "expense_pending",
+          entityId: result.body.expense.id,
+        });
+      }
+    }
     return ok(
       { expense: result.body.expense },
       {
@@ -59,6 +79,23 @@ export const POST = withHandler(async (req: NextRequest) => {
   }
 
   const created = db.transaction((tx) => createExpenseTx(tx, { auth, input, approvalToken }));
+  publishPosEvent(auth.branchId, "expense.updated", {
+    id: created.expense.id,
+    action: "created",
+    status: created.expense.status,
+  });
+  if (created.cashDrawerMoveId) {
+    publishPosEvent(auth.branchId, "shift.updated", {
+      reason: "expense_paid",
+      expenseId: created.expense.id,
+    });
+  }
+  if (created.notificationCreated) {
+    publishPosEvent(auth.branchId, "notification.created", {
+      kind: "expense_pending",
+      entityId: created.expense.id,
+    });
+  }
   return ok(
     { expense: created.expense },
     { status: 201, headers: { "Cache-Control": "no-store" } },
