@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { newId } from "@/lib/id";
 import type { KdsStation, RoleId } from "@/lib/permissions";
 import type {
@@ -7,18 +7,31 @@ import type {
   UpdateTicketInput,
 } from "@/lib/validators/kitchen";
 import type { AuthContext } from "@/server/auth/guard";
-import type { PosDb, PosDbOrTx } from "@/server/db";
+import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
   kitchenTickets,
+  notifications,
   printers,
+  settings,
   type KitchenTicketRow,
   type PrinterRow,
 } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
-import { toTicketDto, type KitchenTicketDto } from "./orders";
+import { toTicketDto, type KitchenTicketDto, type TicketItemPayload } from "./orders";
 
 export const UNDO_WINDOW_MS = 30_000;
+const MIN_PREP_SAMPLE_COUNT = 3;
+
+export interface KitchenTicketItemDto extends TicketItemPayload {
+  done?: boolean;
+}
+
+export interface KitchenTicketWithMetaDto extends KitchenTicketDto {
+  items: KitchenTicketItemDto[];
+  preparingAt: number | null;
+  handedAt: number | null;
+}
 
 export interface AllDayCountDto {
   name: string;
@@ -27,12 +40,20 @@ export interface AllDayCountDto {
 }
 
 export interface KitchenBoardDto {
-  tickets: KitchenTicketDto[];
-  served: KitchenTicketDto[];
+  tickets: KitchenTicketWithMetaDto[];
+  served: KitchenTicketWithMetaDto[];
   allDayCounts: AllDayCountDto[];
+  avgPrepSec: number | null;
+  completedPrepCount: number;
   lockedStation: KdsStation | null;
   role: RoleId;
   serverNow: number;
+}
+
+export interface KitchenTicketMutationResult {
+  ticket: KitchenTicketWithMetaDto;
+  notificationCreated: boolean;
+  notificationResolved: boolean;
 }
 
 export interface PrinterDto {
@@ -48,20 +69,116 @@ export interface PrinterDto {
   updatedAt: number;
 }
 
-interface TicketTransitionTimestamps {
-  preparingAt?: number;
-  handedAt?: number;
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const code = String(e.code ?? e.cause?.code ?? "");
+  const msg = String(e.message ?? e.cause?.message ?? "");
+  return code === "SQLITE_CONSTRAINT_UNIQUE" || msg.includes("UNIQUE constraint failed");
 }
 
-declare global {
-  var __posTicketTransitions: Map<string, TicketTransitionTimestamps> | undefined;
-}
-
-function getTransitionMap(): Map<string, TicketTransitionTimestamps> {
-  if (!globalThis.__posTicketTransitions) {
-    globalThis.__posTicketTransitions = new Map();
+function parseTicketItems(raw: string | null | undefined): KitchenTicketItemDto[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as KitchenTicketItemDto[]) : [];
+  } catch {
+    return [];
   }
-  return globalThis.__posTicketTransitions;
+}
+
+function attachKitchenMeta(row: KitchenTicketRow): KitchenTicketWithMetaDto {
+  const base = toTicketDto(row);
+  return {
+    ...base,
+    items: parseTicketItems(row.itemsJson),
+    preparingAt: row.preparingAt ?? null,
+    handedAt: row.handedAt ?? null,
+  };
+}
+
+function shouldTellWaiterOnBump(tx: PosTx, branchId: string): boolean {
+  const row = tx
+    .select({ prefsJson: settings.prefsJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  if (!row?.prefsJson) return true;
+  try {
+    const prefs = JSON.parse(row.prefsJson) as Record<string, unknown>;
+    return prefs.bumpTellsWaiter !== false;
+  } catch {
+    return true;
+  }
+}
+
+function ensureTicketReadyNotification(
+  tx: PosTx,
+  branchId: string,
+  row: KitchenTicketRow,
+  now: number,
+): boolean {
+  if (row.kind !== "kot" || row.serviceType !== "dine-in") return false;
+  if (!shouldTellWaiterOnBump(tx, branchId)) return false;
+
+  const dedupKey = `ticket_ready:${row.id}`;
+  const existing = tx
+    .select({ id: notifications.id })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.branchId, branchId),
+        eq(notifications.dedupKey, dedupKey),
+        isNull(notifications.resolvedAt),
+      ),
+    )
+    .get();
+  if (existing) return false;
+
+  try {
+    tx.insert(notifications)
+      .values({
+        id: newId(),
+        branchId,
+        kind: "ticket_ready",
+        severity: "info",
+        title: `${row.ticketNo} is ready to pick up`,
+        body: `${row.sourceLabel} · ${row.station}`,
+        href: "/waiter",
+        entityType: "kitchen_ticket",
+        entityId: row.id,
+        dedupKey,
+        targetRolesJson: JSON.stringify(["waiter", "host", "manager"]),
+        targetMemberId: null,
+        createdAt: now,
+        resolvedAt: null,
+      })
+      .run();
+    return true;
+  } catch (err) {
+    if (isUniqueConstraintError(err)) return false;
+    throw err;
+  }
+}
+
+function resolveTicketReadyNotification(
+  tx: PosTx,
+  branchId: string,
+  ticketId: string,
+  now: number,
+): boolean {
+  const res = tx
+    .update(notifications)
+    .set({ resolvedAt: now })
+    .where(
+      and(
+        eq(notifications.branchId, branchId),
+        eq(notifications.dedupKey, `ticket_ready:${ticketId}`),
+        isNull(notifications.resolvedAt),
+      ),
+    )
+    .run();
+  return res.changes > 0;
 }
 
 const STATUS_RANK: Record<KitchenTicketRow["status"], number> = {
@@ -154,6 +271,8 @@ export function listKitchenTickets(
       tickets: [],
       served: [],
       allDayCounts: [],
+      avgPrepSec: null,
+      completedPrepCount: 0,
       lockedStation: null,
       role: auth.member.role,
       serverNow: now,
@@ -170,10 +289,17 @@ export function listKitchenTickets(
     eq(kitchenTickets.branchId, auth.branchId),
     eq(kitchenTickets.status, "served"),
   ];
+  const statsFilters = [
+    eq(kitchenTickets.branchId, auth.branchId),
+    eq(kitchenTickets.kind, "kot"),
+    inArray(kitchenTickets.status, ["ready", "handed", "served"]),
+    isNotNull(kitchenTickets.readyAt),
+  ];
 
   if (effectiveStation) {
     activeFilters.push(eq(kitchenTickets.station, effectiveStation));
     servedFilters.push(eq(kitchenTickets.station, effectiveStation));
+    statsFilters.push(eq(kitchenTickets.station, effectiveStation));
   }
 
   const activeRows = db
@@ -191,13 +317,35 @@ export function listKitchenTickets(
     .limit(Math.min(Math.max(opts.servedLimit ?? 12, 1), 50))
     .all();
 
-  const tickets = activeRows.map(toTicketDto);
-  const served = servedRows.map(toTicketDto);
+  const completedForStats = db
+    .select({
+      startedAt: kitchenTickets.startedAt,
+      readyAt: kitchenTickets.readyAt,
+    })
+    .from(kitchenTickets)
+    .where(and(...statsFilters))
+    .orderBy(desc(kitchenTickets.readyAt))
+    .limit(50)
+    .all();
+
+  const validPrepSecs = completedForStats
+    .map((r) => (r.readyAt != null ? Math.round((r.readyAt - r.startedAt) / 1000) : 0))
+    .filter((sec) => sec > 0);
+  const completedPrepCount = validPrepSecs.length;
+  const avgPrepSec =
+    completedPrepCount >= MIN_PREP_SAMPLE_COUNT
+      ? Math.round(validPrepSecs.reduce((sum, sec) => sum + sec, 0) / completedPrepCount)
+      : null;
+
+  const tickets = activeRows.map(attachKitchenMeta);
+  const served = servedRows.map(attachKitchenMeta);
 
   return {
     tickets,
     served,
     allDayCounts: computeAllDayCounts(tickets),
+    avgPrepSec,
+    completedPrepCount,
     lockedStation,
     role: auth.member.role,
     serverNow: now,
@@ -208,7 +356,7 @@ export function getKitchenTicketById(
   tx: PosDbOrTx,
   auth: AuthContext,
   ticketId: string,
-): KitchenTicketDto {
+): KitchenTicketWithMetaDto {
   assertKitchenAccess(auth);
   const row = tx
     .select()
@@ -219,17 +367,19 @@ export function getKitchenTicketById(
     throw new ApiError(404, "TICKET_NOT_FOUND", `Kitchen ticket "${ticketId}" not found`);
   }
   assertTicketStationAccess(auth, row.station);
-  return toTicketDto(row);
+  return attachKitchenMeta(row);
 }
 
 /**
- * Advances, recalls, or performs a 30-second Undo Bump (`undo: true`) on a kitchen ticket.
- * Runs synchronously inside `better-sqlite3` and enforces `kds_station` server-side.
+ * Advances, toggles item completion, recalls (from served or handed), or performs a 30-second
+ * Undo Bump (`undo: true`) on a kitchen ticket. Runs synchronously inside `better-sqlite3`,
+ * persists `preparingAt` and `handedAt` directly in SQLite, and returns notification flags
+ * so routes publish SSE events strictly AFTER commit.
  */
-export function updateKitchenTicketStatus(
+export function updateKitchenTicketStatusWithEvents(
   db: PosDb,
   opts: { auth: AuthContext; ticketId: string; input: UpdateTicketInput },
-): KitchenTicketDto {
+): KitchenTicketMutationResult {
   const { auth, ticketId, input } = opts;
   assertKitchenAccess(auth);
 
@@ -245,12 +395,56 @@ export function updateKitchenTicketStatus(
     assertTicketStationAccess(auth, row.station);
 
     const now = Date.now();
-    const transitions = getTransitionMap();
-    const tracked = transitions.get(ticketId) ?? {};
+    let notificationCreated = false;
+    let notificationResolved = false;
+
+    if (input.toggleItemIndex !== undefined) {
+      if (row.kind === "void_kot") {
+        throw new ApiError(409, "CANNOT_TOGGLE_ITEM", "Void KOT items cannot be ticked off");
+      }
+      if (row.status === "served") {
+        throw new ApiError(409, "CANNOT_TOGGLE_ITEM", "Served tickets cannot be modified");
+      }
+      const items = parseTicketItems(row.itemsJson);
+      const idx = input.toggleItemIndex;
+      if (idx < 0 || idx >= items.length) {
+        throw new ApiError(400, "INVALID_ITEM_INDEX", `Item index ${idx} is out of range`);
+      }
+      items[idx] = { ...items[idx]!, done: !items[idx]!.done };
+      const allDone = items.length > 0 && items.every((item) => item.done === true);
+      const autoReady =
+        allDone && (row.status === "new" || row.status === "preparing");
+
+      tx.update(kitchenTickets)
+        .set({
+          itemsJson: JSON.stringify(items),
+          ...(autoReady
+            ? {
+                status: "ready" as const,
+                preparingAt: row.preparingAt ?? now,
+                readyAt: row.readyAt ?? now,
+              }
+            : {}),
+        })
+        .where(eq(kitchenTickets.id, ticketId))
+        .run();
+
+      const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
+      if (autoReady) {
+        notificationCreated = ensureTicketReadyNotification(tx, auth.branchId, updated, now);
+      }
+      return {
+        ticket: attachKitchenMeta(updated),
+        notificationCreated,
+        notificationResolved,
+      };
+    }
 
     if (input.undo) {
       let nextStatus: KitchenTicketRow["status"];
+      let nextPreparingAt = row.preparingAt;
       let nextReadyAt = row.readyAt;
+      let nextHandedAt = row.handedAt;
       let nextServedAt = row.servedAt;
 
       if (row.status === "served") {
@@ -259,24 +453,28 @@ export function updateKitchenTicketStatus(
         }
         nextStatus = "ready";
         nextServedAt = null;
+        nextHandedAt = null;
       } else if (row.status === "handed") {
-        const refAt = tracked.handedAt ?? row.readyAt;
+        const refAt = row.handedAt ?? row.readyAt;
         if (refAt == null || now - refAt > UNDO_WINDOW_MS) {
           throw new ApiError(409, "UNDO_WINDOW_EXPIRED", "30-second undo window has expired");
         }
         nextStatus = "ready";
+        nextHandedAt = null;
       } else if (row.status === "ready") {
         if (row.readyAt == null || now - row.readyAt > UNDO_WINDOW_MS) {
           throw new ApiError(409, "UNDO_WINDOW_EXPIRED", "30-second undo window has expired");
         }
         nextStatus = "preparing";
         nextReadyAt = null;
+        nextHandedAt = null;
       } else if (row.status === "preparing") {
-        const refAt = tracked.preparingAt ?? row.startedAt;
+        const refAt = row.preparingAt ?? row.startedAt;
         if (now - refAt > UNDO_WINDOW_MS) {
           throw new ApiError(409, "UNDO_WINDOW_EXPIRED", "30-second undo window has expired");
         }
         nextStatus = "new";
+        nextPreparingAt = null;
       } else {
         throw new ApiError(400, "CANNOT_UNDO", "Ticket is already in initial state");
       }
@@ -284,33 +482,59 @@ export function updateKitchenTicketStatus(
       tx.update(kitchenTickets)
         .set({
           status: nextStatus,
+          preparingAt: nextPreparingAt,
           readyAt: nextReadyAt,
+          handedAt: nextHandedAt,
           servedAt: nextServedAt,
         })
         .where(eq(kitchenTickets.id, ticketId))
         .run();
 
       const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
-      return toTicketDto(updated);
+      if (nextStatus === "ready") {
+        notificationCreated = ensureTicketReadyNotification(tx, auth.branchId, updated, now);
+      } else {
+        notificationResolved = resolveTicketReadyNotification(tx, auth.branchId, ticketId, now);
+      }
+
+      return {
+        ticket: attachKitchenMeta(updated),
+        notificationCreated,
+        notificationResolved,
+      };
     }
 
     const targetStatus = input.status!;
     if (targetStatus === row.status) {
-      return toTicketDto(row);
+      return {
+        ticket: attachKitchenMeta(row),
+        notificationCreated: false,
+        notificationResolved: false,
+      };
     }
 
-    // Explicit recall from served history back to ready
-    if (input.recall && row.status === "served" && targetStatus === "ready") {
+    // Explicit recall from served or handed history back to ready
+    if (
+      input.recall &&
+      (row.status === "served" || row.status === "handed") &&
+      targetStatus === "ready"
+    ) {
       tx.update(kitchenTickets)
         .set({
           status: "ready",
           readyAt: row.readyAt ?? now,
+          handedAt: null,
           servedAt: null,
         })
         .where(eq(kitchenTickets.id, ticketId))
         .run();
       const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
-      return toTicketDto(updated);
+      notificationCreated = ensureTicketReadyNotification(tx, auth.branchId, updated, now);
+      return {
+        ticket: attachKitchenMeta(updated),
+        notificationCreated,
+        notificationResolved: false,
+      };
     }
 
     // Normal transitions must move forward (void_kot may jump straight to served to acknowledge)
@@ -322,32 +546,60 @@ export function updateKitchenTicketStatus(
       );
     }
 
+    const nextPreparingAt =
+      targetStatus === "preparing" ||
+      targetStatus === "ready" ||
+      targetStatus === "handed" ||
+      targetStatus === "served"
+        ? (row.preparingAt ?? now)
+        : row.preparingAt;
     const nextReadyAt =
       targetStatus === "ready" || targetStatus === "handed" || targetStatus === "served"
         ? (row.readyAt ?? now)
         : row.readyAt;
+    const nextHandedAt =
+      targetStatus === "handed" ? now : row.handedAt;
     const nextServedAt = targetStatus === "served" ? now : row.servedAt;
 
-    if (targetStatus === "preparing") {
-      tracked.preparingAt = now;
-      transitions.set(ticketId, tracked);
-    } else if (targetStatus === "handed") {
-      tracked.handedAt = now;
-      transitions.set(ticketId, tracked);
-    }
+    const markAllItemsDone =
+      row.kind === "kot" &&
+      (targetStatus === "ready" || targetStatus === "handed" || targetStatus === "served");
+    const nextItemsJson = markAllItemsDone
+      ? JSON.stringify(parseTicketItems(row.itemsJson).map((item) => ({ ...item, done: true })))
+      : row.itemsJson;
 
     tx.update(kitchenTickets)
       .set({
         status: targetStatus,
+        preparingAt: nextPreparingAt,
         readyAt: nextReadyAt,
+        handedAt: nextHandedAt,
         servedAt: nextServedAt,
+        itemsJson: nextItemsJson,
       })
       .where(eq(kitchenTickets.id, ticketId))
       .run();
 
     const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
-    return toTicketDto(updated);
+    if (targetStatus === "ready") {
+      notificationCreated = ensureTicketReadyNotification(tx, auth.branchId, updated, now);
+    } else if (targetStatus === "served") {
+      notificationResolved = resolveTicketReadyNotification(tx, auth.branchId, ticketId, now);
+    }
+
+    return {
+      ticket: attachKitchenMeta(updated),
+      notificationCreated,
+      notificationResolved,
+    };
   });
+}
+
+export function updateKitchenTicketStatus(
+  db: PosDb,
+  opts: { auth: AuthContext; ticketId: string; input: UpdateTicketInput },
+): KitchenTicketWithMetaDto {
+  return updateKitchenTicketStatusWithEvents(db, opts).ticket;
 }
 
 /**
@@ -358,7 +610,7 @@ export function updateKitchenTicketStatus(
 export function claimKitchenTicket(
   db: PosDb,
   opts: { auth: AuthContext; ticketId: string; release?: boolean },
-): KitchenTicketDto {
+): KitchenTicketWithMetaDto {
   const { auth, ticketId, release } = opts;
   assertKitchenAccess(auth);
 
@@ -375,7 +627,7 @@ export function claimKitchenTicket(
 
     if (release) {
       if (row.claimedById === null) {
-        return toTicketDto(row);
+        return attachKitchenMeta(row);
       }
       if (row.claimedById !== auth.member.id && auth.member.role !== "manager") {
         throw new ApiError(
@@ -394,7 +646,7 @@ export function claimKitchenTicket(
         .run();
 
       const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
-      return toTicketDto(updated);
+      return attachKitchenMeta(updated);
     }
 
     if (row.status === "served") {
@@ -421,7 +673,7 @@ export function claimKitchenTicket(
     if (res.changes === 0) {
       const current = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
       if (current.claimedById === auth.member.id) {
-        return toTicketDto(current);
+        return attachKitchenMeta(current);
       }
       throw new ApiError(
         409,
@@ -436,7 +688,7 @@ export function claimKitchenTicket(
     }
 
     const updated = tx.select().from(kitchenTickets).where(eq(kitchenTickets.id, ticketId)).get()!;
-    return toTicketDto(updated);
+    return attachKitchenMeta(updated);
   });
 }
 

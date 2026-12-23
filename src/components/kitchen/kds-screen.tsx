@@ -3,11 +3,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { LayoutGrid, ChevronLeft, ChevronRight, Lock, Undo2 } from "lucide-react";
-import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
+import { LayoutGrid, ChevronLeft, ChevronRight, History, Lock, RotateCcw, Undo2 } from "lucide-react";
+import { useKitchen } from "@/components/dashboard/kitchen-store";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { TicketCard } from "./ticket-card";
 import { TicketMeta } from "./new-ticket-toast";
-import { RAIL } from "./kot-paper";
+import { RAIL, formatTicketTime } from "./kot-paper";
 import type { Station, TicketStatus } from "@/lib/pos-data";
 import { cn } from "@/lib/utils";
 import { STAT_BODY, STAT_CARD, STAT_FOOT, STAT_GRID, STAT_LABEL, STAT_VALUE, STAT_CARD_BUTTON, STAT_CARD_ON } from "@/components/stat-card-style";
@@ -44,13 +45,14 @@ const CATEGORIES: { status: View; label: string; short: string; photo: string; h
 /** Receipts are never shrunk past this, so they stay readable from across the pass. */
 const MIN_SCALE = 0.7;
 
-function forStation(t: LiveTicket, station: Station | "All") {
+function forStation(t: { items: ReadonlyArray<{ station: Station }> }, station: Station | "All") {
   return station === "All" || t.items.some((i) => i.station === station);
 }
 
 export function KdsScreen() {
   const {
     tickets: allTickets,
+    served,
     allDayCounts,
     lockedStation,
     lastBumped,
@@ -60,6 +62,8 @@ export function KdsScreen() {
     isError,
     refetch,
     advance,
+    toggleItem,
+    recall,
     handOver,
     undoBump,
     reprintTicket,
@@ -69,6 +73,7 @@ export function KdsScreen() {
   const [selectedStation, setStation] = useState<Station | "All">("All");
   const station: Station | "All" = lockedStation ?? selectedStation;
   const visibleStations: (Station | "All")[] = lockedStation ? [lockedStation] : STATIONS;
+  const [recallOpen, setRecallOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   // chime + toast when a new ticket (or red Void KOT) lands
@@ -102,6 +107,9 @@ export function KdsScreen() {
     station === "All" ? allDayCounts : allDayCounts.filter((c) => c.station === station);
 
   const visible = tickets.filter((t) => forStation(t, station));
+  const recallHanded = allTickets.filter((t) => t.handed === true && forStation(t, station));
+  const recallServed = served.filter((t) => forStation(t, station));
+  const recallCount = recallHanded.length + recallServed.length;
   const [view, setView] = useState<View>("all");
   const byView = (view === "all" ? visible : visible.filter((t) => t.status === view));
 
@@ -293,11 +301,22 @@ export function KdsScreen() {
             <button
               type="button"
               onClick={() => void undoBump(lastBumped.serverId ?? lastBumped.id)}
-              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#ea580c]/30 bg-white px-3.5 text-[12.5px] font-semibold text-[#c2410c] shadow-xs transition-colors hover:bg-[#fff7ed] dark:bg-card dark:text-[#fdba74] dark:hover:bg-white/[0.06]"
+              className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-[#ea580c]/30 bg-white px-4 text-[12.5px] font-semibold text-[#c2410c] shadow-xs transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fff7ed] active:scale-[0.97] dark:bg-card dark:text-[#fdba74] dark:hover:bg-white/[0.06]"
             >
               <Undo2 className="size-3.5" /> Undo {lastBumped.ticketNo}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setRecallOpen(true)}
+            className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-[#ece8e4] bg-white px-4 text-[12.5px] font-semibold text-[#1c1917] shadow-xs transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-[#fdba74] hover:bg-[#fff7ed] active:scale-[0.97] dark:border-white/[0.08] dark:bg-card dark:text-white dark:hover:bg-white/[0.06]"
+          >
+            <History className="size-4 text-[#78716c] dark:text-white/60" />
+            <span>Served / Recall</span>
+            <span className="grid h-5 min-w-5 place-items-center rounded-full bg-[#f5f4f2] px-1.5 text-[11px] font-bold text-[#57534e] tabular-nums dark:bg-white/10 dark:text-white/80">
+              {recallCount}
+            </span>
+          </button>
         </div>
 
         {/* All-Day strip: live totals of dishes still to cook (void KOTs excluded server-side) */}
@@ -336,6 +355,7 @@ export function KdsScreen() {
                   isNew={t.status === "new"}
                   now={now}
                   onAdvance={() => (t.status === "ready" ? handOver(t.id) : advance(t.id))}
+                  onToggleItem={(itemIndex) => toggleItem(t.id, itemIndex)}
                   onReprint={t.serverId ? () => void reprintTicket(t.serverId!) : undefined}
                 />
               ))}
@@ -387,6 +407,109 @@ export function KdsScreen() {
           ))}
         </div>
       </LayoutGroup>
+
+      <Sheet open={recallOpen} onOpenChange={setRecallOpen}>
+        <SheetContent side="right" className="w-full gap-0 overflow-hidden p-0 sm:max-w-md">
+          <SheetHeader className="border-b px-5 py-4 pr-12">
+            <SheetTitle>Served / Recall</SheetTitle>
+            <SheetDescription>
+              Bring a recently handed or served ticket back to the pass rail as Ready.
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain p-5">
+            {recallCount === 0 ? (
+              <div className="rounded-2xl border border-dashed px-5 py-10 text-center text-sm text-muted-foreground">
+                No recently handed or served tickets to recall.
+              </div>
+            ) : (
+              <>
+                {recallHanded.length > 0 && (
+                  <section className="space-y-2.5">
+                    <h3 className="text-xs font-semibold tracking-[0.06em] text-muted-foreground uppercase">
+                      Handed to waiter ({recallHanded.length})
+                    </h3>
+                    <div className="space-y-2.5">
+                      {recallHanded.map((t) => (
+                        <div
+                          key={t.id}
+                          className="flex items-start justify-between gap-3 rounded-2xl border bg-card p-3.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold tabular-nums">{t.ticketNo ?? t.id}</span>
+                              <span className="rounded-full bg-[#fef3c7] px-2 py-0.5 text-[11px] font-medium text-[#92400e] dark:bg-[#f59e0b]/15 dark:text-[#fcd34d]">
+                                Handed
+                              </span>
+                            </div>
+                            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                              {t.source} · {t.station ?? "All"} ·{" "}
+                              <span className="tabular-nums">{formatTicketTime(t.waitingSec)} at pass</span>
+                            </p>
+                            <p className="mt-1.5 line-clamp-2 text-xs text-foreground/80">
+                              {t.items.map((i) => `${i.qty}× ${i.name}`).join(", ")}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => recall(t.serverId ?? t.id)}
+                            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#ea580c]/30 bg-[#fff7ed] px-3.5 text-xs font-semibold text-[#c2410c] transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#ffedd5] active:scale-[0.97] dark:bg-[#ea580c]/15 dark:text-[#fdba74] dark:hover:bg-[#ea580c]/25"
+                          >
+                            <RotateCcw className="size-3.5" /> Recall
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {recallServed.length > 0 && (
+                  <section className="space-y-2.5">
+                    <h3 className="text-xs font-semibold tracking-[0.06em] text-muted-foreground uppercase">
+                      Recently served ({recallServed.length})
+                    </h3>
+                    <div className="space-y-2.5">
+                      {recallServed.map((t) => (
+                        <div
+                          key={t.id}
+                          className="flex items-start justify-between gap-3 rounded-2xl border bg-card p-3.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold tabular-nums">{t.ticketNo ?? t.id}</span>
+                              <span className="rounded-full bg-[#dcfce7] px-2 py-0.5 text-[11px] font-medium text-[#166534] dark:bg-[#16a34a]/15 dark:text-[#86efac]">
+                                Served
+                              </span>
+                            </div>
+                            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                              {t.source} · {t.station ?? "All"} ·{" "}
+                              <span className="tabular-nums">
+                                {Math.max(0, now - t.servedAt) < 60
+                                  ? "just now"
+                                  : `${Math.floor((now - t.servedAt) / 60)}m ago`}
+                                {t.prepSec > 0 ? ` · ${formatTicketTime(t.prepSec)} prep` : ""}
+                              </span>
+                            </p>
+                            <p className="mt-1.5 line-clamp-2 text-xs text-foreground/80">
+                              {t.items.map((i) => `${i.qty}× ${i.name}`).join(", ")}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => recall(t.serverId ?? t.id)}
+                            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#ea580c]/30 bg-[#fff7ed] px-3.5 text-xs font-semibold text-[#c2410c] transition-[background-color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#ffedd5] active:scale-[0.97] dark:bg-[#ea580c]/15 dark:text-[#fdba74] dark:hover:bg-[#ea580c]/25"
+                          >
+                            <RotateCcw className="size-3.5" /> Recall
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

@@ -1,18 +1,115 @@
-import { and, asc, eq, inArray, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import { newId } from "@/lib/id";
 import type { SaveFloorLayoutInput, UpdateTableStatusInput } from "@/lib/validators/tables";
-import type { PosDb, PosDbOrTx } from "@/server/db";
+import type { AuthContext } from "@/server/auth/guard";
+import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
   diningTables,
   floorAreas,
   kitchenTickets,
+  notifications,
   orders,
+  qrOrders,
+  qrRequests,
+  settings,
   staffMembers,
   type DiningTableRow,
   type FloorAreaRow,
 } from "@/server/db/schema";
+import { publishPosEvent } from "@/server/events/bus";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const code = String(e.code ?? e.cause?.code ?? "");
+  const msg = String(e.message ?? e.cause?.message ?? "");
+  return code === "SQLITE_CONSTRAINT_UNIQUE" || msg.includes("UNIQUE constraint failed");
+}
+
+function isMergeEnabled(tx: PosTx, branchId: string): boolean {
+  const row = tx
+    .select({ prefsJson: settings.prefsJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  if (!row?.prefsJson) return true;
+  try {
+    const prefs = JSON.parse(row.prefsJson) as Record<string, unknown>;
+    return prefs.mergeTables !== false;
+  } catch {
+    return true;
+  }
+}
+
+function ensureTableBillNotification(
+  tx: PosTx,
+  branchId: string,
+  table: DiningTableRow,
+  now: number,
+): boolean {
+  const dedupKey = `table_bill:${table.id}`;
+  const existing = tx
+    .select({ id: notifications.id })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.branchId, branchId),
+        eq(notifications.dedupKey, dedupKey),
+        isNull(notifications.resolvedAt),
+      ),
+    )
+    .get();
+  if (existing) return false;
+
+  try {
+    tx.insert(notifications)
+      .values({
+        id: newId(),
+        branchId,
+        kind: "bill_requested",
+        severity: "warn",
+        title: `Bill requested · Table ${table.tableNo}`,
+        body: table.guests
+          ? `${table.guests} guest${table.guests === 1 ? "" : "s"} waiting for the bill.`
+          : "Guests asked for the bill.",
+        href: "/bills",
+        entityType: "dining_table",
+        entityId: table.id,
+        dedupKey,
+        targetRolesJson: JSON.stringify(["manager", "cashier", "waiter", "host"]),
+        targetMemberId: null,
+        createdAt: now,
+        resolvedAt: null,
+      })
+      .run();
+    return true;
+  } catch (err) {
+    if (isUniqueConstraintError(err)) return false;
+    throw err;
+  }
+}
+
+function resolveTableBillNotification(
+  tx: PosTx,
+  branchId: string,
+  tableId: string,
+  now: number,
+): boolean {
+  const res = tx
+    .update(notifications)
+    .set({ resolvedAt: now })
+    .where(
+      and(
+        eq(notifications.branchId, branchId),
+        eq(notifications.dedupKey, `table_bill:${tableId}`),
+        isNull(notifications.resolvedAt),
+      ),
+    )
+    .run();
+  return res.changes > 0;
+}
 
 export interface FloorAreaDto {
   id: string;
@@ -286,13 +383,14 @@ export function updateTableStatus(
   db: PosDb,
   opts: { branchId: string; actorId: string; tableId: string; input: UpdateTableStatusInput },
 ) {
-  return db.transaction((tx) => {
+  const outcome = db.transaction((tx) => {
     const table = findBranchTable(tx, opts.branchId, opts.tableId);
     if (!table) {
       throw new ApiError(404, "TABLE_NOT_FOUND", `Table "${opts.tableId}" not found`);
     }
 
     const now = Date.now();
+    const prevStatus = table.status;
     const s = opts.input.status;
     const isFree = s === "available" || s === "cleaning";
     if (isFree && table.activeOrderId) {
@@ -356,6 +454,16 @@ export function updateTableStatus(
         .run();
     }
 
+    const updated = tx.select().from(diningTables).where(eq(diningTables.id, table.id)).get()!;
+    let notificationCreated = false;
+    let notificationResolved = false;
+
+    if (s === "billing") {
+      notificationCreated = ensureTableBillNotification(tx, opts.branchId, updated, now);
+    } else if (prevStatus === "billing") {
+      notificationResolved = resolveTableBillNotification(tx, opts.branchId, table.id, now);
+    }
+
     writeAuditLog(tx, {
       branchId: opts.branchId,
       actorId: opts.actorId,
@@ -365,15 +473,32 @@ export function updateTableStatus(
       summary: `Table ${table.tableNo} marked ${s}`,
     });
 
-    return tx.select().from(diningTables).where(eq(diningTables.id, table.id)).get()!;
+    return { table: updated, notificationCreated, notificationResolved };
   });
+
+  if (outcome.notificationCreated) {
+    publishPosEvent(opts.branchId, "notification.created", {
+      kind: "bill_requested",
+      entityId: outcome.table.id,
+      tableNo: outcome.table.tableNo,
+    });
+  } else if (outcome.notificationResolved) {
+    publishPosEvent(opts.branchId, "notification.updated", {
+      kind: "bill_requested",
+      entityId: outcome.table.id,
+      tableNo: outcome.table.tableNo,
+      resolved: true,
+    });
+  }
+
+  return outcome.table;
 }
 
 export function transferTable(
   db: PosDb,
   opts: { branchId: string; actorId: string; fromTableId: string; toTableId: string },
 ) {
-  return db.transaction((tx) => {
+  const outcome = db.transaction((tx) => {
     const src = findBranchTable(tx, opts.branchId, opts.fromTableId);
     const dst = findBranchTable(tx, opts.branchId, opts.toTableId);
     if (!src) throw new ApiError(404, "TABLE_NOT_FOUND", `Source table "${opts.fromTableId}" not found`);
@@ -430,6 +555,39 @@ export function transferTable(
         .run();
     }
 
+    // Migrate active QR orders (waiting or linked to the transferred order) and open QR requests
+    const qrOrderFilter = src.activeOrderId
+      ? and(
+          eq(qrOrders.branchId, opts.branchId),
+          eq(qrOrders.tableNo, src.tableNo),
+          or(eq(qrOrders.status, "waiting"), eq(qrOrders.linkedOrderId, src.activeOrderId)),
+        )
+      : and(
+          eq(qrOrders.branchId, opts.branchId),
+          eq(qrOrders.tableNo, src.tableNo),
+          eq(qrOrders.status, "waiting"),
+        );
+    tx.update(qrOrders).set({ tableNo: dst.tableNo }).where(qrOrderFilter).run();
+
+    tx.update(qrRequests)
+      .set({ tableNo: dst.tableNo })
+      .where(
+        and(
+          eq(qrRequests.branchId, opts.branchId),
+          eq(qrRequests.tableNo, src.tableNo),
+          eq(qrRequests.done, 0),
+        ),
+      )
+      .run();
+
+    let billNotifResolved = false;
+    let billNotifCreated = false;
+    if (src.status === "billing") {
+      billNotifResolved = resolveTableBillNotification(tx, opts.branchId, src.id, now);
+      const dstUpdated = tx.select().from(diningTables).where(eq(diningTables.id, dst.id)).get()!;
+      billNotifCreated = ensureTableBillNotification(tx, opts.branchId, dstUpdated, now);
+    }
+
     writeAuditLog(tx, {
       branchId: opts.branchId,
       actorId: opts.actorId,
@@ -441,13 +599,35 @@ export function transferTable(
     });
 
     return {
-      fromTableId: src.id,
-      fromTableNo: src.tableNo,
-      toTableId: dst.id,
-      toTableNo: dst.tableNo,
-      orderId: src.activeOrderId,
+      result: {
+        fromTableId: src.id,
+        fromTableNo: src.tableNo,
+        toTableId: dst.id,
+        toTableNo: dst.tableNo,
+        orderId: src.activeOrderId,
+      },
+      billNotifResolved,
+      billNotifCreated,
     };
   });
+
+  if (outcome.billNotifResolved) {
+    publishPosEvent(opts.branchId, "notification.updated", {
+      kind: "bill_requested",
+      entityId: outcome.result.fromTableId,
+      tableNo: outcome.result.fromTableNo,
+      resolved: true,
+    });
+  }
+  if (outcome.billNotifCreated) {
+    publishPosEvent(opts.branchId, "notification.created", {
+      kind: "bill_requested",
+      entityId: outcome.result.toTableId,
+      tableNo: outcome.result.toTableNo,
+    });
+  }
+
+  return outcome.result;
 }
 
 export function mergeTables(
@@ -455,6 +635,10 @@ export function mergeTables(
   opts: { branchId: string; actorId: string; primaryTableId: string; secondaryTableIds: string[] },
 ) {
   return db.transaction((tx) => {
+    if (!isMergeEnabled(tx, opts.branchId)) {
+      throw new ApiError(409, "MERGE_DISABLED", "Table merging is disabled in Settings");
+    }
+
     const primary = findBranchTable(tx, opts.branchId, opts.primaryTableId);
     if (!primary) {
       throw new ApiError(404, "TABLE_NOT_FOUND", `Primary table "${opts.primaryTableId}" not found`);
@@ -512,6 +696,99 @@ export function mergeTables(
       primaryTableId: primary.id,
       primaryTableNo: primary.tableNo,
       mergedTables: merged,
+    };
+  });
+}
+
+export function unmergeTables(
+  db: PosDb,
+  opts: { auth: AuthContext; tableId: string },
+) {
+  const { auth, tableId } = opts;
+  return db.transaction((tx) => {
+    const table = findBranchTable(tx, auth.branchId, tableId);
+    if (!table) {
+      throw new ApiError(404, "TABLE_NOT_FOUND", `Table "${tableId}" not found`);
+    }
+
+    const now = Date.now();
+    const children = tx
+      .select({ id: diningTables.id, tableNo: diningTables.tableNo })
+      .from(diningTables)
+      .where(
+        and(
+          eq(diningTables.branchId, auth.branchId),
+          eq(diningTables.mergedIntoTableId, table.id),
+        ),
+      )
+      .all();
+
+    let released: Array<{ id: string; tableNo: string }> = [];
+    let primaryTableId = table.id;
+    let primaryTableNo = table.tableNo;
+
+    if (children.length > 0) {
+      tx.update(diningTables)
+        .set({
+          mergedIntoTableId: null,
+          status: "available",
+          guests: null,
+          seatedAt: null,
+          assignedServerId: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(diningTables.branchId, auth.branchId),
+            eq(diningTables.mergedIntoTableId, table.id),
+          ),
+        )
+        .run();
+      released = children;
+    } else if (table.mergedIntoTableId) {
+      const parent = tx
+        .select({ id: diningTables.id, tableNo: diningTables.tableNo })
+        .from(diningTables)
+        .where(eq(diningTables.id, table.mergedIntoTableId))
+        .get();
+      if (parent) {
+        primaryTableId = parent.id;
+        primaryTableNo = parent.tableNo;
+      }
+      tx.update(diningTables)
+        .set({
+          mergedIntoTableId: null,
+          status: "available",
+          guests: null,
+          seatedAt: null,
+          assignedServerId: null,
+          updatedAt: now,
+        })
+        .where(eq(diningTables.id, table.id))
+        .run();
+      released = [{ id: table.id, tableNo: table.tableNo }];
+    }
+
+    if (released.length > 0) {
+      writeAuditLog(tx, {
+        branchId: auth.branchId,
+        actorId: auth.member.id,
+        kind: "tables_unmerged",
+        entityType: "dining_table",
+        entityId: primaryTableId,
+        summary: `Unmerged ${released.map((r) => r.tableNo).join(", ")} from Table ${primaryTableNo}`,
+        meta: {
+          primaryTableId,
+          releasedTableIds: released.map((r) => r.id),
+          releasedTableNos: released.map((r) => r.tableNo),
+        },
+      });
+    }
+
+    return {
+      primaryTableId,
+      primaryTableNo,
+      releasedTables: released,
     };
   });
 }
