@@ -54,9 +54,6 @@ export const mapPins = [
   { name: "Zara Sheikh", role: "Customer", x: 214, y: 158, tone: "from-[#67e8f9] to-[#0891b2]" },
 ];
 
-/** Names for orders whose ticket only names a table or a platform. */
-export const DEMO_CUSTOMERS = ["Ahmed Raza", "Fatima Noor", "Hamza Ali", "Ayesha Khan", "Bilal Shah", "Mariam Iqbal", "Omer Farooq", "Sana Javed"];
-
 /** A stable demo star rating (4.5 – 4.9) for a dish. */
 export function ratingOf(id: string) {
   let h = 0;

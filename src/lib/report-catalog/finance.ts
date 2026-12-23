@@ -61,12 +61,16 @@ export const FINANCE: ReportDef[] = [
     id: "tax-summary",
     title: "Tax summary (FBR / PRA)",
     category: "finance",
-    description: "Sales tax at 16% on cash and credit and 5% on card and wallet payments, by period, ready for filing.",
+    description: "Sales tax by configured cash/credit and card/wallet rates, by period, ready for filing.",
     groups: DATE_GROUPS,
     build(ctx) {
+      const st = getSettings();
+      const highRate = st.taxCash / 100;
+      const highPct = `${st.taxCash}%`;
+      const lowPct = `${st.taxCard}%`;
       const m = (t: Totals) => {
         const taxable = sumBy(METHODS, (x) => t.taxable[x.id]);
-        const high = (t.taxable.Cash + t.taxable.Credit) * 0.16;
+        const high = (t.taxable.Cash + t.taxable.Credit) * highRate;
         return { taxable, high, low: t.tax - high, tax: t.tax, invoices: t.orders };
       };
       const { parts, chart } = overTime(ctx, m, [
@@ -77,8 +81,8 @@ export const FINANCE: ReportDef[] = [
       return {
         kpis: [
           { id: "tax", label: "Sales tax payable", value: c.tax, prev: p?.tax, fmt: "money", good: "none", metric: "tax" },
-          { id: "high", label: "On cash & credit · 16%", value: c.high, prev: p?.high, fmt: "money", good: "none" },
-          { id: "low", label: "On card & wallet · 5%", value: c.low, prev: p?.low, fmt: "money", good: "none" },
+          { id: "high", label: `On cash & credit · ${highPct}`, value: c.high, prev: p?.high, fmt: "money", good: "none" },
+          { id: "low", label: `On card & wallet · ${lowPct}`, value: c.low, prev: p?.low, fmt: "money", good: "none" },
           { id: "inv", label: "Invoices reported", value: c.invoices, fmt: "count", good: "none", sub: "every bill synced, none pending" },
           { id: "taxable", label: "Taxable sales", value: c.taxable, prev: p?.taxable, fmt: "money", metric: "taxable" },
         ],
@@ -87,8 +91,8 @@ export const FINANCE: ReportDef[] = [
         columns: [
           { key: "invoices", label: "Invoices", fmt: "count", optional: true },
           { key: "taxable", label: "Taxable sales", fmt: "money" },
-          { key: "high", label: "Tax at 16%", fmt: "money", optional: true },
-          { key: "low", label: "Tax at 5%", fmt: "money", optional: true },
+          { key: "high", label: `Tax at ${highPct}`, fmt: "money", optional: true },
+          { key: "low", label: `Tax at ${lowPct}`, fmt: "money", optional: true },
           { key: "tax", label: "Total tax", fmt: "money", strong: true },
           { key: "dTax", label: "vs before", fmt: "pct", delta: "tax" },
         ],

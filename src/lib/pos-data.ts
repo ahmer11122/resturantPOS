@@ -9,14 +9,13 @@ export interface Branch {
   share: number; // share of group sales
   avgMod: number; // average-bill modifier vs group
   code?: string;
-  weekSales?: number;
 }
 
 export const branches: Branch[] = [
   { id: "all", name: "All branches", meta: "3 branches", share: 1, avgMod: 1 },
-  { id: "gulberg", name: "Gulberg", meta: "Branch · LHR-01", share: 0.46, avgMod: 1.06, code: "GLB-01", weekSales: 812400 },
-  { id: "dha", name: "DHA Phase 5", meta: "Branch · LHR-02", share: 0.38, avgMod: 1.02, code: "DHA-02", weekSales: 668900 },
-  { id: "johar", name: "Johar Town", meta: "Branch · LHR-03", share: 0.16, avgMod: 0.84, code: "JHR-03", weekSales: 287300 },
+  { id: "gulberg", name: "Gulberg", meta: "Branch · LHR-01", share: 0.46, avgMod: 1.06, code: "GLB-01" },
+  { id: "dha", name: "DHA Phase 5", meta: "Branch · LHR-02", share: 0.38, avgMod: 1.02, code: "DHA-02" },
+  { id: "johar", name: "Johar Town", meta: "Branch · LHR-03", share: 0.16, avgMod: 0.84, code: "JHR-03" },
 ];
 
 export const today = {

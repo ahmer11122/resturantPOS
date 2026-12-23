@@ -692,24 +692,42 @@ export async function seedAll(
   };
 }
 
+export function canRunSeedCli(
+  env: Record<string, string | undefined> = process.env,
+  argv: readonly string[] = process.argv.slice(2),
+): boolean {
+  if (env.NODE_ENV !== "production") return true;
+  return (
+    env.ALLOW_PRODUCTION_SEED === "true" ||
+    argv.includes("--allow-production-seed")
+  );
+}
+
 const isMain =
   typeof process !== "undefined" &&
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMain) {
-  (async () => {
-    try {
-      const db = getDb();
-      const res = await seedAll(db);
-      console.log(
-        `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded}, printers: ${res.printersSeeded}, suppliers: ${res.suppliersSeeded}, stock: ${res.stockSeeded}, recipes: ${res.recipesSeeded})`,
-      );
-    } catch (err) {
-      console.error("Seed failed:", err);
-      process.exitCode = 1;
-    } finally {
-      closeDb();
-    }
-  })();
+  if (!canRunSeedCli()) {
+    console.error(
+      "Refusing to run db:seed in NODE_ENV=production: it inserts demo staff with publicly known PINs (1234, 2222, ...) and demo promos/vouchers/menu. Re-run with --allow-production-seed or ALLOW_PRODUCTION_SEED=true only if you truly intend this.",
+    );
+    process.exitCode = 1;
+  } else {
+    (async () => {
+      try {
+        const db = getDb();
+        const res = await seedAll(db);
+        console.log(
+          `Seeded branch "${res.branchId}" (new staff: ${res.staffSeeded}, sections: ${res.sectionsSeeded}, menu items: ${res.itemsSeeded}, areas: ${res.areasSeeded}, tables: ${res.tablesSeeded}, promos: ${res.promosSeeded}, vouchers: ${res.vouchersSeeded}, customers: ${res.customersSeeded}, printers: ${res.printersSeeded}, suppliers: ${res.suppliersSeeded}, stock: ${res.stockSeeded}, recipes: ${res.recipesSeeded})`,
+        );
+      } catch (err) {
+        console.error("Seed failed:", err);
+        process.exitCode = 1;
+      } finally {
+        closeDb();
+      }
+    })();
+  }
 }

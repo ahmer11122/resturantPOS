@@ -3,13 +3,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api-client";
-import { OPEN_TABS } from "@/lib/bills-data";
 import { canvasHeightFor, clampSpot, findSpot } from "@/lib/floor-layout";
 import { loadCachedTablesSnapshot, saveCachedTablesSnapshot } from "@/lib/offline/db";
-import { FLOOR_H, areas as seedAreas, tables as seed, type Area, type AreaId, type DiningTable, type TableStatus } from "@/lib/pos-data";
-import { priceOrder } from "@/lib/pricing";
+import { FLOOR_H, areas as seedAreas, type Area, type AreaId, type DiningTable, type TableStatus } from "@/lib/pos-data";
 import { useSession } from "@/lib/session";
-import { DEFAULT_SETTINGS } from "@/lib/settings";
 import { toast } from "@/lib/toast";
 
 export interface StoredTable extends Omit<DiningTable, "mins"> {
@@ -124,14 +121,6 @@ const Ctx = createContext<TablesState | null>(null);
 const TABLES_QUERY_KEY = ["tables"] as const;
 const TICK_MS = 15_000;
 
-const INITIAL_FALLBACK: StoredTable[] = seed.map(({ mins, ...t }) => ({
-  ...t,
-  bill: OPEN_TABS[t.no]
-    ? priceOrder(OPEN_TABS[t.no].lines, "dine-in", 0, { s: DEFAULT_SETTINGS }).total
-    : t.bill,
-  seatedAt: mins !== undefined ? Date.now() - mins * 60_000 : undefined,
-}));
-
 function mapServerTables(data: ServerFloorResponse): { areas: Area[]; tables: StoredTable[] } {
   return {
     areas: data.areas.map((a) => ({ id: a.id, name: a.name, prefix: a.prefix, decor: a.decor })),
@@ -177,7 +166,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
       const mapped = mapServerTables(query.data);
       return { areas: mapped.areas, tables: mapped.tables, hydrated: true };
     }
-    return { areas: seedAreas, tables: INITIAL_FALLBACK, hydrated: false };
+    return { areas: seedAreas, tables: [], hydrated: false };
   });
   const [nowMs, setNowMs] = useState<number>(0);
   const layoutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
