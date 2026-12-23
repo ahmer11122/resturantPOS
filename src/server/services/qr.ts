@@ -38,6 +38,7 @@ import {
 import { DEFAULT_BRANCH_ID } from "@/server/db/seed";
 import { nextSequence } from "@/server/db/sequences";
 import { ApiError } from "@/server/http";
+import { publishPosEvent } from "@/server/events/bus";
 import { writeAuditLog } from "./audit";
 import {
   computeServerOrderTotals,
@@ -122,6 +123,7 @@ export interface CreateQrOrderResult {
   posOrder: OrderDto | null;
   tickets: KitchenTicketDto[];
   printWarnings: string[];
+  auto86MenuItemIds: string[];
 }
 
 export interface DecideQrOrderResult {
@@ -134,6 +136,7 @@ export interface DecideQrOrderResult {
   posOrder: OrderDto | null;
   tickets: KitchenTicketDto[];
   printWarnings: string[];
+  auto86MenuItemIds: string[];
 }
 
 function parseJsonArray<T>(raw: string | null | undefined): T[] {
@@ -638,6 +641,7 @@ function materializeQrOrderIntoPosTx(
   tickets: KitchenTicketDto[];
   createdNewPosOrder: boolean;
   roundNo: number;
+  auto86MenuItemIds: string[];
 } {
   const { branchId, table, lines, settingsRow } = opts;
   const now = Date.now();
@@ -835,7 +839,7 @@ function materializeQrOrderIntoPosTx(
   });
 
   // Contract #7: atomic `changes > 0` recipe stock deduction when settings.deduct_on === "sent"
-  deductStockForEvent(tx, {
+  const deductRes = deductStockForEvent(tx, {
     branchId,
     actorId: opts.actorId,
     trigger: "sent",
@@ -857,9 +861,10 @@ function materializeQrOrderIntoPosTx(
 
   return {
     posOrder: loadOrderDto(tx, orderId),
-    tickets: createdTickets.map(toTicketDto),
+    tickets: createdTickets.map((t) => toTicketDto(t, updatedOrderRow.total)),
     createdNewPosOrder,
     roundNo,
+    auto86MenuItemIds: deductRes.auto86MenuItemIds,
   };
 }
 
@@ -1316,6 +1321,7 @@ export function createQrOrderTx(
       posOrder: materialized.posOrder,
       tickets: materialized.tickets,
       printWarnings: [],
+      auto86MenuItemIds: materialized.auto86MenuItemIds,
     };
   }
 
@@ -1354,6 +1360,7 @@ export function createQrOrderTx(
     posOrder: null,
     tickets: [],
     printWarnings: [],
+    auto86MenuItemIds: [],
   };
 }
 
@@ -1367,7 +1374,7 @@ export function decideQrOrder(
 ): DecideQrOrderResult {
   const { auth, qrOrderId, input } = opts;
 
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const existing = tx
       .select()
       .from(qrOrders)
@@ -1389,6 +1396,7 @@ export function decideQrOrder(
         posOrder: null,
         tickets: [],
         printWarnings: [],
+        auto86MenuItemIds: [],
       };
     }
 
@@ -1428,6 +1436,7 @@ export function decideQrOrder(
         posOrder: null,
         tickets: [],
         printWarnings: [],
+        auto86MenuItemIds: [],
       };
     }
 
@@ -1492,8 +1501,22 @@ export function decideQrOrder(
       posOrder: materialized.posOrder,
       tickets: materialized.tickets,
       printWarnings: [],
+      auto86MenuItemIds: materialized.auto86MenuItemIds,
     };
   });
+
+  if (!result.already && result.auto86MenuItemIds.length > 0) {
+    publishPosEvent(auth.branchId, "menu.updated", {
+      reason: "auto_86",
+      menuItemIds: result.auto86MenuItemIds,
+    });
+    publishPosEvent(auth.branchId, "notification.created", {
+      kind: "menu_auto_86",
+      menuItemIds: result.auto86MenuItemIds,
+    });
+  }
+
+  return result;
 }
 
 export interface CreateQrRequestResult {

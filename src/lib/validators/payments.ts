@@ -38,6 +38,7 @@ export const payOrderSchema = z
     promoCode: z.string().trim().min(1).max(40).optional(),
     discountPct: z.number().finite().min(0).max(100).optional(),
     tipAmount: z.number().int().min(0).max(5_000_000).optional().default(0),
+    redeemPoints: z.number().int().min(0).max(5_000_000).optional(),
     customerId: z.string().trim().min(1).max(64).optional(),
   })
   .refine((v) => Boolean(v.method) || Boolean(v.payments?.length), {

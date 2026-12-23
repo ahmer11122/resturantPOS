@@ -35,6 +35,16 @@ export const POST = withHandler(
           stockItemId: id,
           kind: input.kind,
         });
+        if (result.body.auto86MenuItemIds?.length) {
+          publishPosEvent(auth.branchId, "menu.updated", {
+            reason: "auto_86",
+            menuItemIds: result.body.auto86MenuItemIds,
+          });
+          publishPosEvent(auth.branchId, "notification.created", {
+            kind: "menu_auto_86",
+            menuItemIds: result.body.auto86MenuItemIds,
+          });
+        }
       }
 
       return ok(result.body, {
@@ -51,6 +61,16 @@ export const POST = withHandler(
       stockItemId: id,
       kind: input.kind,
     });
+    if (body.auto86MenuItemIds?.length) {
+      publishPosEvent(auth.branchId, "menu.updated", {
+        reason: "auto_86",
+        menuItemIds: body.auto86MenuItemIds,
+      });
+      publishPosEvent(auth.branchId, "notification.created", {
+        kind: "menu_auto_86",
+        menuItemIds: body.auto86MenuItemIds,
+      });
+    }
 
     return ok(body, { headers: { "Cache-Control": "no-store" } });
   },

@@ -12,6 +12,7 @@ import type {
   OrderDiscountInput,
   OrderLineInput,
   SendRoundInput,
+  UpdateOrderInput,
   UpdateOrderLineInput,
 } from "@/lib/validators/orders";
 import type { PayOrderInput } from "@/lib/validators/payments";
@@ -29,6 +30,7 @@ import {
   orderPayments,
   orders,
   promoCodes,
+  reservations,
   settings,
   type GiftVoucherRow,
   type KitchenTicketRow,
@@ -42,8 +44,11 @@ import {
 import { nextSequence } from "@/server/db/sequences";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
+import { applyLoyaltyForPaidOrderTx } from "./customers";
+import { resolveDeliveryFeeForZone } from "./delivery";
+import { getReservationDepositCreditForOrder } from "./reservations";
 import { requireOpenShift } from "./shifts";
-import { deductStockForEvent } from "./stock";
+import { assertStockAvailableForOrderLinesTx, deductStockForEvent } from "./stock";
 import { findBranchTable } from "./tables";
 
 export interface TicketItemPayload {
@@ -92,6 +97,7 @@ export interface KitchenTicketDto {
   claimedById: string | null;
   claimedByName: string | null;
   claimedAt: number | null;
+  orderTotal?: number;
 }
 
 export interface OrderDto {
@@ -109,6 +115,9 @@ export interface OrderDto {
   guests: number;
   deliveryPhone: string;
   deliveryAddress: string;
+  deliveryZoneId: string | null;
+  dispatchStatus: OrderRow["dispatchStatus"];
+  codExpected: number;
   serverId: string | null;
   cashierId: string | null;
   promoCode: string | null;
@@ -123,6 +132,10 @@ export interface OrderDto {
   roundOff: number;
   total: number;
   tipAmount: number;
+  loyaltyPointsRedeemed: number;
+  loyaltyDiscountAmount: number;
+  loyaltyPointsEarned: number;
+  depositCreditAmount: number;
   prepaid: boolean;
   voidReason: string | null;
   voidedById: string | null;
@@ -178,7 +191,12 @@ export function toLineDto(row: OrderLineRow): OrderLineDto {
   };
 }
 
-export function toTicketDto(row: KitchenTicketRow): KitchenTicketDto {
+export function toTicketDto(
+  row: KitchenTicketRow,
+  orderTotal?: number,
+  maybeArr?: unknown,
+): KitchenTicketDto {
+  const hasExplicitTotal = typeof orderTotal === "number" && !Array.isArray(maybeArr);
   return {
     id: row.id,
     branchId: row.branchId,
@@ -197,6 +215,7 @@ export function toTicketDto(row: KitchenTicketRow): KitchenTicketDto {
     claimedById: row.claimedById ?? null,
     claimedByName: row.claimedByName ?? null,
     claimedAt: row.claimedAt ?? null,
+    ...(hasExplicitTotal ? { orderTotal } : {}),
   };
 }
 
@@ -216,6 +235,9 @@ export function toOrderDto(row: OrderRow, lines: OrderLineRow[], tickets: Kitche
     guests: row.guests,
     deliveryPhone: row.deliveryPhone,
     deliveryAddress: row.deliveryAddress,
+    deliveryZoneId: row.deliveryZoneId ?? null,
+    dispatchStatus: row.dispatchStatus ?? null,
+    codExpected: row.codExpected ?? 0,
     serverId: row.serverId,
     cashierId: row.cashierId,
     promoCode: row.promoCode,
@@ -230,6 +252,10 @@ export function toOrderDto(row: OrderRow, lines: OrderLineRow[], tickets: Kitche
     roundOff: row.roundOff,
     total: row.total,
     tipAmount: row.tipAmount,
+    loyaltyPointsRedeemed: row.loyaltyPointsRedeemed ?? 0,
+    loyaltyDiscountAmount: row.loyaltyDiscountAmount ?? 0,
+    loyaltyPointsEarned: row.loyaltyPointsEarned ?? 0,
+    depositCreditAmount: row.depositCreditAmount ?? 0,
     prepaid: row.prepaid === 1,
     voidReason: row.voidReason,
     voidedById: row.voidedById,
@@ -238,7 +264,7 @@ export function toOrderDto(row: OrderRow, lines: OrderLineRow[], tickets: Kitche
     closedAt: row.closedAt,
     updatedAt: row.updatedAt,
     lines: lines.map(toLineDto),
-    tickets: tickets.map(toTicketDto),
+    tickets: tickets.map((t) => toTicketDto(t, row.total)),
   };
 }
 
@@ -287,7 +313,7 @@ export function computeServerOrderTotals(
   discountPct: number,
   settingsRow: SettingsRow,
   payKind: "cash" | "card" | "wallet" = "cash",
-  opts: { maxDiscount?: number | null } = {},
+  opts: { maxDiscount?: number | null; zoneFee?: number | null } = {},
 ): ComputedOrderTotals {
   const subtotal = lines.reduce((acc, l) => acc + l.unitPrice * l.qty, 0);
   const rawDiscount = Math.round((subtotal * discountPct) / 100);
@@ -311,7 +337,13 @@ export function computeServerOrderTotals(
   const freeDelivery =
     settingsRow.freeDeliveryAbove > 0 && afterDiscount >= settingsRow.freeDeliveryAbove;
   const deliveryFee =
-    serviceType === "delivery" && subtotal > 0 && !freeDelivery ? settingsRow.deliveryFee : 0;
+    serviceType === "delivery" && subtotal > 0
+      ? opts.zoneFee !== undefined && opts.zoneFee !== null
+        ? opts.zoneFee
+        : freeDelivery
+          ? 0
+          : settingsRow.deliveryFee
+      : 0;
 
   const taxBps =
     payKind === "card" || payKind === "wallet" ? settingsRow.taxCardBps : settingsRow.taxCashBps;
@@ -650,7 +682,28 @@ export function loadOrderDto(tx: PosDbOrTx, orderId: string): OrderDto {
 
 function persistRecalculatedTotals(tx: PosTx, order: OrderRow, settingsRow: SettingsRow): OrderRow {
   const lines = tx.select().from(orderLines).where(eq(orderLines.orderId, order.id)).all();
-  const totals = computeServerOrderTotals(lines, order.serviceType, order.discountPct, settingsRow);
+  const prelimSubtotal = lines.reduce((acc, l) => acc + l.unitPrice * l.qty, 0);
+  const prelimDiscount = Math.round((prelimSubtotal * order.discountPct) / 100);
+  const afterDiscount = Math.max(0, prelimSubtotal - prelimDiscount);
+  const zoneInfo =
+    order.serviceType === "delivery" && order.deliveryZoneId
+      ? resolveDeliveryFeeForZone(tx, order.branchId, order.deliveryZoneId, afterDiscount)
+      : null;
+  const totals = computeServerOrderTotals(
+    lines,
+    order.serviceType,
+    order.discountPct,
+    settingsRow,
+    "cash",
+    { zoneFee: zoneInfo ? zoneInfo.fee : null },
+  );
+  const isDeliveryType = order.serviceType === "delivery" || order.serviceType === "foodpanda";
+  const nextCodExpected =
+    order.status === "open" || order.status === "parked"
+      ? isDeliveryType && order.payWhen === "after"
+        ? totals.total
+        : 0
+      : order.codExpected;
   const now = Date.now();
   tx.update(orders)
     .set({
@@ -663,6 +716,7 @@ function persistRecalculatedTotals(tx: PosTx, order: OrderRow, settingsRow: Sett
       taxAmount: totals.taxAmount,
       roundOff: totals.roundOff,
       total: totals.total,
+      codExpected: nextCodExpected,
       updatedAt: now,
     })
     .where(eq(orders.id, order.id))
@@ -719,11 +773,17 @@ export function listOpenOrders(db: PosDb, branchId: string): OrderDto[] {
 export function createOrderTx(
   tx: PosTx,
   opts: { auth: AuthContext; input: CreateOrderInput },
-): { order: OrderDto; tickets: KitchenTicketDto[]; printWarnings: string[] } {
+): {
+  order: OrderDto;
+  tickets: KitchenTicketDto[];
+  printWarnings: string[];
+  auto86MenuItemIds: string[];
+} {
   const { auth, input } = opts;
   assertBranchOpen(tx, auth.branchId);
   const settingsRow = getSettingsRow(tx, auth.branchId);
   const resolvedLines = resolveOrderLines(tx, input.lines, settingsRow);
+  assertStockAvailableForOrderLinesTx(tx, auth.branchId, resolvedLines);
   const now = Date.now();
 
   let tableId: string | null = null;
@@ -759,7 +819,7 @@ export function createOrderTx(
     customerId = customer.id;
     if (!customerName) customerName = customer.name;
     if (!deliveryPhone) deliveryPhone = customer.phone;
-    if (!deliveryAddress) deliveryAddress = customer.area;
+    if (!deliveryAddress) deliveryAddress = customer.address || customer.area;
   }
 
   const orderId = input.id ?? newId();
@@ -780,7 +840,34 @@ export function createOrderTx(
   const billNo = nextSequence(tx, `bill:${auth.branchId}`);
   const businessDate = getBusinessDate(now, settingsRow.dayClosesAt, "Asia/Karachi");
   const payWhen = input.payWhen ?? (input.serviceType === "dine-in" ? "after" : "before");
-  const totals = computeServerOrderTotals(resolvedLines, input.serviceType, 0, settingsRow);
+  const deliveryZoneId = input.serviceType === "delivery" ? (input.deliveryZoneId ?? null) : null;
+  const prelimSubtotal = resolvedLines.reduce((acc, l) => acc + l.unitPrice * l.qty, 0);
+  const zoneInfo =
+    input.serviceType === "delivery" && deliveryZoneId
+      ? resolveDeliveryFeeForZone(tx, auth.branchId, deliveryZoneId, prelimSubtotal)
+      : null;
+  if (input.serviceType === "delivery" && deliveryZoneId && !zoneInfo) {
+    throw new ApiError(404, "ZONE_NOT_FOUND", `Delivery zone "${deliveryZoneId}" not found or inactive`);
+  }
+  if (zoneInfo && zoneInfo.minOrder > 0 && prelimSubtotal < zoneInfo.minOrder) {
+    throw new ApiError(
+      400,
+      "DELIVERY_MIN_ORDER",
+      `Minimum order for ${zoneInfo.zoneName} is Rs ${zoneInfo.minOrder}`,
+      { minOrder: zoneInfo.minOrder, subtotal: prelimSubtotal, zoneName: zoneInfo.zoneName },
+    );
+  }
+  const totals = computeServerOrderTotals(
+    resolvedLines,
+    input.serviceType,
+    0,
+    settingsRow,
+    "cash",
+    { zoneFee: zoneInfo ? zoneInfo.fee : null },
+  );
+  const isDeliveryType = input.serviceType === "delivery" || input.serviceType === "foodpanda";
+  const dispatchStatus = isDeliveryType ? "pending" : null;
+  const codExpected = isDeliveryType && payWhen === "after" ? totals.total : 0;
 
   tx.insert(orders)
     .values({
@@ -797,6 +884,9 @@ export function createOrderTx(
       guests: input.guests,
       deliveryPhone,
       deliveryAddress,
+      deliveryZoneId,
+      dispatchStatus,
+      codExpected,
       serverId: auth.member.id,
       cashierId: auth.member.id,
       subtotal: totals.subtotal,
@@ -845,6 +935,7 @@ export function createOrderTx(
 
   const orderRow = tx.select().from(orders).where(eq(orders.id, orderId)).get()!;
   let tickets: KitchenTicketRow[] = [];
+  let auto86MenuItemIds: string[] = [];
   if (input.sendNow) {
     tickets = insertStationTickets(tx, {
       order: orderRow,
@@ -855,12 +946,13 @@ export function createOrderTx(
     });
 
     // Contract #7: atomic recipe stock deduction when settings.deduct_on === "sent"
-    deductStockForEvent(tx, {
+    const deductRes = deductStockForEvent(tx, {
       branchId: auth.branchId,
       actorId: auth.member.id,
       trigger: "sent",
       items: insertedLines.map((line) => ({ line, qty: line.qty, roundNo: 1 })),
     });
+    auto86MenuItemIds = deductRes.auto86MenuItemIds;
   }
 
   if (tableId) {
@@ -885,14 +977,15 @@ export function createOrderTx(
     entityId: orderId,
     amount: totals.total,
     summary: `Created order #${billNo} (${input.serviceType}${tableNo ? ` · ${tableNo}` : ""})`,
-    meta: { billNo, sendNow: input.sendNow, lineCount: insertedLines.length },
+    meta: { billNo, sendNow: input.sendNow, lineCount: insertedLines.length, deliveryZoneId },
   });
 
   const order = loadOrderDto(tx, orderId);
   return {
     order,
-    tickets: tickets.map(toTicketDto),
+    tickets: tickets.map((t) => toTicketDto(t, order.total)),
     printWarnings: [],
+    auto86MenuItemIds,
   };
 }
 
@@ -903,7 +996,12 @@ export function createOrderTx(
 export function sendOrderRoundTx(
   tx: PosTx,
   opts: { auth: AuthContext; orderId: string; input: SendRoundInput },
-): { order: OrderDto; tickets: KitchenTicketDto[]; printWarnings: string[] } {
+): {
+  order: OrderDto;
+  tickets: KitchenTicketDto[];
+  printWarnings: string[];
+  auto86MenuItemIds: string[];
+} {
   const { auth, orderId, input } = opts;
   assertBranchOpen(tx, auth.branchId);
   const order = tx
@@ -928,47 +1026,88 @@ export function sendOrderRoundTx(
     .all();
   const nextRoundNo = existingTickets.reduce((max, t) => Math.max(max, t.roundNo), 0) + 1;
 
-  // Apply explicit qty increments on existing lines first
+  // Validate increments + existing unsent deltas + newly added lines BEFORE modifying DB rows
+  const preExistingLines = tx
+    .select()
+    .from(orderLines)
+    .where(eq(orderLines.orderId, orderId))
+    .all();
+  const preLineMap = new Map(preExistingLines.map((l) => [l.id, l]));
+  const incByLineId = new Map<string, number>();
+
   for (const inc of input.lineIncrements ?? []) {
-    const line = tx
-      .select()
-      .from(orderLines)
-      .where(and(eq(orderLines.id, inc.lineId), eq(orderLines.orderId, orderId)))
-      .get();
-    if (!line) {
+    if (!preLineMap.has(inc.lineId)) {
       throw new ApiError(404, "LINE_NOT_FOUND", `Order line "${inc.lineId}" not found`);
     }
+    incByLineId.set(inc.lineId, (incByLineId.get(inc.lineId) ?? 0) + inc.addQty);
+  }
+
+  const resolvedNewLines =
+    input.lines && input.lines.length > 0
+      ? resolveOrderLines(tx, input.lines, settingsRow)
+      : [];
+
+  const stockCheckLines: Array<{
+    menuItemId: string | null;
+    variantId?: string | null;
+    qty: number;
+    name?: string;
+  }> = [];
+
+  for (const line of preExistingLines) {
+    const unsentQty = Math.max(0, line.qty - line.sentQty);
+    const addedQty = incByLineId.get(line.id) ?? 0;
+    const totalDelta = unsentQty + addedQty;
+    if (totalDelta > 0) {
+      stockCheckLines.push({
+        menuItemId: line.menuItemId,
+        variantId: line.variantId,
+        qty: totalDelta,
+        name: line.name,
+      });
+    }
+  }
+  for (const line of resolvedNewLines) {
+    stockCheckLines.push({
+      menuItemId: line.menuItemId,
+      variantId: line.variantId,
+      qty: line.qty,
+      name: line.name,
+    });
+  }
+  assertStockAvailableForOrderLinesTx(tx, auth.branchId, stockCheckLines);
+
+  // Apply explicit qty increments on existing lines first
+  for (const [lineId, addQty] of incByLineId.entries()) {
+    const line = preLineMap.get(lineId)!;
     tx.update(orderLines)
-      .set({ qty: line.qty + inc.addQty })
+      .set({ qty: line.qty + addQty })
       .where(eq(orderLines.id, line.id))
       .run();
   }
 
   // Append newly added lines for this round
-  if (input.lines && input.lines.length > 0) {
-    const resolved = resolveOrderLines(tx, input.lines, settingsRow);
-    for (const line of resolved) {
-      tx.insert(orderLines)
-        .values({
-          id: newId(),
-          orderId,
-          menuItemId: line.menuItemId,
-          variantId: line.variantId,
-          name: line.name,
-          detail: line.detail,
-          addOnsJson: JSON.stringify(line.addOns),
-          station: line.station,
-          unitPrice: line.unitPrice,
-          unitCost: line.unitCost,
-          qty: line.qty,
-          sentQty: 0,
-          voidedQty: 0,
-          roundNo: nextRoundNo,
-          note: line.note,
-          createdAt: now,
-        })
-        .run();
-    }
+  for (const line of resolvedNewLines) {
+    tx.insert(orderLines)
+      .values({
+        id: newId(),
+        orderId,
+        menuItemId: line.menuItemId,
+        variantId: line.variantId,
+        name: line.name,
+        detail: line.detail,
+        addOnsJson: JSON.stringify(line.addOns),
+        station: line.station,
+        unitPrice: line.unitPrice,
+        unitCost: line.unitCost,
+        qty: line.qty,
+        sentQty: 0,
+        voidedQty: 0,
+        roundNo: nextRoundNo,
+        note: line.note,
+        createdAt: now,
+      })
+      .run();
   }
 
   const currentLines = tx
@@ -991,6 +1130,7 @@ export function sendOrderRoundTx(
   }
 
   let tickets: KitchenTicketRow[] = [];
+  let auto86MenuItemIds: string[] = [];
   if (deltas.length > 0) {
     const ticketNo = nextRoundNo === 1 ? `#${order.billNo}` : `#${order.billNo}-${nextRoundNo}`;
     tickets = insertStationTickets(tx, {
@@ -1002,12 +1142,13 @@ export function sendOrderRoundTx(
     });
 
     // Contract #7: atomic recipe stock deduction for added round delta when deduct_on === "sent"
-    deductStockForEvent(tx, {
+    const deductRes = deductStockForEvent(tx, {
       branchId: auth.branchId,
       actorId: auth.member.id,
       trigger: "sent",
       items: deltas.map((d) => ({ line: d.line, qty: d.deltaQty, roundNo: nextRoundNo })),
     });
+    auto86MenuItemIds = deductRes.auto86MenuItemIds;
 
     if (order.status === "parked") {
       tx.update(orders).set({ status: "open", updatedAt: now }).where(eq(orders.id, orderId)).run();
@@ -1030,12 +1171,273 @@ export function sendOrderRoundTx(
     });
   }
 
-  persistRecalculatedTotals(tx, order, settingsRow);
+  const refreshed = persistRecalculatedTotals(tx, order, settingsRow);
   return {
     order: loadOrderDto(tx, orderId),
-    tickets: tickets.map(toTicketDto),
+    tickets: tickets.map((t) => toTicketDto(t, refreshed.total)),
     printWarnings: [],
+    auto86MenuItemIds,
   };
+}
+
+export function updateOpenOrder(
+  db: PosDb,
+  opts: { auth: AuthContext; orderId: string; input: UpdateOrderInput },
+): {
+  order: OrderDto;
+  ticketsUpdated: Array<{ id: string; station: KdsStation }>;
+  affectedTableIds: string[];
+} {
+  return db.transaction((tx) => {
+    const { auth, orderId, input } = opts;
+    const order = tx
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.branchId, auth.branchId)))
+      .get();
+    if (!order) {
+      throw new ApiError(404, "ORDER_NOT_FOUND", `Order "${orderId}" not found`);
+    }
+    if (order.status !== "open" && order.status !== "parked") {
+      throw new ApiError(409, "ORDER_NOT_OPEN", `Order #${order.billNo} is already ${order.status}`);
+    }
+
+    const settingsRow = getSettingsRow(tx, auth.branchId);
+    const now = Date.now();
+    const nextServiceType = input.serviceType ?? order.serviceType;
+    const nextPayWhen = input.payWhen ?? order.payWhen;
+    const nextGuests = input.guests ?? order.guests;
+
+    let nextCustomerId = order.customerId;
+    let nextCustomerName = input.customerName ?? order.customerName;
+    let nextDeliveryPhone = input.deliveryPhone ?? order.deliveryPhone;
+    let nextDeliveryAddress = input.deliveryAddress ?? order.deliveryAddress;
+
+    if (input.customerId !== undefined) {
+      if (input.customerId === null) {
+        nextCustomerId = null;
+      } else {
+        const customer = tx
+          .select()
+          .from(customers)
+          .where(and(eq(customers.id, input.customerId), eq(customers.homeBranchId, auth.branchId)))
+          .get();
+        if (!customer) {
+          throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${input.customerId}" not found`);
+        }
+        nextCustomerId = customer.id;
+        if (input.customerName === undefined) nextCustomerName = customer.name;
+        if (input.deliveryPhone === undefined) nextDeliveryPhone = customer.phone;
+        if (input.deliveryAddress === undefined) {
+          nextDeliveryAddress = customer.address || customer.area;
+        }
+      }
+    }
+
+    const affectedTableIds = new Set<string>();
+    let nextTableId = order.tableId;
+    let nextTableNo = order.tableNo;
+
+    if (nextServiceType !== "dine-in") {
+      if (order.tableId) {
+        affectedTableIds.add(order.tableId);
+        tx.update(diningTables)
+          .set({
+            status: "available",
+            activeOrderId: null,
+            guests: null,
+            seatedAt: null,
+            assignedServerId: null,
+            updatedAt: now,
+          })
+          .where(and(eq(diningTables.id, order.tableId), eq(diningTables.activeOrderId, orderId)))
+          .run();
+      }
+      nextTableId = null;
+      nextTableNo = null;
+    } else if (input.tableId !== undefined || input.tableNo !== undefined) {
+      const ref = input.tableId !== undefined ? input.tableId : input.tableNo;
+      if (!ref) {
+        if (order.tableId) {
+          affectedTableIds.add(order.tableId);
+          tx.update(diningTables)
+            .set({
+              status: "available",
+              activeOrderId: null,
+              guests: null,
+              seatedAt: null,
+              assignedServerId: null,
+              updatedAt: now,
+            })
+            .where(and(eq(diningTables.id, order.tableId), eq(diningTables.activeOrderId, orderId)))
+            .run();
+        }
+        nextTableId = null;
+        nextTableNo = null;
+      } else {
+        const targetTable = findBranchTable(tx, auth.branchId, ref);
+        if (!targetTable) {
+          throw new ApiError(404, "TABLE_NOT_FOUND", `Table "${ref}" not found`);
+        }
+        if (targetTable.activeOrderId && targetTable.activeOrderId !== orderId) {
+          throw new ApiError(
+            409,
+            "TABLE_ALREADY_OCCUPIED",
+            `Table ${targetTable.tableNo} already has an active open order`,
+            { activeOrderId: targetTable.activeOrderId },
+          );
+        }
+        if (order.tableId && order.tableId !== targetTable.id) {
+          affectedTableIds.add(order.tableId);
+          tx.update(diningTables)
+            .set({
+              status: "available",
+              activeOrderId: null,
+              guests: null,
+              seatedAt: null,
+              assignedServerId: null,
+              updatedAt: now,
+            })
+            .where(and(eq(diningTables.id, order.tableId), eq(diningTables.activeOrderId, orderId)))
+            .run();
+        }
+        nextTableId = targetTable.id;
+        nextTableNo = targetTable.tableNo;
+        affectedTableIds.add(targetTable.id);
+        tx.update(diningTables)
+          .set({
+            status: "occupied",
+            activeOrderId: orderId,
+            guests: nextGuests,
+            seatedAt: targetTable.seatedAt ?? now,
+            assignedServerId: targetTable.assignedServerId ?? auth.member.id,
+            updatedAt: now,
+          })
+          .where(eq(diningTables.id, targetTable.id))
+          .run();
+      }
+    } else if (nextTableId && input.guests !== undefined && input.guests !== order.guests) {
+      affectedTableIds.add(nextTableId);
+      tx.update(diningTables)
+        .set({ guests: nextGuests, updatedAt: now })
+        .where(eq(diningTables.id, nextTableId))
+        .run();
+    }
+
+    if (input.lineNotes && input.lineNotes.length > 0) {
+      for (const ln of input.lineNotes) {
+        const line = tx
+          .select({ id: orderLines.id })
+          .from(orderLines)
+          .where(and(eq(orderLines.id, ln.lineId), eq(orderLines.orderId, orderId)))
+          .get();
+        if (!line) {
+          throw new ApiError(404, "LINE_NOT_FOUND", `Order line "${ln.lineId}" not found`);
+        }
+        tx.update(orderLines).set({ note: ln.note }).where(eq(orderLines.id, line.id)).run();
+      }
+    }
+
+    let nextDeliveryZoneId =
+      nextServiceType === "delivery"
+        ? input.deliveryZoneId !== undefined
+          ? input.deliveryZoneId
+          : order.deliveryZoneId
+        : null;
+
+    if (nextServiceType === "delivery" && nextDeliveryZoneId) {
+      const currentLines = tx
+        .select({ unitPrice: orderLines.unitPrice, qty: orderLines.qty })
+        .from(orderLines)
+        .where(eq(orderLines.orderId, orderId))
+        .all();
+      const prelimSubtotal = currentLines.reduce((acc, l) => acc + l.unitPrice * l.qty, 0);
+      const prelimDiscount = Math.round((prelimSubtotal * order.discountPct) / 100);
+      const afterDiscount = Math.max(0, prelimSubtotal - prelimDiscount);
+      const zoneInfo = resolveDeliveryFeeForZone(
+        tx,
+        auth.branchId,
+        nextDeliveryZoneId,
+        afterDiscount,
+      );
+      if (!zoneInfo) {
+        if (input.deliveryZoneId !== undefined) {
+          throw new ApiError(
+            404,
+            "ZONE_NOT_FOUND",
+            `Delivery zone "${nextDeliveryZoneId}" not found or inactive`,
+          );
+        }
+        nextDeliveryZoneId = null;
+      } else if (
+        input.deliveryZoneId !== undefined &&
+        zoneInfo.minOrder > 0 &&
+        prelimSubtotal > 0 &&
+        afterDiscount < zoneInfo.minOrder
+      ) {
+        throw new ApiError(
+          400,
+          "DELIVERY_MIN_ORDER",
+          `Minimum order for ${zoneInfo.zoneName} is Rs ${zoneInfo.minOrder}`,
+          { minOrder: zoneInfo.minOrder, subtotal: afterDiscount, zoneName: zoneInfo.zoneName },
+        );
+      }
+    }
+
+    const isDeliveryType = nextServiceType === "delivery" || nextServiceType === "foodpanda";
+    const nextDispatchStatus = isDeliveryType ? (order.dispatchStatus ?? "pending") : null;
+
+    tx.update(orders)
+      .set({
+        serviceType: nextServiceType,
+        payWhen: nextPayWhen,
+        tableId: nextTableId,
+        tableNo: nextTableNo,
+        guests: nextGuests,
+        customerId: nextCustomerId,
+        customerName: nextCustomerName,
+        deliveryPhone: nextDeliveryPhone,
+        deliveryAddress: nextDeliveryAddress,
+        deliveryZoneId: nextDeliveryZoneId,
+        dispatchStatus: nextDispatchStatus,
+        updatedAt: now,
+      })
+      .where(eq(orders.id, orderId))
+      .run();
+
+    const updatedRow = tx.select().from(orders).where(eq(orders.id, orderId)).get()!;
+    persistRecalculatedTotals(tx, updatedRow, settingsRow);
+
+    const nextSourceLabel = sourceLabelForOrder(updatedRow);
+    const linkedTickets = tx
+      .select({ id: kitchenTickets.id, station: kitchenTickets.station })
+      .from(kitchenTickets)
+      .where(eq(kitchenTickets.orderId, orderId))
+      .all();
+
+    if (linkedTickets.length > 0) {
+      tx.update(kitchenTickets)
+        .set({ sourceLabel: nextSourceLabel, serviceType: nextServiceType })
+        .where(eq(kitchenTickets.orderId, orderId))
+        .run();
+    }
+
+    writeAuditLog(tx, {
+      branchId: auth.branchId,
+      actorId: auth.member.id,
+      kind: "order_updated",
+      entityType: "order",
+      entityId: orderId,
+      summary: `Updated order #${order.billNo} (${nextSourceLabel})`,
+      meta: { changedFields: Object.keys(input), deliveryZoneId: nextDeliveryZoneId },
+    });
+
+    return {
+      order: loadOrderDto(tx, orderId),
+      ticketsUpdated: linkedTickets,
+      affectedTableIds: [...affectedTableIds],
+    };
+  });
 }
 
 export function applyOrderDiscount(
@@ -1206,10 +1608,10 @@ export function updateOrderLineQty(
       tx.update(orderLines).set({ qty: input.qty }).where(eq(orderLines.id, line.id)).run();
     }
 
-    persistRecalculatedTotals(tx, order, settingsRow);
+    const refreshed = persistRecalculatedTotals(tx, order, settingsRow);
     return {
       order: loadOrderDto(tx, orderId),
-      voidTickets: voidTickets.map(toTicketDto),
+      voidTickets: voidTickets.map((t) => toTicketDto(t, refreshed.total)),
     };
   });
 }
@@ -1356,7 +1758,7 @@ export function cancelWholeOrder(
 
     return {
       order: loadOrderDto(tx, orderId),
-      voidTickets: voidTickets.map(toTicketDto),
+      voidTickets: voidTickets.map((t) => toTicketDto(t, order.total)),
     };
   });
 }
@@ -1531,7 +1933,12 @@ export function payAndCloseOrderTx(
     input: PayOrderInput;
     approvalToken: string | null;
   },
-): { order: OrderDto; payments: OrderPaymentDto[]; printWarnings: string[] } {
+): {
+  order: OrderDto;
+  payments: OrderPaymentDto[];
+  printWarnings: string[];
+  auto86MenuItemIds: string[];
+} {
   const { auth, orderId, input } = opts;
 
   const order = tx
@@ -1603,23 +2010,87 @@ export function payAndCloseOrderTx(
       ? payKindForMethod(splitLegs[0]!.method)
       : "cash"
     : payKindForMethod(input.method!);
+  const prelimRawDiscount = Math.round((activeSubtotal * discountPct) / 100);
+  const prelimDiscount =
+    maxDiscount != null ? Math.min(prelimRawDiscount, Math.max(0, maxDiscount)) : prelimRawDiscount;
+  const afterDiscount = Math.max(0, activeSubtotal - prelimDiscount);
+  const zoneInfo =
+    order.serviceType === "delivery" && order.deliveryZoneId
+      ? resolveDeliveryFeeForZone(tx, auth.branchId, order.deliveryZoneId, afterDiscount)
+      : null;
   const totals = computeServerOrderTotals(
     lines,
     order.serviceType,
     discountPct,
     settingsRow,
     payKind,
-    { maxDiscount },
+    { maxDiscount, zoneFee: zoneInfo ? zoneInfo.fee : null },
   );
 
   const now = Date.now();
   const insertedPayments: OrderPaymentRow[] = [];
-  let voucherUsed = 0;
 
-  // 4. Optional gift voucher redemption (recorded as separate `GiftVoucher` payment row)
-  if (input.voucherCode) {
+  // 4. Resolve linked customer on ALL payment methods + apply loyalty earn/redeem
+  let resolvedCustomerId = input.customerId ?? order.customerId;
+  let resolvedCustomerName = order.customerName;
+  let linkedCustomer: typeof customers.$inferSelect | undefined;
+  if (resolvedCustomerId) {
+    linkedCustomer = tx
+      .select()
+      .from(customers)
+      .where(and(eq(customers.id, resolvedCustomerId), eq(customers.homeBranchId, auth.branchId)))
+      .get();
+    if (!linkedCustomer) {
+      throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${resolvedCustomerId}" not found`);
+    }
+    resolvedCustomerId = linkedCustomer.id;
+    if (!resolvedCustomerName) resolvedCustomerName = linkedCustomer.name;
+  }
+
+  const requestedRedeemPoints = input.redeemPoints ?? 0;
+  if (requestedRedeemPoints > 0 && !linkedCustomer) {
+    throw new ApiError(
+      400,
+      "CUSTOMER_REQUIRED",
+      "Attach a customer before redeeming loyalty points",
+    );
+  }
+
+  let loyaltyPointsRedeemed = 0;
+  let loyaltyDiscountAmount = 0;
+  let loyaltyPointsEarned = 0;
+  if (linkedCustomer) {
+    const loyaltyRes = applyLoyaltyForPaidOrderTx(tx, {
+      auth,
+      customerId: linkedCustomer.id,
+      orderId,
+      subtotal: activeSubtotal,
+      redeemPoints: requestedRedeemPoints,
+    });
+    loyaltyPointsRedeemed = loyaltyRes.pointsRedeemed;
+    loyaltyDiscountAmount = Math.min(loyaltyRes.discountAmount, totals.total);
+    loyaltyPointsEarned = loyaltyRes.pointsEarned;
+  }
+
+  // 5. Apply unapplied reservation deposit credit (if any) and mark deposit applied
+  const depositCredit = getReservationDepositCreditForOrder(tx, auth.branchId, orderId);
+  const remainingAfterLoyalty = Math.max(0, totals.total - loyaltyDiscountAmount);
+  const depositCreditAmount = depositCredit
+    ? Math.min(depositCredit.amount, remainingAfterLoyalty)
+    : 0;
+  if (depositCredit && depositCreditAmount > 0) {
+    tx.update(reservations)
+      .set({ depositAppliedOrderId: orderId, updatedAt: now })
+      .where(eq(reservations.id, depositCredit.reservationId))
+      .run();
+  }
+
+  // 6. Optional gift voucher redemption (recorded as separate `GiftVoucher` payment row)
+  let voucherUsed = 0;
+  const remainingAfterDeposit = Math.max(0, remainingAfterLoyalty - depositCreditAmount);
+  if (input.voucherCode && remainingAfterDeposit > 0) {
     const voucher = resolveValidVoucher(tx, auth.branchId, input.voucherCode);
-    voucherUsed = Math.min(voucher.remainingValue, totals.total);
+    voucherUsed = Math.min(voucher.remainingValue, remainingAfterDeposit);
     if (voucherUsed > 0) {
       tx.update(giftVouchers)
         .set({ remainingValue: voucher.remainingValue - voucherUsed })
@@ -1647,12 +2118,9 @@ export function payAndCloseOrderTx(
     }
   }
 
-  // 5. Residual payment (`due = total - voucherUsed + tipAmount`)
+  // 7. Residual payment (`due = total - loyaltyDiscount - depositCredit - voucherUsed + tipAmount`)
   const tipAmount = input.tipAmount ?? 0;
-  const due = Math.max(0, totals.total - voucherUsed) + tipAmount;
-
-  let resolvedCustomerId = order.customerId;
-  let resolvedCustomerName = order.customerName;
+  const due = Math.max(0, remainingAfterDeposit - voucherUsed) + tipAmount;
 
   if (due > 0) {
     if (splitLegs) {
@@ -1666,49 +2134,36 @@ export function payAndCloseOrderTx(
         );
       }
 
-      let pendingAccountCharge = 0;
       const accountLegs = splitLegs.filter((l) => l.method === "Account");
-      let accountCustomer: typeof customers.$inferSelect | undefined;
       if (accountLegs.length > 0) {
-        const targetCustomerId = input.customerId ?? order.customerId;
-        if (!targetCustomerId) {
+        if (!linkedCustomer) {
           throw new ApiError(
             400,
             "CUSTOMER_REQUIRED",
             "Select a credit customer before settling an order on account",
           );
         }
-        accountCustomer = tx
-          .select()
-          .from(customers)
-          .where(and(eq(customers.id, targetCustomerId), eq(customers.homeBranchId, auth.branchId)))
-          .get();
-        if (!accountCustomer) {
-          throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${targetCustomerId}" not found`);
-        }
-        pendingAccountCharge = accountLegs.reduce((acc, l) => acc + l.amount, 0);
+        const pendingAccountCharge = accountLegs.reduce((acc, l) => acc + l.amount, 0);
         if (
-          accountCustomer.creditLimit <= 0 ||
-          accountCustomer.creditBalance + pendingAccountCharge > accountCustomer.creditLimit
+          linkedCustomer.creditLimit <= 0 ||
+          linkedCustomer.creditBalance + pendingAccountCharge > linkedCustomer.creditLimit
         ) {
           throw new ApiError(
             409,
             "CREDIT_LIMIT_EXCEEDED",
-            `${accountCustomer.name} exceeds credit limit (balance Rs ${accountCustomer.creditBalance} + due Rs ${pendingAccountCharge} > limit Rs ${accountCustomer.creditLimit})`,
+            `${linkedCustomer.name} exceeds credit limit (balance Rs ${linkedCustomer.creditBalance} + due Rs ${pendingAccountCharge} > limit Rs ${linkedCustomer.creditLimit})`,
             {
-              customerId: accountCustomer.id,
-              creditBalance: accountCustomer.creditBalance,
-              creditLimit: accountCustomer.creditLimit,
+              customerId: linkedCustomer.id,
+              creditBalance: linkedCustomer.creditBalance,
+              creditLimit: linkedCustomer.creditLimit,
               due: pendingAccountCharge,
             },
           );
         }
         tx.update(customers)
-          .set({ creditBalance: accountCustomer.creditBalance + pendingAccountCharge, updatedAt: now })
-          .where(eq(customers.id, accountCustomer.id))
+          .set({ creditBalance: linkedCustomer.creditBalance + pendingAccountCharge, updatedAt: now })
+          .where(eq(customers.id, linkedCustomer.id))
           .run();
-        resolvedCustomerId = accountCustomer.id;
-        if (!resolvedCustomerName) resolvedCustomerName = accountCustomer.name;
       }
 
       for (const leg of splitLegs) {
@@ -1750,43 +2205,34 @@ export function payAndCloseOrderTx(
       }
 
       if (input.method === "Account") {
-        const targetCustomerId = input.customerId ?? order.customerId;
-        if (!targetCustomerId) {
+        if (!linkedCustomer) {
           throw new ApiError(
             400,
             "CUSTOMER_REQUIRED",
             "Select a credit customer before settling an order on account",
           );
         }
-        const customer = tx
-          .select()
-          .from(customers)
-          .where(and(eq(customers.id, targetCustomerId), eq(customers.homeBranchId, auth.branchId)))
-          .get();
-        if (!customer) {
-          throw new ApiError(404, "CUSTOMER_NOT_FOUND", `Customer "${targetCustomerId}" not found`);
-        }
-        if (customer.creditLimit <= 0 || customer.creditBalance + due > customer.creditLimit) {
+        if (
+          linkedCustomer.creditLimit <= 0 ||
+          linkedCustomer.creditBalance + due > linkedCustomer.creditLimit
+        ) {
           throw new ApiError(
             409,
             "CREDIT_LIMIT_EXCEEDED",
-            `${customer.name} exceeds credit limit (balance Rs ${customer.creditBalance} + due Rs ${due} > limit Rs ${customer.creditLimit})`,
+            `${linkedCustomer.name} exceeds credit limit (balance Rs ${linkedCustomer.creditBalance} + due Rs ${due} > limit Rs ${linkedCustomer.creditLimit})`,
             {
-              customerId: customer.id,
-              creditBalance: customer.creditBalance,
-              creditLimit: customer.creditLimit,
+              customerId: linkedCustomer.id,
+              creditBalance: linkedCustomer.creditBalance,
+              creditLimit: linkedCustomer.creditLimit,
               due,
             },
           );
         }
 
         tx.update(customers)
-          .set({ creditBalance: customer.creditBalance + due, updatedAt: now })
-          .where(eq(customers.id, customer.id))
+          .set({ creditBalance: linkedCustomer.creditBalance + due, updatedAt: now })
+          .where(eq(customers.id, linkedCustomer.id))
           .run();
-
-        resolvedCustomerId = customer.id;
-        if (!resolvedCustomerName) resolvedCustomerName = customer.name;
       }
 
       const payId = newId();
@@ -1808,7 +2254,7 @@ export function payAndCloseOrderTx(
     }
   }
 
-  // 6. Freeze financials & close order
+  // 8. Freeze financials & close order (paid at till resets `codExpected = 0`)
   const prepaid = order.payWhen === "before" ? 1 : 0;
   tx.update(orders)
     .set({
@@ -1829,6 +2275,11 @@ export function payAndCloseOrderTx(
       roundOff: totals.roundOff,
       total: totals.total,
       tipAmount,
+      loyaltyPointsRedeemed,
+      loyaltyDiscountAmount,
+      loyaltyPointsEarned,
+      depositCreditAmount,
+      codExpected: 0,
       prepaid,
       closedAt: now,
       updatedAt: now,
@@ -1874,7 +2325,7 @@ export function payAndCloseOrderTx(
   }
 
   // Contract #7: atomic recipe stock deduction when settings.deduct_on === "paid"
-  deductStockForEvent(tx, {
+  const deductRes = deductStockForEvent(tx, {
     branchId: auth.branchId,
     actorId: auth.member.id,
     trigger: "paid",
@@ -1891,7 +2342,7 @@ export function payAndCloseOrderTx(
     entityType: "order",
     entityId: orderId,
     amount: totals.total + tipAmount,
-    summary: `Settled order #${order.billNo} (${insertedPayments.map((p) => `${p.method} Rs ${p.amount}`).join(" + ")})`,
+    summary: `Settled order #${order.billNo} (${insertedPayments.map((p) => `${p.method} Rs ${p.amount}`).join(" + ") || "Fully credited"})`,
     meta: {
       billNo: order.billNo,
       shiftId: shift.id,
@@ -1899,6 +2350,11 @@ export function payAndCloseOrderTx(
       taxAmount: totals.taxAmount,
       promoCode,
       voucherUsed,
+      loyaltyPointsRedeemed,
+      loyaltyDiscountAmount,
+      loyaltyPointsEarned,
+      depositCreditAmount,
+      reservationId: depositCredit?.reservationId ?? null,
       tipAmount,
       payments: insertedPayments.map((p) => ({
         id: p.id,
@@ -1912,5 +2368,6 @@ export function payAndCloseOrderTx(
     order: loadOrderDto(tx, orderId),
     payments: insertedPayments.map(toOrderPaymentDto),
     printWarnings: [],
+    auto86MenuItemIds: deductRes.auto86MenuItemIds,
   };
 }

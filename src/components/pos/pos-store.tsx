@@ -34,9 +34,19 @@ export interface CartLine {
 }
 
 export interface Customer {
+  id?: string;
   name: string;
   phone: string;
   address: string;
+  loyaltyPoints?: number;
+}
+
+export interface DeliveryZoneSelection {
+  id: string;
+  name: string;
+  fee: number;
+  minOrder: number;
+  freeAbove: number | null;
 }
 
 /** when the guest pays: before the food is made, or after they have eaten */
@@ -48,7 +58,9 @@ export interface Order {
   /** True while an offline create/send-round for this order is queued in IndexedDB */
   pendingSync?: boolean;
   /** Locally edited metadata fields not yet confirmed by the server */
-  localEdits?: Partial<Record<"type" | "table" | "guests" | "customer" | "discountPct" | "payWhen", true>>;
+  localEdits?: Partial<
+    Record<"type" | "table" | "guests" | "customer" | "deliveryZoneId" | "discountPct" | "payWhen", true>
+  >;
   /** Stable client-generated order ID used when creating the order on the server so pre-create approval tokens match `entityId`. */
   draftId?: string;
   /** Last `discountPct` confirmed persisted on the server (`orders.discountPct` in SQLite). */
@@ -62,6 +74,8 @@ export interface Order {
   table: string | null;
   guests: number;
   customer: Customer;
+  deliveryZoneId?: string | null;
+  deliveryZone?: DeliveryZoneSelection | null;
   lines: CartLine[];
   discountPct: number;
   /** how many kitchen tickets (KOTs) this order has produced */
@@ -89,6 +103,8 @@ export type PosAction =
   | { type: "table"; value: string | null }
   | { type: "guests"; value: number }
   | { type: "customer"; value: Partial<Customer> }
+  | { type: "deliveryZone"; value: DeliveryZoneSelection | null }
+  | { type: "restoreDraft"; order: Order }
   | { type: "discount"; value: number; serverDiscountPct?: number; approval?: { pct: number; token: string; expiresAt: number } }
   | { type: "payWhen"; value: PayWhen }
   | { type: "markSent" }
@@ -145,10 +161,12 @@ interface ServerOpenOrderDto {
   serviceType: "dine-in" | "takeaway" | "delivery" | "foodpanda";
   payWhen: PayWhen;
   tableNo: string | null;
+  customerId?: string | null;
   customerName: string;
   guests: number;
   deliveryPhone: string;
   deliveryAddress: string;
+  deliveryZoneId?: string | null;
   discountPct: number;
   openedAt: number;
   lines: ServerOpenOrderLineDto[];
@@ -197,10 +215,12 @@ function serverOrderToHeld(o: ServerOpenOrderDto, menu: MenuItem[]): HeldOrder {
     table: o.tableNo,
     guests: o.guests || 2,
     customer: {
+      id: o.customerId ?? undefined,
       name: o.customerName ?? "",
       phone: o.deliveryPhone ?? "",
       address: o.deliveryAddress ?? "",
     },
+    deliveryZoneId: o.deliveryZoneId ?? null,
     lines,
     discountPct: o.discountPct,
     serverDiscountPct: o.discountPct,
@@ -283,11 +303,20 @@ function mergeWithLocalEdits(local: Order, fresh: HeldOrder): Order {
   }
   if (edits.customer) {
     const sameCustomer =
+      fresh.customer.id === local.customer.id &&
       fresh.customer.name === local.customer.name &&
       fresh.customer.phone === local.customer.phone &&
       fresh.customer.address === local.customer.address;
     if (sameCustomer) delete edits.customer;
     else merged.customer = local.customer;
+  }
+  if (edits.deliveryZoneId) {
+    if ((fresh.deliveryZoneId ?? null) === (local.deliveryZoneId ?? null)) {
+      delete edits.deliveryZoneId;
+    } else {
+      merged.deliveryZoneId = local.deliveryZoneId ?? null;
+      merged.deliveryZone = local.deliveryZone ?? null;
+    }
   }
   if (edits.payWhen) {
     if (fresh.payWhen === local.payWhen) delete edits.payWhen;
@@ -366,6 +395,25 @@ export function posReducer(state: PosState, a: PosAction): PosState {
         customer: { ...o.customer, ...a.value },
         localEdits: withLocalEdits(o, "customer"),
       });
+    case "deliveryZone":
+      return setOrder({
+        ...o,
+        deliveryZoneId: a.value?.id ?? null,
+        deliveryZone: a.value ?? null,
+        localEdits: withLocalEdits(o, "deliveryZoneId"),
+      });
+    case "restoreDraft":
+      if (o.lines.length || o.serverId) return state;
+      return {
+        ...state,
+        order: {
+          ...emptyOrder(a.order.number || nextNo(state)),
+          ...a.order,
+          serverId: undefined,
+          pendingSync: false,
+        },
+        nextNumber: Math.max(state.nextNumber, (a.order.number || 0) + 1),
+      };
     case "discount":
       return setOrder({
         ...o,
@@ -563,8 +611,22 @@ export interface Totals extends Priced {
 
 /** The order's bill, with every rate and rule from Settings (see lib/pricing). */
 export function computeTotals(order: Order, opts: { s?: Settings; pay?: PayKind } = {}): Totals {
+  const baseSettings = opts.s ?? getSettings();
+  const effectiveSettings =
+    order.type === "delivery" && order.deliveryZone
+      ? {
+          ...baseSettings,
+          deliveryFee: order.deliveryZone.fee,
+          freeAbove: order.deliveryZone.freeAbove ?? 0,
+        }
+      : baseSettings;
   return {
-    ...priceOrder(order.lines.map((l) => ({ unit: l.unitPrice, qty: l.qty })), order.type, order.discountPct, opts),
+    ...priceOrder(
+      order.lines.map((l) => ({ unit: l.unitPrice, qty: l.qty })),
+      order.type,
+      order.discountPct,
+      { ...opts, s: effectiveSettings },
+    ),
     unsent: order.lines.reduce((a, l) => a + (l.qty - l.sentQty), 0),
   };
 }
@@ -587,6 +649,64 @@ export function PosProvider({ children }: { children: ReactNode }) {
   const settings = useSettings();
   const syncMapRef = useRef<Map<number, Promise<string | null>>>(new Map());
   const outboxOrderIdsRef = useRef<string[]>([]);
+  const restoredBranchRef = useRef<string | null>(null);
+  const draftBranchId = session && !session.locked ? session.branchId : null;
+  const orderRef = useRef(state.order);
+  useEffect(() => {
+    orderRef.current = state.order;
+  }, [state.order]);
+
+  // Restore unsent local cart draft on mount / unlock (per branch)
+  useEffect(() => {
+    if (!draftBranchId || typeof window === "undefined") return;
+    if (restoredBranchRef.current === draftBranchId) return;
+    restoredBranchRef.current = draftBranchId;
+    try {
+      const raw = window.localStorage.getItem(`pos-draft:${draftBranchId}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<Order>;
+      if (
+        parsed &&
+        !parsed.serverId &&
+        Array.isArray(parsed.lines) &&
+        (parsed.lines.length > 0 ||
+          parsed.customer?.id ||
+          parsed.customer?.name?.trim() ||
+          parsed.table ||
+          parsed.deliveryZoneId)
+      ) {
+        if (!orderRef.current.lines.length && !orderRef.current.serverId) {
+          dispatch({ type: "restoreDraft", order: parsed as Order });
+        }
+      }
+    } catch {
+      try {
+        window.localStorage.removeItem(`pos-draft:${draftBranchId}`);
+      } catch {}
+    }
+  }, [draftBranchId]);
+
+  // Persist unsent local cart draft or clear it when empty / sent / paid
+  useEffect(() => {
+    if (!draftBranchId || typeof window === "undefined") return;
+    if (restoredBranchRef.current !== draftBranchId) return;
+    const key = `pos-draft:${draftBranchId}`;
+    const o = state.order;
+    const hasDraftContent =
+      !o.serverId &&
+      (o.lines.length > 0 ||
+        Boolean(o.customer.id) ||
+        Boolean(o.customer.name.trim()) ||
+        Boolean(o.table) ||
+        Boolean(o.deliveryZoneId));
+    try {
+      if (hasDraftContent) {
+        window.localStorage.setItem(key, JSON.stringify(o));
+      } else {
+        window.localStorage.removeItem(key);
+      }
+    } catch {}
+  }, [draftBranchId, state.order]);
 
   useEffect(() => {
     let active = true;

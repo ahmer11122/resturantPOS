@@ -34,10 +34,37 @@ export const createOrderSchema = z.object({
   guests: z.number().int().min(1).max(60).optional().default(1),
   deliveryPhone: z.string().trim().max(40).optional().default(""),
   deliveryAddress: z.string().trim().max(300).optional().default(""),
+  deliveryZoneId: z.string().trim().min(1).max(64).optional(),
   park: z.boolean().optional().default(false),
   sendNow: z.boolean().optional().default(false),
   lines: z.array(orderLineInputSchema).min(1),
 });
+
+export const updateOrderSchema = z
+  .object({
+    serviceType: serviceTypeSchema.optional(),
+    payWhen: payWhenSchema.optional(),
+    tableId: z.string().trim().min(1).max(64).nullable().optional(),
+    tableNo: z.string().trim().min(1).max(20).nullable().optional(),
+    guests: z.number().int().min(1).max(60).optional(),
+    customerId: z.string().trim().min(1).max(64).nullable().optional(),
+    customerName: z.string().trim().max(120).optional(),
+    deliveryPhone: z.string().trim().max(40).optional(),
+    deliveryAddress: z.string().trim().max(300).optional(),
+    deliveryZoneId: z.string().trim().min(1).max(64).nullable().optional(),
+    lineNotes: z
+      .array(
+        z.object({
+          lineId: z.string().trim().min(1).max(64),
+          note: z.string().trim().max(240),
+        }),
+      )
+      .max(200)
+      .optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, {
+    message: "Provide at least one field to update",
+  });
 
 export const sendRoundSchema = z.object({
   lines: z.array(orderLineInputSchema).optional().default([]),
@@ -72,6 +99,7 @@ export const parkOrderSchema = z.object({
 
 export type OrderLineInput = z.infer<typeof orderLineInputSchema>;
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
+export type UpdateOrderInput = z.infer<typeof updateOrderSchema>;
 export type SendRoundInput = z.infer<typeof sendRoundSchema>;
 export type OrderDiscountInput = z.infer<typeof orderDiscountSchema>;
 export type UpdateOrderLineInput = z.infer<typeof updateOrderLineSchema>;

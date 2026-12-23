@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Bike,
@@ -41,12 +41,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { usePos, computeTotals, payWhenOf, type OrderType } from "@/components/pos/pos-store";
 import { orderLabel, useOrderActions, validateOrder } from "@/components/pos/use-order-actions";
+import { CustomerPicker, type CustomerPickerItem } from "@/components/customers/customer-picker";
 import { PaymentModal } from "./payment-modal";
 import { useTables } from "@/components/tables/tables-store";
 import { useMenu } from "@/components/menu/menu-store";
 import { KIND_OF, orderCode, useSettings } from "@/lib/use-settings";
 import { approveIf, askManagerToken } from "@/components/manager-approval";
-import { apiPatch, ApiClientError } from "@/lib/api-client";
+import { apiGet, apiPatch, ApiClientError } from "@/lib/api-client";
 import { useSession } from "@/lib/session";
 import { rs2 } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -69,12 +70,12 @@ const TYPES: { id: OrderType; label: string; icon: typeof Bike }[] = [
 const STATUS_DOT = { available: "bg-green-500", occupied: "bg-[#f26b2a]", billing: "bg-amber-500", reserved: "bg-sky-500", cleaning: "bg-stone-400" } as const;
 
 const field = cn(
-  "h-9 w-full rounded-lg border bg-white px-3 text-[13px] outline-none transition-shadow placeholder:text-[#a89c92] focus:border-[#e8590c]/50 focus:ring-3 focus:ring-[#e8590c]/10 dark:bg-white/[0.03]",
+  "h-11 w-full rounded-lg border bg-white px-3 text-[13px] outline-none transition-[border-color,box-shadow] duration-150 ease-[var(--ease-out)] placeholder:text-[#a89c92] focus:border-[#e8590c]/50 focus:ring-3 focus:ring-[#e8590c]/10 dark:bg-white/[0.03]",
   INK,
   LINE,
 );
 
-const iconBtn = cn("grid size-8 place-items-center rounded-lg border transition-colors hover:bg-[#f6f2ee] hover:text-foreground dark:hover:bg-white/5", LINE, SOFT);
+const iconBtn = cn("grid size-9 place-items-center rounded-lg border transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f6f2ee] hover:text-foreground active:scale-[0.97] dark:hover:bg-white/5", LINE, SOFT);
 
 function Step({ onClick, disabled, label, children }: { onClick: () => void; disabled?: boolean; label: string; children: React.ReactNode }) {
   return (
@@ -83,7 +84,7 @@ function Step({ onClick, disabled, label, children }: { onClick: () => void; dis
       onClick={onClick}
       disabled={disabled}
       aria-label={label}
-      className={cn("grid size-7 place-items-center rounded-md border bg-white transition-colors hover:border-[#d9cfc6] hover:text-foreground disabled:opacity-35 dark:bg-transparent dark:hover:border-white/25", LINE, SOFT)}
+      className={cn("grid size-8 place-items-center rounded-md border bg-white transition-[color,border-color,transform] duration-150 ease-[var(--ease-out)] hover:border-[#d9cfc6] hover:text-foreground active:scale-[0.95] disabled:opacity-35 dark:bg-transparent dark:hover:border-white/25", LINE, SOFT)}
     >
       {children}
     </button>
@@ -105,14 +106,143 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
     btn.animate([{ boxShadow: "0 0 0 0 rgba(232,89,12,0.45)" }, { boxShadow: "0 0 0 8px rgba(232,89,12,0)" }], { duration: 900, iterations: 2, easing: "ease-out" });
   }, [flash]);
   const { state, dispatch, totals, awaitSync } = usePos();
-  const { sendToKitchen, sendAndKeepOpen, hold, cancelSent } = useOrderActions();
+  const { sendToKitchen, sendAndKeepOpen, hold, resumeOrder, cancelSent } = useOrderActions();
   const { tables, areas } = useTables();
   const { items: menu } = useMenu();
   const s = useSettings();
   const session = useSession();
   const queryClient = useQueryClient();
   const order = state.order;
+  const isAuthed = Boolean(session && !session.locked);
   const code = orderCode(order.number, s);
+  const metaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingMetaRef = useRef<Record<string, unknown>>({});
+
+  const zonesQuery = useQuery({
+    queryKey: ["delivery", "zones", "active"],
+    queryFn: ({ signal }) =>
+      apiGet<{
+        zones: Array<{
+          id: string;
+          name: string;
+          fee: number;
+          minOrder: number;
+          freeAbove: number | null;
+          etaMins: number;
+          active: boolean;
+        }>;
+      }>("/api/delivery/zones?active=1", { signal }),
+    enabled: isAuthed && order.type === "delivery",
+    staleTime: 30_000,
+  });
+  const activeZones = useMemo(() => zonesQuery.data?.zones ?? [], [zonesQuery.data]);
+
+  // Hydrate full deliveryZone pricing object when an open server order carries only `deliveryZoneId`
+  useEffect(() => {
+    if (order.type !== "delivery" || !order.deliveryZoneId) return;
+    if (order.deliveryZone && order.deliveryZone.id === order.deliveryZoneId) return;
+    const match = activeZones.find((z) => z.id === order.deliveryZoneId);
+    if (match) {
+      dispatch({
+        type: "deliveryZone",
+        value: {
+          id: match.id,
+          name: match.name,
+          fee: match.fee,
+          minOrder: match.minOrder,
+          freeAbove: match.freeAbove,
+        },
+      });
+    }
+  }, [order.type, order.deliveryZoneId, order.deliveryZone, activeZones, dispatch]);
+
+  useEffect(() => {
+    return () => {
+      if (metaTimerRef.current) clearTimeout(metaTimerRef.current);
+    };
+  }, []);
+
+  const syncOrderMeta = (
+    patch: Record<string, unknown>,
+    opts: { debounce?: boolean } = {},
+  ) => {
+    if (!isAuthed || !order.serverId || order.pendingSync) return;
+    const serverId = order.serverId;
+    const flush = (payload: Record<string, unknown>) => {
+      if (Object.keys(payload).length === 0) return;
+      void apiPatch(`/api/orders/${encodeURIComponent(serverId)}`, payload)
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+        })
+        .catch((err) => {
+          toast.error(err instanceof ApiClientError ? err.message : "Could not sync order update");
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        });
+    };
+    if (opts.debounce) {
+      pendingMetaRef.current = { ...pendingMetaRef.current, ...patch };
+      if (metaTimerRef.current) clearTimeout(metaTimerRef.current);
+      metaTimerRef.current = setTimeout(() => {
+        const merged = pendingMetaRef.current;
+        pendingMetaRef.current = {};
+        metaTimerRef.current = null;
+        flush(merged);
+      }, 450);
+    } else {
+      if (metaTimerRef.current) {
+        clearTimeout(metaTimerRef.current);
+        metaTimerRef.current = null;
+      }
+      const merged = { ...pendingMetaRef.current, ...patch };
+      pendingMetaRef.current = {};
+      flush(merged);
+    }
+  };
+
+  const selectedCustomer: CustomerPickerItem | null = order.customer.id
+    ? {
+        id: order.customer.id,
+        homeBranchId: session?.branchId ?? "",
+        name: order.customer.name,
+        phone: order.customer.phone,
+        area: order.customer.address,
+        address: order.customer.address,
+        creditLimit: 0,
+        creditBalance: 0,
+        availableCredit: 0,
+        loyaltyPoints: order.customer.loyaltyPoints ?? 0,
+      }
+    : null;
+
+  const handleCustomerPick = (c: CustomerPickerItem | null) => {
+    if (!c) {
+      dispatch({
+        type: "customer",
+        value: { id: undefined, name: "", phone: "", address: "", loyaltyPoints: undefined },
+      });
+      syncOrderMeta({ customerId: null, customerName: "", deliveryPhone: "", deliveryAddress: "" });
+      return;
+    }
+    const nextAddress = c.address?.trim() || c.area?.trim() || order.customer.address;
+    dispatch({
+      type: "customer",
+      value: {
+        id: c.id,
+        name: c.name,
+        phone: c.phone,
+        address: nextAddress,
+        loyaltyPoints: c.loyaltyPoints,
+      },
+    });
+    syncOrderMeta({
+      customerId: c.id,
+      customerName: c.name,
+      deliveryPhone: c.phone,
+      deliveryAddress: nextAddress,
+    });
+  };
   // Settings › Orders: only the order types that are switched on
   const types = TYPES.filter((t) => !s.orderTypes.length || s.orderTypes.includes(KIND_OF[t.id]));
   const phoneNeeded = s.phoneRequired.includes(KIND_OF[order.type]);
@@ -280,7 +410,7 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                   </DropdownMenuSubTrigger>
                   <DropdownMenuSubContent className="w-64 rounded-2xl p-1.5">
                     {state.held.map((h) => (
-                      <DropdownMenuItem key={h.number} className="rounded-xl" onSelect={() => dispatch({ type: "resume", number: h.number })}>
+                      <DropdownMenuItem key={h.number} className="rounded-xl" onSelect={() => resumeOrder(h.number)}>
                         <span className="grid leading-tight">
                           <span className="text-[13px] font-medium">
                             {orderCode(h.number, s)} · {orderLabel(h)}
@@ -300,7 +430,14 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                       <span className="ml-auto text-xs text-muted-foreground tabular-nums">{order.guests}</span>
                     </DropdownMenuSubTrigger>
                     <DropdownMenuSubContent className="max-h-72 w-36 overflow-y-auto rounded-2xl p-1.5">
-                      <DropdownMenuRadioGroup value={String(order.guests)} onValueChange={(v) => dispatch({ type: "guests", value: Number(v) })}>
+                      <DropdownMenuRadioGroup
+                        value={String(order.guests)}
+                        onValueChange={(v) => {
+                          const nextGuests = Number(v);
+                          dispatch({ type: "guests", value: nextGuests });
+                          syncOrderMeta({ guests: nextGuests });
+                        }}
+                      >
                         {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => (
                           <DropdownMenuRadioItem key={n} value={String(n)} className="rounded-xl">
                             {n} {n === 1 ? "guest" : "guests"}
@@ -355,8 +492,15 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                 type="button"
                 role="tab"
                 aria-selected={on}
-                onClick={() => dispatch({ type: "orderType", value: t.id })}
-                className={cn("relative flex h-8 items-center justify-center gap-1.5 rounded-[7px] text-[12.5px] transition-colors", on ? cn("font-semibold", INK) : cn(SOFT, "hover:text-foreground"))}
+                onClick={() => {
+                  dispatch({ type: "orderType", value: t.id });
+                  syncOrderMeta({
+                    serviceType: t.id,
+                    ...(t.id !== "dine-in" ? { tableNo: null } : {}),
+                    ...(t.id !== "delivery" ? { deliveryZoneId: null } : {}),
+                  });
+                }}
+                className={cn("relative flex h-9 items-center justify-center gap-1.5 rounded-[7px] text-[12.5px] transition-[color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]", on ? cn("font-semibold", INK) : cn(SOFT, "hover:text-foreground"))}
               >
                 {on && (
                   <motion.span
@@ -374,16 +518,35 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
 
         {/* who and where */}
         <div className="mt-3 grid grid-cols-2 gap-2">
-          <label className={cn("grid gap-1", order.type !== "dine-in" && "col-span-1")}>
+          <div className="col-span-2 grid gap-1">
             <span className={cn("text-[11.5px]", SOFT)}>Customer</span>
-            <input className={field} placeholder="Walk-in" value={order.customer.name} onChange={(e) => dispatch({ type: "customer", value: { name: e.target.value } })} />
-          </label>
+            {isAuthed ? (
+              <CustomerPicker
+                value={selectedCustomer}
+                onChange={handleCustomerPick}
+                placeholder="Walk-in or search customer…"
+              />
+            ) : (
+              <input
+                className={field}
+                placeholder="Walk-in"
+                value={order.customer.name}
+                onChange={(e) => dispatch({ type: "customer", value: { name: e.target.value } })}
+              />
+            )}
+          </div>
           {order.type === "dine-in" ? (
             s.tableService ? (
-              <div className="grid gap-1">
+              <div className="col-span-2 grid gap-1">
                 <span className={cn("text-[11.5px]", SOFT)}>Table</span>
-                <Select value={order.table ?? ""} onValueChange={(v) => dispatch({ type: "table", value: v })}>
-                  <SelectTrigger className={cn("h-9! w-full rounded-lg bg-white px-3 text-[13px] shadow-none data-placeholder:text-[#a89c92] dark:bg-white/[0.03] [&>svg]:hidden", LINE, INK)}>
+                <Select
+                  value={order.table ?? ""}
+                  onValueChange={(v) => {
+                    dispatch({ type: "table", value: v });
+                    syncOrderMeta({ tableNo: v });
+                  }}
+                >
+                  <SelectTrigger className={cn("h-11! w-full rounded-lg bg-white px-3 text-[13px] shadow-none data-placeholder:text-[#a89c92] dark:bg-white/[0.03] [&>svg]:hidden", LINE, INK)}>
                     <SelectValue placeholder={freeCount ? `${freeCount} free` : "None free"}>
                       {order.table && (
                         <span>
@@ -416,31 +579,102 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                 </Select>
               </div>
             ) : (
-              <div className="grid gap-1">
+              <div className="col-span-2 grid gap-1">
                 <span className={cn("text-[11.5px]", SOFT)}>Table</span>
-                <span className={cn("flex h-9 items-center rounded-lg border border-dashed px-3 text-[12px]", LINE, FAINT)}>Counter service</span>
+                <span className={cn("flex h-11 items-center rounded-lg border border-dashed px-3 text-[12px]", LINE, FAINT)}>Counter service</span>
               </div>
             )
           ) : (
-            <label className="grid gap-1">
+            <label className="col-span-2 grid gap-1">
               <span className={cn("text-[11.5px]", SOFT)}>Phone{!phoneNeeded && <span className={FAINT}> (optional)</span>}</span>
-              <input className={field} inputMode="tel" placeholder="03xx xxxxxxx" value={order.customer.phone} onChange={(e) => dispatch({ type: "customer", value: { phone: e.target.value } })} />
+              <input
+                className={field}
+                inputMode="tel"
+                placeholder="03xx xxxxxxx"
+                value={order.customer.phone}
+                onChange={(e) => {
+                  dispatch({ type: "customer", value: { phone: e.target.value } });
+                  syncOrderMeta({ deliveryPhone: e.target.value }, { debounce: true });
+                }}
+              />
             </label>
           )}
           {order.type === "dine-in" && phoneNeeded && (
             <label className="col-span-2 grid gap-1">
               <span className={cn("text-[11.5px]", SOFT)}>Phone</span>
-              <input className={field} inputMode="tel" placeholder="03xx xxxxxxx" value={order.customer.phone} onChange={(e) => dispatch({ type: "customer", value: { phone: e.target.value } })} />
+              <input
+                className={field}
+                inputMode="tel"
+                placeholder="03xx xxxxxxx"
+                value={order.customer.phone}
+                onChange={(e) => {
+                  dispatch({ type: "customer", value: { phone: e.target.value } });
+                  syncOrderMeta({ deliveryPhone: e.target.value }, { debounce: true });
+                }}
+              />
             </label>
           )}
           {order.type === "delivery" && (
-            <label className="col-span-2 grid gap-1">
-              <span className={cn("text-[11.5px]", SOFT)}>Delivery address</span>
-              <input className={field} placeholder="House, street, area" value={order.customer.address} onChange={(e) => dispatch({ type: "customer", value: { address: e.target.value } })} />
-              <span className={cn("text-[11px]", FAINT)}>
-                {[s.minDelivery > 0 && `Minimum Rs ${s.minDelivery.toLocaleString("en-PK")}`, s.freeAbove > 0 && `free above Rs ${s.freeAbove.toLocaleString("en-PK")}`, `about ${s.prepEstimate} min to cook`].filter(Boolean).join(" · ")}
+            <>
+              <label className="col-span-2 grid gap-1">
+                <span className={cn("text-[11.5px]", SOFT)}>Delivery address</span>
+                <input
+                  className={field}
+                  placeholder="House, street, area"
+                  value={order.customer.address}
+                  onChange={(e) => {
+                    dispatch({ type: "customer", value: { address: e.target.value } });
+                    syncOrderMeta({ deliveryAddress: e.target.value }, { debounce: true });
+                  }}
+                />
+              </label>
+              {isAuthed && activeZones.length > 0 && (
+                <label className="col-span-2 grid gap-1">
+                  <span className={cn("text-[11.5px]", SOFT)}>Delivery zone</span>
+                  <select
+                    value={order.deliveryZoneId ?? ""}
+                    onChange={(e) => {
+                      const nextId = e.target.value || null;
+                      const picked = nextId ? activeZones.find((z) => z.id === nextId) : undefined;
+                      dispatch({
+                        type: "deliveryZone",
+                        value: picked
+                          ? {
+                              id: picked.id,
+                              name: picked.name,
+                              fee: picked.fee,
+                              minOrder: picked.minOrder,
+                              freeAbove: picked.freeAbove,
+                            }
+                          : null,
+                      });
+                      syncOrderMeta({ deliveryZoneId: nextId });
+                    }}
+                    className={field}
+                  >
+                    <option value="">Standard flat fee ({rs2(s.deliveryFee)})</option>
+                    {activeZones.map((z) => (
+                      <option key={z.id} value={z.id}>
+                        {z.name} · {rs2(z.fee)}
+                        {z.minOrder > 0 ? ` · min ${rs2(z.minOrder)}` : ""}
+                        {z.freeAbove ? ` · free above ${rs2(z.freeAbove)}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <span className={cn("col-span-2 text-[11px] tabular-nums", FAINT)}>
+                {[
+                  (order.deliveryZone?.minOrder ?? s.minDelivery) > 0 &&
+                    `Minimum Rs ${(order.deliveryZone?.minOrder ?? s.minDelivery).toLocaleString("en-PK")}`,
+                  (order.deliveryZone ? (order.deliveryZone.freeAbove ?? 0) : s.freeAbove) > 0 &&
+                    `free above Rs ${(order.deliveryZone ? (order.deliveryZone.freeAbove ?? 0) : s.freeAbove).toLocaleString("en-PK")}`,
+                  `about ${s.prepEstimate} min to cook`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </span>
-            </label>
+            </>
           )}
         </div>
       </div>
@@ -557,8 +791,11 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                   type="button"
                   role="radio"
                   aria-checked={on}
-                  onClick={() => dispatch({ type: "payWhen", value: p.id })}
-                  className={cn("rounded-md px-3 py-1 transition-colors", on ? cn("bg-white font-medium shadow-[0_1px_2px_rgba(35,29,25,0.08)] dark:bg-white/10", INK) : cn(SOFT, "hover:text-foreground"))}
+                  onClick={() => {
+                    dispatch({ type: "payWhen", value: p.id });
+                    syncOrderMeta({ payWhen: p.id });
+                  }}
+                  className={cn("rounded-md px-3 py-1.5 transition-[color,background-color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]", on ? cn("bg-white font-medium shadow-[0_1px_2px_rgba(35,29,25,0.08)] dark:bg-white/10", INK) : cn(SOFT, "hover:text-foreground"))}
                 >
                   {p.label}
                 </button>

@@ -8,6 +8,7 @@ import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import type { PayMethod, Settings } from "@/lib/settings";
 import { cn } from "@/lib/utils";
+import { ZonesEditor } from "@/components/delivery/zones-editor";
 import { Chips, Group, LINK_ACTION, MUTED, NumField, PILL, Row, Segmented, SelectField, StatusBadge, TextField, Toggle } from "./settings-bits";
 import { BackupGroups, BranchesPage, NotifyPage, ProfilePage, ReceiptPage, RolesPage, ThemeRow, type PageProps } from "./settings-pages";
 
@@ -64,6 +65,8 @@ export function RestaurantPage(p: PageProps) {
 
 export function OrdersPage(p: PageProps) {
   const { s, set } = p;
+  const session = useSession();
+  const canManageZones = Boolean(session?.perms?.includes("staff"));
   return (
     <>
       <Group title="Order types">
@@ -101,6 +104,16 @@ export function OrdersPage(p: PageProps) {
           <NumField label="Delivery area" value={s.deliveryRadius} max={50} onChange={(v) => set("deliveryRadius", v)} unit="km" />
         </Row>
       </Group>
+
+      <div className="space-y-2.5 pt-2">
+        <div className="px-1">
+          <h3 className="text-[13px] font-semibold tracking-tight text-foreground">Delivery zones</h3>
+          <p className={cn("mt-0.5 text-[12.5px]", MUTED)}>
+            Per-area delivery fees, minimums, and free-delivery thresholds used on the POS cart.
+          </p>
+        </div>
+        <ZonesEditor canManageZones={canManageZones} />
+      </div>
     </>
   );
 }

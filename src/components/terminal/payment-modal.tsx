@@ -4,7 +4,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "@/lib/toast";
-import { Banknote, BookUser, CreditCard, Info, Landmark, Minus, Plus, Printer, Smartphone, Split, Ticket, TicketPercent, X } from "lucide-react";
+import { Award, Banknote, BookUser, CreditCard, Info, Landmark, Plus, Printer, Smartphone, Split, Ticket, TicketPercent, Trash2, X } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { computeTotals, payWhenOf, usePos, type Order, type Totals } from "@/components/pos/pos-store";
 import { orderLabel, toApiLinePayload, useOrderActions, type PayMethod } from "@/components/pos/use-order-actions";
@@ -15,7 +15,7 @@ import { flushOutbox, isLikelyNetworkError, listOutboxItems } from "@/lib/offlin
 import { GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
 import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import { newId } from "@/lib/id";
-import type { PayKind } from "@/lib/pricing";
+import { payKindForMethod, type PayKind } from "@/lib/pricing";
 import { useSession } from "@/lib/session";
 import type { Settings } from "@/lib/settings";
 import { billCode, dateText, formatPrintOutcome, orderCode, timeText, useServerSettings, useSettings, type PrintOutcomeEntry } from "@/lib/use-settings";
@@ -57,6 +57,9 @@ interface Paid {
   order: Order;
   totals: Totals;
   voucher: { code: string; value: number } | null;
+  loyaltyDiscount: number;
+  loyaltyPointsRedeemed: number;
+  depositCredit: number;
   promo: string | null;
   rest: { label: string; amount: number; tendered: number } | null;
   tip: number;
@@ -71,6 +74,28 @@ interface CreditCustomerOption {
   creditLimit: number;
   creditBalance: number;
   availableCredit: number;
+}
+
+type SplitApiMethod = "Cash" | "Card" | "JazzCash" | "Easypaisa" | "Bank" | "Account";
+
+interface SplitTenderLeg {
+  id: string;
+  method: SplitApiMethod;
+  amount: string;
+  tendered: string;
+  referenceNo: string;
+}
+
+interface ReservationDepositItem {
+  id: string;
+  tableNo: string | null;
+  linkedOrderId: string | null;
+  status: string;
+  customerName: string;
+  depositAmount: number;
+  depositPaid: boolean;
+  depositAppliedOrderId: string | null;
+  depositRefundedAt: number | null;
 }
 
 /* ---------------------------------------------------------------- summary */
@@ -106,11 +131,32 @@ function chargeLines(t: Totals, order: Order, s: Settings, short = false) {
 }
 
 /** The left card: the order written out like a printed slip. */
-function OrderSlip({ order, totals, voucher, tip, tipPct }: { order: Order; totals: Totals; voucher: number; tip: number; tipPct: number }) {
+function OrderSlip({
+  order,
+  totals,
+  voucher,
+  loyaltyDiscount = 0,
+  loyaltyPoints = 0,
+  depositCredit = 0,
+  tip,
+  tipPct,
+}: {
+  order: Order;
+  totals: Totals;
+  voucher: number;
+  loyaltyDiscount?: number;
+  loyaltyPoints?: number;
+  depositCredit?: number;
+  tip: number;
+  tipPct: number;
+}) {
   const s = useSettings();
   const now = new Date();
   const badge = order.type === "dine-in" ? (order.table ? `Table ${order.table}` : "Dine-in") : order.type === "takeaway" ? "Takeaway" : "Delivery";
   const who = order.type === "dine-in" ? `${order.guests} guest${order.guests === 1 ? "" : "s"}` : order.customer.name.trim() || (order.type === "takeaway" ? "Walk-in" : "Customer");
+  const afterLoyalty = Math.max(0, totals.total - loyaltyDiscount);
+  const appliedDeposit = Math.min(depositCredit, afterLoyalty);
+  const afterDeposit = Math.max(0, afterLoyalty - appliedDeposit);
   return (
     <div className={cn(CARD, "flex min-h-0 flex-1 flex-col px-6 py-5")}>
       <div className="flex items-center justify-between gap-3">
@@ -143,7 +189,9 @@ function OrderSlip({ order, totals, voucher, tip, tipPct }: { order: Order; tota
         <div className="pt-1.5">
           <SumRow label="Total" value={rs(totals.total + tip)} strong />
         </div>
-        {voucher > 0 && <SumRow label="Gift voucher" value={`−${fmt(Math.min(voucher, totals.total))}`} accent />}
+        {loyaltyDiscount > 0 && <SumRow label={`Loyalty (${loyaltyPoints} pts)`} value={`−${fmt(loyaltyDiscount)}`} accent />}
+        {appliedDeposit > 0 && <SumRow label="Reservation deposit" value={`−${fmt(appliedDeposit)}`} accent />}
+        {voucher > 0 && <SumRow label="Gift voucher" value={`−${fmt(Math.min(voucher, afterDeposit))}`} accent />}
       </div>
     </div>
   );
@@ -283,6 +331,8 @@ function Receipt({ paid, branch }: { paid: Paid; branch: ActiveBranchInfo }) {
         </div>
         <div className="mt-2 space-y-0.5">
           {!s.showTaxBreak && <p className="text-right text-[#5e554d]">incl. {fmt(totals.tax)} sales tax</p>}
+          {paid.loyaltyDiscount > 0 && <Line label={`Loyalty (${paid.loyaltyPointsRedeemed} pts)`} value={`−${fmt(paid.loyaltyDiscount)}`} />}
+          {paid.depositCredit > 0 && <Line label="Reservation deposit" value={`−${fmt(paid.depositCredit)}`} />}
           {paid.voucher && <Line label={`Voucher ${paid.voucher.code}`} value={fmt(voucherUsed)} />}
           {paid.tip > 0 && <Line label="Tip" value={fmt(paid.tip)} />}
           {paid.rest && <Line label={paid.rest.label} value={fmt(paid.rest.tendered)} />}
@@ -492,37 +542,211 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
   const [promo, setPromo] = useState<string | null>(null);
   const [voucher, setVoucher] = useState<{ code: string; value: number } | null>(null);
   const [tipPct, setTipPct] = useState(0);
-  const [split, setSplit] = useState(1);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [splitLegs, setSplitLegs] = useState<SplitTenderLeg[]>([]);
+  const [redeemInput, setRedeemInput] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [validatingCode, setValidatingCode] = useState(false);
   const [paid, setPaid] = useState<Paid | null>(null);
 
-  const voucherValue = voucher?.value ?? 0;
-  // the bill at the tax rate for how it is being paid
-  const payingBy: Method | null = method === "coupon" ? restMethod : method;
-  const totals = computeTotals(order, { s, pay: kindOf(payingBy) });
-  const due = Math.max(0, totals.total - voucherValue);
-  // which way the money (if any is left) is collected
-  const via: Method | null = due === 0 ? null : payingBy;
-  const tip = s.tips && (via === "card" || via === "wallet") ? Math.round((due * tipPct) / 100) : 0;
-  const cash = parseMoney(tendered);
+  const enabledSplitMethods: SplitApiMethod[] = (
+    [
+      s.methods.cash ? "Cash" : null,
+      s.methods.card ? "Card" : null,
+      s.methods.jazzcash ? "JazzCash" : null,
+      s.methods.easypaisa ? "Easypaisa" : null,
+      s.methods.bank ? "Bank" : null,
+      s.methods.credit ? "Account" : null,
+    ].filter((m): m is SplitApiMethod => m !== null)
+  );
+
+  // Lookup unapplied paid reservation deposit for this dine-in order / table
+  const reservationsQuery = useQuery({
+    queryKey: ["reservations", "deposit-check", order.serverId ?? order.table],
+    queryFn: () => apiGet<{ reservations: ReservationDepositItem[] }>("/api/reservations"),
+    enabled: Boolean(isAuthed && order.type === "dine-in" && (order.serverId || order.table)),
+    staleTime: 10_000,
+  });
+  const matchingDeposit = (() => {
+    const list = reservationsQuery.data?.reservations ?? [];
+    const usable = list.filter(
+      (r) =>
+        r.depositPaid &&
+        r.depositAmount > 0 &&
+        !r.depositAppliedOrderId &&
+        !r.depositRefundedAt,
+    );
+    if (order.serverId) {
+      const direct = usable.find((r) => r.linkedOrderId === order.serverId);
+      if (direct) return direct;
+    }
+    if (order.table) {
+      return (
+        usable.find((r) => r.tableNo === order.table && r.status === "arrived") ?? null
+      );
+    }
+    return null;
+  })();
+
   const matchedCustomer =
     creditCustomers.find((c) => c.id === selectedCustomerId) ??
+    (order.customer.id ? creditCustomers.find((c) => c.id === order.customer.id) : undefined) ??
     creditCustomers.find(
       (c) =>
         order.customer.name.trim().length > 0 &&
         c.name.toLowerCase() === order.customer.name.trim().toLowerCase(),
     ) ??
     null;
+
+  const linkedCustomerId = selectedCustomerId || order.customer.id || matchedCustomer?.id || "";
+  const loyaltyQuery = useQuery({
+    queryKey: ["customers", "detail", linkedCustomerId],
+    queryFn: () =>
+      apiGet<{ customer: { id: string; name: string; loyaltyPoints: number } }>(
+        `/api/customers/${encodeURIComponent(linkedCustomerId)}`,
+      ),
+    enabled: Boolean(isAuthed && s.loyalty && linkedCustomerId),
+    staleTime: 10_000,
+  });
+  const availableLoyaltyPts =
+    loyaltyQuery.data?.customer?.loyaltyPoints ?? order.customer.loyaltyPoints ?? 0;
+
+  const voucherValue = voucher?.value ?? 0;
+  // Exact tax rate rule: split pay uses non-cash rate only when EVERY leg is non-cash card/wallet
+  const payingBy: Method | null = method === "coupon" ? restMethod : method;
+  const effectivePayKind: PayKind =
+    splitOpen && splitLegs.length > 0
+      ? splitLegs.every((l) => payKindForMethod(l.method) !== "cash")
+        ? payKindForMethod(splitLegs[0].method)
+        : "cash"
+      : kindOf(payingBy);
+  const totals = computeTotals(order, { s, pay: effectivePayKind });
+
+  const maxRedeemPts = Math.min(
+    availableLoyaltyPts,
+    Math.floor((totals.subtotal * s.loyaltyMaxRedeemPct) / 100),
+  );
+  const showLoyaltyControl = Boolean(
+    isAuthed && s.loyalty && linkedCustomerId && availableLoyaltyPts >= 50 && maxRedeemPts >= 50,
+  );
+  const parsedRedeem = parseMoney(redeemInput);
+  const redeemError =
+    showLoyaltyControl && parsedRedeem > 0 && parsedRedeem < 50
+      ? "Minimum 50 points to redeem"
+      : showLoyaltyControl && parsedRedeem > maxRedeemPts
+        ? `Max ${maxRedeemPts} pts (${s.loyaltyMaxRedeemPct}% of subtotal)`
+        : null;
+  const validRedeemPoints = showLoyaltyControl && !redeemError ? parsedRedeem : 0;
+
+  const afterLoyalty = Math.max(0, totals.total - validRedeemPoints);
+  const depositCreditAmount = matchingDeposit
+    ? Math.min(matchingDeposit.depositAmount, afterLoyalty)
+    : 0;
+  const afterDeposit = Math.max(0, afterLoyalty - depositCreditAmount);
+  const appliedVoucherValue = Math.min(voucherValue, afterDeposit);
+  const due = Math.max(0, afterDeposit - appliedVoucherValue);
+
+  // which way the money (if any is left) is collected
+  const via: Method | null = due === 0 ? null : payingBy;
+  const tip =
+    s.tips &&
+    ((splitOpen && splitLegs.some((l) => payKindForMethod(l.method) !== "cash")) ||
+      (!splitOpen && (via === "card" || via === "wallet")))
+      ? Math.round((due * tipPct) / 100)
+      : 0;
+  const cash = parseMoney(tendered);
+  const charge = due + tip;
+
+  const splitSum = splitLegs.reduce((acc, l) => acc + parseMoney(l.amount), 0);
+  const splitRemaining = charge - splitSum;
+  const splitHasAccount = splitLegs.some((l) => l.method === "Account");
+  const splitAccountAmount = splitLegs
+    .filter((l) => l.method === "Account")
+    .reduce((acc, l) => acc + parseMoney(l.amount), 0);
+  const splitCashOk = splitLegs.every((l) => {
+    if (l.method !== "Cash" || !l.tendered.trim()) return true;
+    return parseMoney(l.tendered) >= parseMoney(l.amount);
+  });
+  const accountAmountToCheck = splitOpen ? splitAccountAmount : due;
   const accountOk =
-    via !== "account" ||
+    (splitOpen ? !splitHasAccount : via !== "account") ||
     (creditCustomers.length > 0
-      ? Boolean(matchedCustomer && due <= matchedCustomer.availableCredit)
-      : Boolean(order.customer.name.trim()) && due <= s.creditLimit);
-  const ready = !submitting && shiftOpen && !branchPaused && method !== null && (via !== "cash" || cash >= due) && accountOk;
+      ? Boolean(matchedCustomer && accountAmountToCheck <= matchedCustomer.availableCredit)
+      : Boolean(order.customer.name.trim()) && accountAmountToCheck <= s.creditLimit);
+
+  const splitValid =
+    splitLegs.length >= 1 &&
+    splitLegs.every((l) => parseMoney(l.amount) > 0) &&
+    splitRemaining === 0 &&
+    splitCashOk &&
+    accountOk;
+
+  const ready =
+    !submitting &&
+    !redeemError &&
+    shiftOpen &&
+    !branchPaused &&
+    method !== null &&
+    (splitOpen && due > 0 ? splitValid : (via !== "cash" || cash >= due) && accountOk);
   const walletName: Wallet = wallets.includes(wallet as never) ? wallet : (wallets[0] ?? "JazzCash");
+
+  const initSplitLegs = (targetCharge: number): SplitTenderLeg[] => {
+    const firstMethod = enabledSplitMethods[0] ?? "Cash";
+    const secondMethod =
+      enabledSplitMethods.find((m) => m !== firstMethod) ?? firstMethod;
+    const half = Math.floor(targetCharge / 2);
+    return [
+      { id: newId(), method: firstMethod, amount: String(half), tendered: "", referenceNo: "" },
+      {
+        id: newId(),
+        method: secondMethod,
+        amount: String(targetCharge - half),
+        tendered: "",
+        referenceNo: "",
+      },
+    ];
+  };
+
+  const toggleSplitMode = () => {
+    if (splitOpen) {
+      setSplitOpen(false);
+      return;
+    }
+    setSplitOpen(true);
+    setSplitLegs(initSplitLegs(charge));
+  };
+
+  const equalizeSplitLegs = () => {
+    if (splitLegs.length === 0) return;
+    const base = Math.floor(charge / splitLegs.length);
+    setSplitLegs((prev) =>
+      prev.map((l, idx) => ({
+        ...l,
+        amount: String(idx === prev.length - 1 ? charge - base * (prev.length - 1) : base),
+      })),
+    );
+  };
+
+  const updateSplitLeg = (id: string, patch: Partial<SplitTenderLeg>) => {
+    setSplitLegs((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
+  };
+
+  const addSplitLeg = () => {
+    const nextMethod =
+      enabledSplitMethods.find((m) => !splitLegs.some((l) => l.method === m)) ??
+      enabledSplitMethods[0] ??
+      "Cash";
+    const rem = Math.max(0, charge - splitSum);
+    setSplitLegs((prev) => [
+      ...prev,
+      { id: newId(), method: nextMethod, amount: rem > 0 ? String(rem) : "", tendered: "", referenceNo: "" },
+    ]);
+  };
+
+  const removeSplitLeg = (id: string) => {
+    setSplitLegs((prev) => (prev.length > 1 ? prev.filter((l) => l.id !== id) : prev));
+  };
 
   const applyCode = async () => {
     const key = code.trim().toUpperCase();
@@ -713,11 +937,12 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             serviceType: order.type,
             payWhen: payWhenOf(order),
             tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
-            customerId: matchedCustomer?.id,
+            customerId: linkedCustomerId || undefined,
             customerName: matchedCustomer?.name ?? order.customer.name,
             guests: order.guests,
             deliveryPhone: order.customer.phone,
             deliveryAddress: order.customer.address,
+            deliveryZoneId: order.type === "delivery" ? (order.deliveryZoneId ?? undefined) : undefined,
             sendNow: true,
             lines: order.lines.map((l) => toApiLinePayload(l, l.qty, menu)),
           };
@@ -836,15 +1061,32 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           }
         }
 
+        const apiSplitPayments =
+          splitOpen && due > 0
+            ? splitLegs.map((leg) => ({
+                method: leg.method,
+                amount: parseMoney(leg.amount),
+                ...(leg.method === "Cash" && leg.tendered.trim()
+                  ? { tendered: parseMoney(leg.tendered) }
+                  : {}),
+                referenceNo: leg.referenceNo.trim(),
+              }))
+            : undefined;
+
         const payPayload = {
-          method: primaryApiMethod,
-          tendered: via === "cash" ? cash : undefined,
-          referenceNo: via === "card" ? [brand, approval].filter(Boolean).join(" ") : "",
+          ...(apiSplitPayments
+            ? { payments: apiSplitPayments }
+            : {
+                method: primaryApiMethod,
+                tendered: via === "cash" ? cash : undefined,
+                referenceNo: via === "card" ? [brand, approval].filter(Boolean).join(" ") : "",
+              }),
           voucherCode: voucher?.code,
           promoCode: promo ?? undefined,
           discountPct: effectiveDiscountPct,
           tipAmount: tip,
-          customerId: via === "account" ? matchedCustomer?.id : undefined,
+          redeemPoints: validRedeemPoints,
+          customerId: linkedCustomerId || undefined,
         };
         const payScope = `pay_order:${serverOrderId}`;
         const payKey = getStableIdemKey(payScope, payPayload);
@@ -863,6 +1105,9 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             taxAmount: number;
             roundOff: number;
             total: number;
+            loyaltyPointsRedeemed?: number;
+            loyaltyDiscountAmount?: number;
+            depositCreditAmount?: number;
           };
           printWarnings?: string[];
           printResults?: PrintOutcomeEntry[];
@@ -897,7 +1142,8 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
         void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
         void queryClient.invalidateQueries({ queryKey: ["shift", "current"] });
         void queryClient.invalidateQueries({ queryKey: ["reports", "overview"] });
-        void queryClient.invalidateQueries({ queryKey: ["customers", "credit"] });
+        void queryClient.invalidateQueries({ queryKey: ["customers"] });
+        void queryClient.invalidateQueries({ queryKey: ["reservations"] });
       } catch (err) {
         if (activeIdem && !isLikelyNetworkError(err)) {
           clearStableIdemKey(activeIdem.scope, activeIdem.payload);
@@ -927,20 +1173,39 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
       }
     }
 
-    const recordAs: PayMethod =
-      via === "card" ? "Card" : via === "wallet" ? walletName : via === "bank" ? "Bank" : via === "account" ? "Account" : via === "cash" ? (voucher ? "Coupon" : "Cash") : "Coupon";
+    const effectiveSplitMethod = splitOpen && splitLegs.length > 0 ? splitLegs[0].method : null;
+    const recordAs: PayMethod = effectiveSplitMethod
+      ? effectiveSplitMethod
+      : via === "card"
+        ? "Card"
+        : via === "wallet"
+          ? walletName
+          : via === "bank"
+            ? "Bank"
+            : via === "account"
+              ? "Account"
+              : via === "cash"
+                ? voucher
+                  ? "Coupon"
+                  : "Cash"
+                : "Coupon";
     completePayment(recordAs, finalTotals.total + tip, { skipServerSync: syncedToServer });
     onPaid();
     const accountHolder = matchedCustomer?.name ?? order.customer.name.trim();
-    const label =
-      via === "card" ? `Card · ${brand}${approval ? ` · ${approval}` : ""}` : via === "wallet" ? walletName : via === "bank" ? "Bank transfer" : via === "account" ? `On account · ${accountHolder}` : "Cash received";
+    const label = splitOpen && splitLegs.length > 0
+      ? splitLegs.map((l) => `${l.method} ${rs(parseMoney(l.amount))}`).join(" + ")
+      : via === "card" ? `Card · ${brand}${approval ? ` · ${approval}` : ""}` : via === "wallet" ? walletName : via === "bank" ? "Bank transfer" : via === "account" ? `On account · ${accountHolder}` : "Cash received";
+    const netAfterCredits = Math.max(0, finalTotals.total - validRedeemPoints - depositCreditAmount - appliedVoucherValue);
     setPaid({
       order: finalOrder,
       totals: finalTotals,
       voucher,
+      loyaltyDiscount: validRedeemPoints,
+      loyaltyPointsRedeemed: validRedeemPoints,
+      depositCredit: depositCreditAmount,
       promo,
       tip,
-      rest: via ? { label, amount: Math.max(0, finalTotals.total - voucherValue), tendered: via === "cash" ? cash : Math.max(0, finalTotals.total - voucherValue) + tip } : null,
+      rest: splitOpen || via ? { label, amount: netAfterCredits, tendered: !splitOpen && via === "cash" ? cash : netAfterCredits + tip } : null,
       time: timeText(new Date(), s),
       cashierName: session?.member?.name ?? "Staff",
     });
@@ -1098,32 +1363,37 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
     setMethod(c.method);
     if (c.wallet) setWallet(c.wallet);
   };
-  const cardLike = via === "card";
-  const charge = due + tip;
+  const cardLike = !splitOpen && via === "card";
 
   const cta = !shiftOpen
     ? "Open a shift first"
     : branchPaused
       ? "Branch is paused"
       : submitting
-      ? "Recording payment…"
-      : method === null
-        ? "No payment method is switched on"
-        : via === null
-          ? "Complete with coupon"
-          : cardLike
-            ? `Card approved · ${rs(charge)}`
-            : via === "wallet"
-              ? `${walletName} received · ${rs(charge)}`
-              : via === "bank"
-                ? `Transfer received · ${rs(due)}`
-                : via === "account"
-                  ? `Put ${rs(due)} on account`
-                  : `Complete payment · ${rs(charge)}`;
+        ? "Recording payment…"
+        : method === null
+          ? "No payment method is switched on"
+          : splitOpen && due > 0
+            ? splitRemaining === 0
+              ? `Complete split payment · ${rs(charge)}`
+              : splitRemaining > 0
+                ? `${rs(splitRemaining)} remaining to allocate`
+                : `${rs(Math.abs(splitRemaining))} over total`
+            : via === null
+              ? "Complete with credits"
+              : cardLike
+                ? `Card approved · ${rs(charge)}`
+                : via === "wallet"
+                  ? `${walletName} received · ${rs(charge)}`
+                  : via === "bank"
+                    ? `Transfer received · ${rs(due)}`
+                    : via === "account"
+                      ? `Put ${rs(due)} on account`
+                      : `Complete payment · ${rs(charge)}`;
   const canSplit = s.splitBill && due > 0;
 
   return (
-    <div className="flex h-[min(88svh,660px)] flex-col bg-[#f4f1ee] dark:bg-[#161312]">
+    <div className="flex h-[min(88svh,680px)] flex-col bg-[#f4f1ee] dark:bg-[#161312]">
       <header className="flex h-12 shrink-0 items-center px-6 pt-1 pr-12">
         <DialogTitle className="text-[15px] font-semibold">Payment</DialogTitle>
         <DialogDescription className="sr-only">
@@ -1133,16 +1403,221 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
 
       <div className="grid min-h-0 flex-1 gap-4 px-5 pb-5 md:grid-cols-[372px_minmax(0,1fr)]">
         <div className="hidden min-h-0 md:flex md:flex-col">
-          <OrderSlip order={order} totals={totals} voucher={voucherValue} tip={tip} tipPct={tipPct} />
+          <OrderSlip
+            order={order}
+            totals={totals}
+            voucher={voucherValue}
+            loyaltyDiscount={validRedeemPoints}
+            loyaltyPoints={validRedeemPoints}
+            depositCredit={depositCreditAmount}
+            tip={tip}
+            tipPct={tipPct}
+          />
         </div>
 
         {/* the payment */}
         <div className={cn(CARD, "flex min-h-0 flex-col")}>
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-7 pt-5 [scrollbar-width:thin]">
-            <p className="text-center text-[13px] text-muted-foreground">{voucherValue ? "Left to pay" : "Ready to pay"}</p>
+            <p className="text-center text-[13px] text-muted-foreground">
+              {voucherValue || validRedeemPoints || depositCreditAmount ? "Left to pay" : "Ready to pay"}
+            </p>
             <p className="mt-0.5 text-center text-[40px] leading-tight font-semibold tracking-[-0.02em] tabular-nums">{rs(charge)}</p>
-            {split > 1 && <p className="text-center text-[12.5px] text-muted-foreground tabular-nums">{split} people · {rs(Math.ceil(charge / split))} each</p>}
+            {splitOpen && splitLegs.length > 0 && (
+              <p className="text-center text-[12.5px] text-muted-foreground tabular-nums">
+                {splitLegs.length} tender leg{splitLegs.length === 1 ? "" : "s"} · {totals.taxPct}% tax applied
+              </p>
+            )}
 
+            {depositCreditAmount > 0 && matchingDeposit && (
+              <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-[12.5px] text-emerald-900 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-200">
+                <span>Reservation deposit ({matchingDeposit.customerName})</span>
+                <span className="font-semibold tabular-nums">−{rs(depositCreditAmount)}</span>
+              </div>
+            )}
+
+            {showLoyaltyControl && (
+              <div className="mt-3 rounded-xl border border-amber-200/80 bg-amber-50/75 p-3 dark:border-amber-500/25 dark:bg-amber-500/10">
+                <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                    <Award className="size-3.5" />
+                    Redeem loyalty points
+                  </span>
+                  <span className="text-amber-800/80 tabular-nums dark:text-amber-200/80">
+                    {availableLoyaltyPts} pts available
+                  </span>
+                </div>
+                <div className="mt-2 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Loyalty points to redeem"
+                    placeholder="0 (min 50)"
+                    value={redeemInput}
+                    onChange={(e) => setRedeemInput(cleanMoneyInput(e.target.value, 6))}
+                    className="h-10 min-w-0 flex-1 rounded-lg border border-amber-300/70 bg-white px-3 text-[13px] font-semibold tabular-nums outline-none focus:border-amber-600 dark:border-amber-400/30 dark:bg-background"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setRedeemInput(String(maxRedeemPts))}
+                    className="h-10 rounded-lg border border-amber-300/80 bg-white px-3 text-[12px] font-semibold text-amber-900 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-amber-100 active:scale-[0.97] dark:border-amber-400/30 dark:bg-transparent dark:text-amber-200"
+                  >
+                    Max
+                  </button>
+                  {redeemInput && (
+                    <button
+                      type="button"
+                      onClick={() => setRedeemInput("")}
+                      className="h-10 rounded-lg px-2.5 text-[12px] font-medium text-amber-900/80 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-amber-100 active:scale-[0.97] dark:text-amber-200/80"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <p className={cn("mt-1.5 text-[11.5px] tabular-nums", redeemError ? "text-destructive" : "text-amber-900/75 dark:text-amber-200/75")}>
+                  {redeemError ?? `Min 50 pts · max ${s.loyaltyMaxRedeemPct}% of subtotal (${rs(maxRedeemPts)})`}
+                </p>
+              </div>
+            )}
+
+            {splitOpen && due > 0 ? (
+              <div className="mt-4 space-y-2.5 pb-4">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[13px] font-medium">Split tenders</p>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={equalizeSplitLegs}
+                      className="h-8 rounded-lg border border-[#e7e1da] px-2.5 text-[12px] font-medium transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f4f1ee] active:scale-[0.97] dark:border-white/10"
+                    >
+                      Equal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={addSplitLeg}
+                      disabled={splitLegs.length >= 12}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#e7e1da] px-2.5 text-[12px] font-medium transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f4f1ee] active:scale-[0.97] disabled:opacity-40 dark:border-white/10"
+                    >
+                      <Plus className="size-3.5" /> Add tender
+                    </button>
+                  </div>
+                </div>
+
+                <ul className="space-y-2">
+                  {splitLegs.map((leg, idx) => (
+                    <li
+                      key={leg.id}
+                      className="space-y-2 rounded-xl border border-[#e7e1da] p-2.5 dark:border-white/10"
+                    >
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label={`Tender ${idx + 1} method`}
+                          value={leg.method}
+                          onChange={(e) =>
+                            updateSplitLeg(leg.id, {
+                              method: e.target.value as SplitApiMethod,
+                              tendered: "",
+                              referenceNo: "",
+                            })
+                          }
+                          className="h-10 w-32 shrink-0 rounded-lg border border-[#e7e1da] bg-white px-2.5 text-[13px] font-medium outline-none dark:border-white/10 dark:bg-transparent"
+                        >
+                          {enabledSplitMethods.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                        <div className="flex h-10 min-w-0 flex-1 items-center gap-1 rounded-lg border border-[#e7e1da] px-2.5 dark:border-white/10">
+                          <span className="text-[12px] text-muted-foreground">Rs</span>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            aria-label={`Tender ${idx + 1} amount`}
+                            value={leg.amount}
+                            onChange={(e) =>
+                              updateSplitLeg(leg.id, { amount: cleanMoneyInput(e.target.value, 7) })
+                            }
+                            placeholder="0"
+                            className="h-full min-w-0 flex-1 bg-transparent text-right text-[14px] font-semibold tabular-nums outline-none"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Remove tender ${idx + 1}`}
+                          disabled={splitLegs.length <= 1}
+                          onClick={() => removeSplitLeg(leg.id)}
+                          className="grid size-10 shrink-0 place-items-center rounded-lg border border-[#e7e1da] text-muted-foreground transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-destructive/10 hover:text-destructive active:scale-[0.95] disabled:opacity-35 dark:border-white/10"
+                        >
+                          <Trash2 className="size-4" />
+                        </button>
+                      </div>
+                      {leg.method === "Cash" && (
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label={`Tender ${idx + 1} cash received`}
+                          placeholder={`Cash received (optional, min ${rs(parseMoney(leg.amount))})`}
+                          value={leg.tendered}
+                          onChange={(e) =>
+                            updateSplitLeg(leg.id, { tendered: cleanMoneyInput(e.target.value, 7) })
+                          }
+                          className="h-9 w-full rounded-lg border border-[#e7e1da] bg-transparent px-2.5 text-[12.5px] tabular-nums outline-none dark:border-white/10"
+                        />
+                      )}
+                      {leg.method === "Card" && (
+                        <input
+                          type="text"
+                          aria-label={`Tender ${idx + 1} card approval code`}
+                          placeholder="Approval / ref code (optional)"
+                          value={leg.referenceNo}
+                          onChange={(e) =>
+                            updateSplitLeg(leg.id, { referenceNo: e.target.value.slice(0, 40) })
+                          }
+                          className="h-9 w-full rounded-lg border border-[#e7e1da] bg-transparent px-2.5 text-[12.5px] outline-none dark:border-white/10"
+                        />
+                      )}
+                    </li>
+                  ))}
+                </ul>
+
+                {splitHasAccount && creditCustomers.length > 0 && (
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-medium text-muted-foreground">Khata account</span>
+                    <select
+                      value={matchedCustomer?.id ?? ""}
+                      onChange={(e) => setSelectedCustomerId(e.target.value)}
+                      className={cn(FIELD, "h-10")}
+                    >
+                      <option value="">Select credit customer…</option>
+                      {creditCustomers.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} · Available {rs(c.availableCredit)} / {rs(c.creditLimit)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <div className="flex items-center justify-between rounded-xl border border-dashed border-[#d6ccc1] px-3.5 py-2.5 text-[13px] dark:border-white/15">
+                  <span className="text-muted-foreground">
+                    Allocated <span className="font-semibold text-foreground tabular-nums">{rs(splitSum)}</span> / {rs(charge)}
+                  </span>
+                  <span
+                    className={cn(
+                      "font-semibold tabular-nums",
+                      splitRemaining === 0 ? "text-emerald-700 dark:text-emerald-400" : "text-destructive",
+                    )}
+                  >
+                    {splitRemaining === 0
+                      ? "Balanced"
+                      : splitRemaining > 0
+                        ? `${rs(splitRemaining)} left`
+                        : `${rs(Math.abs(splitRemaining))} over`}
+                  </span>
+                </div>
+              </div>
+            ) : (
+            <>
             {methods.length ? (
               <>
                 <p className="mt-4 text-[13px] font-medium">Paying by</p>
@@ -1223,7 +1698,7 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                       <div className="flex h-11 items-center gap-2.5 rounded-lg border border-[#e7e1da] px-3 text-[13px] dark:border-white/10">
                         <Ticket className="size-4 text-green-600" />
                         <span className="font-semibold">{voucher.code}</span>
-                        <span className="truncate text-muted-foreground">pays {rs(Math.min(voucher.value, totals.total))}</span>
+                        <span className="truncate text-muted-foreground">pays {rs(appliedVoucherValue)}</span>
                         <button type="button" onClick={() => setVoucher(null)} aria-label={`Remove ${voucher.code}`} className="ml-auto grid size-7 place-items-center rounded-full hover:bg-black/5 dark:hover:bg-white/10">
                           <X className="size-3.5" />
                         </button>
@@ -1322,30 +1797,16 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                 )}
               </motion.div>
             </AnimatePresence>
+            </>
+            )}
           </div>
 
           <div className="shrink-0 space-y-2 px-7 pt-1 pb-5">
-            {/* Settings › Billing › split the bill equally */}
-            {canSplit && splitOpen && (
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#e7e1da] px-3 py-2 text-[13px] dark:border-white/10">
-                <span className="text-muted-foreground">Per-person share (split methods in Bills)</span>
-                <span className="ml-auto flex items-center gap-1.5">
-                  <button type="button" aria-label="Fewer people" onClick={() => setSplit((n) => Math.max(1, n - 1))} className="grid size-7 place-items-center rounded-md border border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10">
-                    <Minus className="size-3.5" />
-                  </button>
-                  <span className="w-6 text-center font-semibold tabular-nums">{split}</span>
-                  <button type="button" aria-label="More people" onClick={() => setSplit((n) => Math.min(20, n + 1))} className="grid size-7 place-items-center rounded-md border border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10">
-                    <Plus className="size-3.5" />
-                  </button>
-                </span>
-                <span className="w-28 text-right font-semibold tabular-nums">{split > 1 ? `${rs(Math.ceil(charge / split))} each` : "one payer"}</span>
-              </div>
-            )}
             {(canSplit || s.printBeforePay) && (
               <div className={cn("grid gap-2", canSplit && s.printBeforePay && "grid-cols-2")}>
                 {canSplit && (
-                  <button type="button" aria-expanded={splitOpen} onClick={() => setSplitOpen((o) => !o)} className={cn("flex h-11 items-center justify-center gap-2 rounded-xl border text-[13.5px] font-medium transition-colors", splitOpen ? "border-[#231d19] dark:border-white/60" : "border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10")}>
-                    <Split className="size-4" /> Split the bill
+                  <button type="button" aria-expanded={splitOpen} onClick={toggleSplitMode} className={cn("flex h-11 items-center justify-center gap-2 rounded-xl border text-[13.5px] font-medium transition-[border-color,background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]", splitOpen ? "border-[#231d19] bg-[#231d19] text-white dark:border-white/60 dark:bg-white dark:text-[#231d19]" : "border-[#e7e1da] hover:border-[#cfc6bc] dark:border-white/10")}>
+                    <Split className="size-4" /> {splitOpen ? "Single payment" : "Split payment"}
                   </button>
                 )}
                 {/* Settings › Billing › print the bill before payment */}

@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, Ban, Check, ChevronDown, Ellipsis, Hash, Minus, Pencil, Percent, Plus, Printer, ReceiptText, RotateCcw, Split, Timer, UserRound, Users, Wallet, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, Award, Ban, Check, ChevronDown, Ellipsis, Hash, Minus, Pencil, Percent, Plus, Printer, ReceiptText, RotateCcw, Split, Timer, UserRound, Users, Wallet, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -10,7 +11,8 @@ import { PRIMARY } from "@/components/tables/layout-editor";
 import { billTotals, paidAmount, refundedAmount, type BillMethod } from "@/lib/bills-data";
 import { cleanMoneyInput, parseMoney, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { apiPost, ApiClientError } from "@/lib/api-client";
+import { apiGet, apiPost, ApiClientError, clearStableIdemKey, getStableIdemKey } from "@/lib/api-client";
+import { isLikelyNetworkError } from "@/lib/offline/queue";
 import { useSession } from "@/lib/session";
 import { timeAgo, useBillActions, useBills, type BillView } from "./bills-store";
 import { billTitle, METHOD_ICON, quickCash, settleMethods } from "./bill-dialogs";
@@ -186,6 +188,9 @@ const PAY_LABEL: Record<string, (v: string) => string> = {
 const METHOD_TINT: Partial<Record<BillMethod, string>> = { JazzCash: "text-[#d6336c]", Easypaisa: "text-[#16a34a]" };
 
 function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPaid: (no: number) => void; onSplit: () => void; onDiscount: () => void }) {
+  const queryClient = useQueryClient();
+  const session = useSession();
+  const isAuthed = Boolean(session && !session.locked);
   const { settle } = useBillActions();
   const s = useSettings();
   const options = settleMethods(s);
@@ -194,17 +199,99 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
   const method = options.includes(picked) ? picked : options[0];
   const payKind = method === "Card" ? "card" : method === "JazzCash" || method === "Easypaisa" ? "wallet" : "cash";
   const priced = billTotals(bill.lines, bill.type, bill.discountPct, payKind);
-  const due = priced.total;
+
+  // Fetch linked customerId + loyalty balance when loyalty program is enabled
+  const billMetaQuery = useQuery({
+    queryKey: ["bills", "detail", bill.serverId],
+    queryFn: () =>
+      apiGet<{ bill: { customerId: string | null; customerName: string; loyaltyPointsRedeemed?: number; loyaltyDiscountAmount?: number; depositCreditAmount?: number } }>(
+        `/api/bills/${encodeURIComponent(bill.serverId!)}`,
+      ),
+    enabled: Boolean(isAuthed && s.loyalty && bill.serverId),
+    staleTime: 15_000,
+  });
+  const linkedCustomerId = billMetaQuery.data?.bill?.customerId ?? null;
+  const customerQuery = useQuery({
+    queryKey: ["customers", "detail", linkedCustomerId],
+    queryFn: () =>
+      apiGet<{ customer: { id: string; name: string; loyaltyPoints: number } }>(
+        `/api/customers/${encodeURIComponent(linkedCustomerId!)}`,
+      ),
+    enabled: Boolean(isAuthed && s.loyalty && linkedCustomerId),
+    staleTime: 10_000,
+  });
+  const loyaltyCustomer = customerQuery.data?.customer ?? null;
+  const maxRedeem = loyaltyCustomer
+    ? Math.min(loyaltyCustomer.loyaltyPoints, Math.floor((priced.subtotal * s.loyaltyMaxRedeemPct) / 100))
+    : 0;
+  const showLoyaltyControl = Boolean(s.loyalty && loyaltyCustomer && loyaltyCustomer.loyaltyPoints >= 50 && maxRedeem >= 50);
+
+  const [redeemInput, setRedeemInput] = useState("");
+  const parsedRedeem = parseMoney(redeemInput);
+  const redeemError =
+    parsedRedeem > 0 && parsedRedeem < 50
+      ? "Minimum 50 points to redeem"
+      : parsedRedeem > maxRedeem
+        ? `Max ${maxRedeem} pts on this bill`
+        : null;
+  const validRedeemPoints = showLoyaltyControl && !redeemError ? parsedRedeem : 0;
+
+  const due = Math.max(0, priced.total - validRedeemPoints);
   const [cash, setCash] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const given = cash.trim() ? parseMoney(cash) : due;
-  const short = method === "Cash" && given < due;
-  const change = method === "Cash" ? given - due : 0;
+  const short = method === "Cash" && due > 0 && given < due;
+  const change = method === "Cash" && due > 0 ? given - due : 0;
 
   const pay = async () => {
-    if (empty || short || submitting) return;
+    if (empty || short || redeemError || submitting) return;
     setSubmitting(true);
     try {
+      if (validRedeemPoints > 0 && bill.serverId && isAuthed) {
+        const payBody = {
+          method,
+          ...(method === "Cash" && change > 0 ? { tendered: given } : {}),
+          discountPct: bill.discountPct,
+          redeemPoints: validRedeemPoints,
+          customerId: linkedCustomerId ?? undefined,
+        };
+        const payScope = `bills_pay:${bill.serverId}`;
+        const idemKey = getStableIdemKey(payScope, payBody);
+        try {
+          const res = await apiPost<{
+            order: { billNo: number };
+            printWarnings?: string[];
+            printResults?: PrintOutcomeEntry[];
+          }>(`/api/orders/${encodeURIComponent(bill.serverId)}/pay`, payBody, {
+            idempotencyKey: idemKey,
+          });
+          clearStableIdemKey(payScope, payBody);
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["bills"] }),
+            queryClient.invalidateQueries({ queryKey: ["tables"] }),
+            queryClient.invalidateQueries({ queryKey: ["orders", "open"] }),
+            queryClient.invalidateQueries({ queryKey: ["shift", "current"] }),
+            queryClient.invalidateQueries({ queryKey: ["reports", "overview"] }),
+            queryClient.invalidateQueries({ queryKey: ["customers"] }),
+          ]);
+          toast.success(`${billTitle({ no: res.order.billNo })} paid`, {
+            description: `${rs(due)} by ${method} · ${validRedeemPoints} pts redeemed${change > 0 ? ` · give back ${rs(change)}` : ""}`,
+          });
+          if (res.printResults && res.printResults.length > 0) {
+            const out = formatPrintOutcome(res.printResults);
+            if (out.failed.length > 0) toast.error("Receipt print issue", { description: out.summary });
+            else if (out.sentNames.length > 0) toast.success("Receipt sent", { description: out.summary });
+          } else if (res.printWarnings && res.printWarnings.length > 0) {
+            toast.error("Receipt print issue", { description: res.printWarnings[0] });
+          }
+          onPaid(res.order.billNo);
+        } catch (err) {
+          if (!isLikelyNetworkError(err)) clearStableIdemKey(payScope, payBody);
+          toast.error(err instanceof ApiClientError ? err.message : "Server payment failed");
+        }
+        return;
+      }
+
       const settled = await settle(bill, [{ method, amount: due, tendered: change > 0 ? given : undefined }]);
       if (!settled) return;
       toast.success(`${billTitle({ no: settled.no })} paid`, {
@@ -228,7 +315,52 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
       <p className="text-[12.5px] text-muted-foreground">Amount due</p>
       <p className="mt-0.5 text-[32px] leading-none font-bold tracking-[-0.04em] tabular-nums">{rs(due)}</p>
       {bill.discountPct > 0 && <p className="mt-1.5 text-[12px] text-[#16a34a] dark:text-[#4ade80]">{bill.discountPct}% discount included</p>}
+      {validRedeemPoints > 0 && <p className="mt-1 text-[12px] text-[#16a34a] tabular-nums dark:text-[#4ade80]">−{rs(validRedeemPoints)} from {validRedeemPoints} loyalty pts</p>}
       {priced.taxPct !== bill.totals.taxPct && <p className="mt-1 text-[12px] text-[#16a34a] dark:text-[#4ade80]">{method} tax rate ({priced.taxPct}%) applied</p>}
+
+      {showLoyaltyControl && loyaltyCustomer && (
+        <div className="mt-4 rounded-[14px] border border-amber-200/80 bg-amber-50/70 p-3 dark:border-amber-500/25 dark:bg-amber-500/10">
+          <div className="flex items-center justify-between gap-2 text-[12.5px]">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+              <Award className="size-3.5" />
+              Redeem loyalty points
+            </span>
+            <span className="text-amber-800/80 tabular-nums dark:text-amber-200/80">
+              {loyaltyCustomer.loyaltyPoints} pts avail
+            </span>
+          </div>
+          <div className="mt-2 flex items-center gap-1.5">
+            <input
+              type="text"
+              inputMode="numeric"
+              aria-label="Loyalty points to redeem"
+              placeholder="0 (min 50)"
+              value={redeemInput}
+              onChange={(e) => setRedeemInput(cleanMoneyInput(e.target.value, 6))}
+              className="h-10 min-w-0 flex-1 rounded-[10px] border border-amber-300/70 bg-white px-3 text-[13px] font-semibold tabular-nums outline-none focus:border-amber-600 dark:border-amber-400/30 dark:bg-background"
+            />
+            <button
+              type="button"
+              onClick={() => setRedeemInput(String(maxRedeem))}
+              className="h-10 rounded-[10px] border border-amber-300/80 bg-white px-3 text-[12px] font-semibold text-amber-900 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-amber-100 active:scale-[0.97] dark:border-amber-400/30 dark:bg-transparent dark:text-amber-200"
+            >
+              Max
+            </button>
+            {redeemInput && (
+              <button
+                type="button"
+                onClick={() => setRedeemInput("")}
+                className="h-10 rounded-[10px] px-2.5 text-[12px] font-medium text-amber-900/80 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-amber-100 active:scale-[0.97] dark:text-amber-200/80"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <p className={cn("mt-1.5 text-[11.5px] tabular-nums", redeemError ? "text-destructive" : "text-amber-900/75 dark:text-amber-200/75")}>
+            {redeemError ?? `Up to ${maxRedeem} pts (${s.loyaltyMaxRedeemPct}% of subtotal) · 1 pt = Rs 1`}
+          </p>
+        </div>
+      )}
 
       <div className="mt-4 grid grid-cols-2 gap-2" role="radiogroup" aria-label="Paid by">
         {options.map((m) => {
@@ -265,7 +397,7 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
                   type="button"
                   onClick={() => setCash(v === due ? "" : String(v))}
                   className={cn(
-                    "h-9 rounded-[10px] text-[12.5px] font-medium tabular-nums transition-colors",
+                    "h-9 rounded-[10px] text-[12.5px] font-medium tabular-nums transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
                     given === v ? "bg-foreground text-background" : "bg-muted text-foreground/80 hover:bg-muted/70",
                   )}
                 >
@@ -290,7 +422,7 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
         </div>
       )}
 
-      <Button className={cn(PRIMARY, "mt-4 h-12 w-full rounded-[14px] text-[15px]")} disabled={empty || short || submitting} onClick={() => void pay()}>
+      <Button className={cn(PRIMARY, "mt-4 h-12 w-full rounded-[14px] text-[15px]")} disabled={empty || short || Boolean(redeemError) || submitting} onClick={() => void pay()}>
         <Check /> {submitting ? "Recording payment…" : PAY_LABEL[method](rs(due))}
       </Button>
       <div className="mt-2 grid grid-cols-2 gap-2">
