@@ -23,13 +23,13 @@ import {
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
 import {
-  getSettingsRow,
   insertStationTickets,
   toOrderDto,
   toOrderPaymentDto,
   type OrderDto,
   type OrderPaymentDto,
 } from "./orders";
+import { getBranchSecurityConfig } from "./settings";
 import { requireOpenShift } from "./shifts";
 
 export interface OrderRefundDto {
@@ -56,18 +56,6 @@ export interface BillDto extends OrderDto {
   refunds: OrderRefundDto[];
   paidAmount: number;
   refundedAmount: number;
-}
-
-function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
 }
 
 function loadStaffNames(tx: PosDbOrTx, ids: Array<string | null | undefined>): Map<string, string> {
@@ -259,7 +247,10 @@ export function voidBill(
     }
 
     let approvedById: string | null = null;
-    const needsApproval = !auth.perms.has("voids");
+    const security = getBranchSecurityConfig(tx, auth.branchId);
+    const needsApproval =
+      !auth.perms.has("voids") ||
+      (security.pinVoids && order.total > security.voidLimit && auth.member.role !== "manager");
     if (needsApproval || opts.approvalToken) {
       const consumed = consumeApprovalToken(tx, {
         token: opts.approvalToken,
@@ -447,7 +438,10 @@ export function refundBillTx(
   const refundMethod: OrderPaymentMethod = input.method ?? originalPayment?.method ?? "Cash";
 
   let approvedById: string | null = null;
-  const needsApproval = !auth.perms.has("refunds");
+  const security = getBranchSecurityConfig(tx, auth.branchId);
+  const needsApproval =
+    !auth.perms.has("refunds") ||
+    (security.refundsNeedManager && auth.member.role !== "manager");
   if (needsApproval || opts.approvalToken) {
     const consumed = consumeApprovalToken(tx, {
       token: opts.approvalToken,
@@ -545,12 +539,10 @@ export function reprintBill(
   return db.transaction((tx) => {
     const { auth, billId, input } = opts;
     const bill = getBillById(tx, auth.branchId, billId);
-    const settingsRow = getSettingsRow(tx, auth.branchId);
-    const security = parseJsonObject(settingsRow.securityConfigJson);
-    const reprintNeedsPin = security.reprintNeedsPin !== false;
+    const security = getBranchSecurityConfig(tx, auth.branchId);
 
     let approvedById: string | null = null;
-    const needsApproval = reprintNeedsPin && auth.member.role !== "manager";
+    const needsApproval = security.reprintNeedsPin && auth.member.role !== "manager";
     if (needsApproval || opts.approvalToken) {
       const consumed = consumeApprovalToken(tx, {
         token: opts.approvalToken,

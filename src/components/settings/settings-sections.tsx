@@ -9,7 +9,7 @@ import { toast } from "@/lib/toast";
 import type { PayMethod, Settings } from "@/lib/settings";
 import { cn } from "@/lib/utils";
 import { Chips, Group, LINK_ACTION, MUTED, NumField, PILL, Row, Segmented, SelectField, StatusBadge, TextField, Toggle } from "./settings-bits";
-import { BackupGroups, BranchesPage, ConnectRow, NotifyPage, ProfilePage, ReceiptPage, RolesPage, ThemeRow, type PageProps } from "./settings-pages";
+import { BackupGroups, BranchesPage, NotifyPage, ProfilePage, ReceiptPage, RolesPage, ThemeRow, type PageProps } from "./settings-pages";
 
 /* The fifteen pages of Settings. Each is a stack of grouped cards of label-left / control-right rows. */
 
@@ -24,10 +24,7 @@ const KINDS = [
 export function GeneralPage({ s, set }: PageProps) {
   return (
     <>
-      <Group title="Language & region">
-        <Row label="POS language" help="Buttons and menus on the tills.">
-          <Segmented label="POS language" value={s.language} onChange={(v) => set("language", v)} options={[{ v: "en", label: "English" }, { v: "ur", label: "اردو" }]} />
-        </Row>
+      <Group title="Region">
         <Row label="Currency" help="Pakistani rupee. All prices and reports use it.">
           <span className="inline-flex h-10 items-center rounded-[12px] bg-[#f3f0ec] px-3.5 text-[13.5px] font-semibold text-[#57534e] dark:bg-white/[0.06] dark:text-white/70">Rs · PKR</span>
         </Row>
@@ -36,9 +33,6 @@ export function GeneralPage({ s, set }: PageProps) {
         </Row>
         <Row label="Time format" help={s.timeFormat === "12" ? "8:42 PM" : "20:42"}>
           <Segmented label="Time format" value={s.timeFormat} onChange={(v) => set("timeFormat", v)} options={[{ v: "12", label: "12-hour" }, { v: "24", label: "24-hour" }]} />
-        </Row>
-        <Row label="Week starts on" help="For weekly reports and staff rotas.">
-          <Segmented label="Week starts on" value={s.weekStarts} onChange={(v) => set("weekStarts", v)} options={[{ v: "mon", label: "Monday" }, { v: "sat", label: "Saturday" }, { v: "sun", label: "Sunday" }]} />
         </Row>
       </Group>
 
@@ -94,9 +88,6 @@ export function OrdersPage(p: PageProps) {
         <Row label="Hold orders" help="Park an order and finish it later, for guests still deciding.">
           <Toggle on={s.holdOrders} onChange={(v) => set("holdOrders", v)} label="Hold orders" />
         </Row>
-        <Row label="Cancelling needs a reason" help="Shown later in the Refunds & voids report.">
-          <Toggle on={s.cancelNeedsReason} onChange={(v) => set("cancelNeedsReason", v)} label="Cancelling needs a reason" />
-        </Row>
         <Row label="Quoted waiting time" help="What the cashier tells takeaway and delivery guests.">
           <NumField label="Quoted waiting time" value={s.prepEstimate} max={180} onChange={(v) => set("prepEstimate", v)} unit="min" />
         </Row>
@@ -137,12 +128,18 @@ export function TablesPage({ s, set }: PageProps) {
         </Row>
       </Group>
 
-      <Group title="Timing">
+      <Group title="Timing & deposits">
         <Row label="Table turn target" help="Tables open longer than this are flagged on the floor plan.">
           <NumField label="Table turn target" value={s.turnTarget} max={300} onChange={(v) => set("turnTarget", v)} unit="min" />
         </Row>
         <Row label="Hold a reservation for" help="After this, a no-show table is released.">
           <NumField label="Hold a reservation for" value={s.reservationHold} max={120} onChange={(v) => set("reservationHold", v)} unit="min" />
+        </Row>
+        <Row label="Deposit required from" help="Bookings with at least this many guests ask for a deposit (0 disables).">
+          <NumField label="Deposit required from party size" value={s.depositFromGuests} max={100} onChange={(v) => set("depositFromGuests", v)} unit="guests" w="w-[120px]" />
+        </Row>
+        <Row label="Deposit per guest" help="Suggested deposit collected per guest for large reservations.">
+          <NumField label="Deposit per guest" before="Rs" value={s.depositPerGuest} onChange={(v) => set("depositPerGuest", v)} w="w-[116px]" />
         </Row>
       </Group>
     </>
@@ -185,6 +182,8 @@ export function MenuPage({ s, set }: PageProps) {
 
 export function BillingPage(p: PageProps) {
   const { s, set } = p;
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
   return (
     <>
       <Group title="Bills">
@@ -197,8 +196,8 @@ export function BillingPage(p: PageProps) {
         <Row label="Split bills" help="By item, by seat or into equal parts.">
           <Toggle on={s.splitBill} onChange={(v) => set("splitBill", v)} label="Split bills" />
         </Row>
-        <Row label="Reprinting a bill needs a manager PIN">
-          <Toggle on={s.reprintNeedsPin} onChange={(v) => set("reprintNeedsPin", v)} label="Reprinting a bill needs a manager PIN" />
+        <Row label="Reprinting a bill needs a manager PIN" help={isManager ? "Protects closed receipts from unauthorized reprints." : "Only managers can change this rule."}>
+          <Toggle on={s.reprintNeedsPin} disabled={!isManager} onChange={(v) => set("reprintNeedsPin", v)} label="Reprinting a bill needs a manager PIN" />
         </Row>
       </Group>
       <ReceiptPage {...p} />
@@ -208,11 +207,11 @@ export function BillingPage(p: PageProps) {
 
 /* ------------------------------------------------------------ 7 · payments */
 
-const METHODS: { k: PayMethod; label: string; help: string }[] = [
+const METHODS: { k: PayMethod; label: string; help: string; manual?: boolean }[] = [
   { k: "cash", label: "Cash", help: "Always on at the counter." },
   { k: "card", label: "Debit & credit card", help: "Through the bank card machine." },
-  { k: "jazzcash", label: "JazzCash", help: "Wallet or QR." },
-  { k: "easypaisa", label: "Easypaisa", help: "Wallet or QR." },
+  { k: "jazzcash", label: "JazzCash", help: "Manual record — verify the transfer on your phone.", manual: true },
+  { k: "easypaisa", label: "Easypaisa", help: "Manual record — verify the transfer on your phone.", manual: true },
   { k: "bank", label: "Bank transfer", help: "Raast or IBFT, checked by the cashier." },
   { k: "credit", label: "On account", help: "Regular customers pay later, up to their limit." },
 ];
@@ -224,20 +223,16 @@ export function PaymentsPage(p: PageProps) {
       <Group title="Accepted at the till">
         {METHODS.map((m) => (
           <Row key={m.k} label={m.label} help={m.help}>
+            {m.manual && <StatusBadge on={false} offText="Manual record" />}
             <Toggle on={s.methods[m.k]} disabled={m.k === "cash"} onChange={(v) => set("methods", { ...s.methods, [m.k]: v })} label={`Accept ${m.label}`} />
           </Row>
         ))}
-      </Group>
-
-      <Group title="Wallets">
-        <ConnectRow {...p} app="jazzcash" label="JazzCash merchant" help="Payments are matched to the bill automatically." />
-        <ConnectRow {...p} app="easypaisa" label="Easypaisa merchant" help="Payments are matched to the bill automatically." />
+        <Row label="Foodpanda" help="Manual record — no live Foodpanda API sync in this version.">
+          <StatusBadge on={false} offText="Manual record" />
+        </Row>
       </Group>
 
       <Group title="At the counter">
-        <Row label="Open the drawer on cash payments">
-          <Toggle on={s.drawerOnCash} onChange={(v) => set("drawerOnCash", v)} label="Open the drawer on cash payments" />
-        </Row>
         <Row label="Quick cash buttons" help="Rs 500, 1,000 and 5,000 buttons, and the change worked out.">
           <Toggle on={s.quickCash} onChange={(v) => set("quickCash", v)} label="Quick cash buttons" />
         </Row>
@@ -342,6 +337,7 @@ export function DevicesPage({ s, set }: PageProps) {
   const [newAddress, setNewAddress] = useState("");
   const [newKick, setNewKick] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
   const [addressDrafts, setAddressDrafts] = useState<Record<string, string>>({});
   const [testState, setTestState] = useState<Record<string, { ok: boolean; error?: string }>>({});
 
@@ -387,6 +383,20 @@ export function DevicesPage({ s, set }: PageProps) {
     setBusyId(pr.id);
     try {
       await apiPatch(`/api/printers/${encodeURIComponent(pr.id)}`, patch);
+      if (patch.name !== undefined) {
+        setNameDrafts((prev) => {
+          const next = { ...prev };
+          delete next[pr.id];
+          return next;
+        });
+      }
+      if (patch.address !== undefined) {
+        setAddressDrafts((prev) => {
+          const next = { ...prev };
+          delete next[pr.id];
+          return next;
+        });
+      }
       refreshPrinters();
     } catch (err) {
       toast.error(err instanceof ApiClientError ? err.message : `Could not update ${pr.name}`);
@@ -495,11 +505,17 @@ export function DevicesPage({ s, set }: PageProps) {
                 onChange={setNewAddress}
                 w="w-full sm:w-[180px]"
               />
+              {newPrints === "receipt" && (
+                <label className="inline-flex items-center gap-2 text-[12px] font-medium text-[#57534e] dark:text-white/70">
+                  <Toggle on={newKick} onChange={setNewKick} label="Kick cash drawer" />
+                  Drawer
+                </label>
+              )}
               <button
                 type="button"
                 disabled={busyId === "new" || !newName.trim()}
                 onClick={() => void addPrinter()}
-                className={cn(PILL, "bg-[#ea580c] text-white ring-0 hover:bg-[#c2410c] disabled:opacity-50")}
+                className={cn(PILL, "bg-[#ea580c] text-white ring-0 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#c2410c] active:scale-[0.97] disabled:opacity-50")}
               >
                 Add
               </button>
@@ -507,12 +523,24 @@ export function DevicesPage({ s, set }: PageProps) {
           </Row>
         )}
 
-        {serverPrinters.length === 0 ? (
-          <Row label="No printers configured" help="Add a LAN (:9100) or USB thermal printer for receipts or kitchen stations.">
-            <span className={cn("text-[12.5px]", MUTED)}>{printersQuery.isLoading ? "Loading…" : "0 printers"}</span>
+        {printersQuery.isError ? (
+          <Row label="Could not load printers" help={printersQuery.error instanceof Error ? printersQuery.error.message : "Check server connection and try again."}>
+            <button
+              type="button"
+              onClick={() => void printersQuery.refetch()}
+              className={cn(PILL, "transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
+            >
+              Retry
+            </button>
+          </Row>
+        ) : serverPrinters.length === 0 ? (
+          <Row label="No printers configured" help="Add a LAN (:9100) or USB (/dev/usb/lp0) thermal printer for receipts or kitchen stations.">
+            <span className={cn("text-[12.5px] tabular-nums", MUTED)}>{printersQuery.isLoading ? "Loading…" : "0 printers"}</span>
           </Row>
         ) : (
           serverPrinters.map((pr) => {
+            const draftName = nameDrafts[pr.id] ?? pr.name;
+            const nameDirty = draftName.trim() !== "" && draftName.trim() !== pr.name;
             const draftAddr = addressDrafts[pr.id] ?? pr.address;
             const addrDirty = draftAddr.trim() !== pr.address;
             const lastTest = testState[pr.id];
@@ -525,7 +553,28 @@ export function DevicesPage({ s, set }: PageProps) {
                     <span className="grid size-7 shrink-0 place-items-center rounded-[9px] bg-[#eef1f6] text-[#55698a] dark:bg-[#3f5f8f]/20 dark:text-[#a5b8d6]">
                       <PrinterIcon className="size-[15px]" strokeWidth={1.9} />
                     </span>
-                    {pr.name}
+                    {canManage ? (
+                      <span className="flex flex-wrap items-center gap-2">
+                        <TextField
+                          label={`Printer name for ${pr.name}`}
+                          value={draftName}
+                          onChange={(v) => setNameDrafts((prev) => ({ ...prev, [pr.id]: v }))}
+                          w="w-[170px]"
+                        />
+                        {nameDirty && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void patchPrinter(pr, { name: draftName.trim() })}
+                            className={cn(PILL, "bg-[#ea580c] text-white ring-0 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#c2410c] active:scale-[0.97]")}
+                          >
+                            Save
+                          </button>
+                        )}
+                      </span>
+                    ) : (
+                      pr.name
+                    )}
                   </span>
                 }
                 help={
@@ -551,6 +600,24 @@ export function DevicesPage({ s, set }: PageProps) {
 
                   {canManage && (
                     <>
+                      <SelectField
+                        label={`${pr.name} role`}
+                        value={pr.prints}
+                        onChange={(v) => {
+                          const role = v as PrinterPrintsRole;
+                          void patchPrinter(pr, {
+                            prints: role,
+                            kickDrawer: role === "receipt" ? pr.kickDrawer : false,
+                          });
+                        }}
+                        options={PRINTER_ROLES}
+                      />
+                      <Segmented
+                        label={`${pr.name} connection`}
+                        value={pr.linkType}
+                        onChange={(v) => void patchPrinter(pr, { linkType: v as "LAN" | "USB" })}
+                        options={[{ v: "LAN", label: "LAN" }, { v: "USB", label: "USB" }]}
+                      />
                       <TextField
                         label={`${pr.name} address`}
                         placeholder={pr.linkType === "LAN" ? "192.168.1.201:9100" : "/dev/usb/lp0"}
@@ -563,7 +630,7 @@ export function DevicesPage({ s, set }: PageProps) {
                           type="button"
                           disabled={isBusy}
                           onClick={() => void patchPrinter(pr, { address: draftAddr.trim() })}
-                          className={cn(PILL, "bg-[#ea580c] text-white ring-0 hover:bg-[#c2410c]")}
+                          className={cn(PILL, "bg-[#ea580c] text-white ring-0 transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#c2410c] active:scale-[0.97]")}
                         >
                           Save
                         </button>
@@ -574,12 +641,23 @@ export function DevicesPage({ s, set }: PageProps) {
                         onChange={(v) => void patchPrinter(pr, { paperWidth: v === "58" ? 58 : 80 })}
                         options={[{ v: "58", label: "58" }, { v: "80", label: "80" }]}
                       />
+                      {pr.prints === "receipt" && (
+                        <label className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#57534e] dark:text-white/70">
+                          <Toggle
+                            on={pr.kickDrawer}
+                            disabled={isBusy}
+                            onChange={(v) => void patchPrinter(pr, { kickDrawer: v })}
+                            label={`${pr.name} kick cash drawer`}
+                          />
+                          Drawer
+                        </label>
+                      )}
                     </>
                   )}
 
                   <button
                     type="button"
-                    className={PILL}
+                    className={cn(PILL, "transition-[background-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]")}
                     disabled={!canTest || isBusy}
                     onClick={() => void runTestPrint(pr)}
                   >
@@ -599,7 +677,7 @@ export function DevicesPage({ s, set }: PageProps) {
                         disabled={isBusy}
                         aria-label={`Delete ${pr.name}`}
                         onClick={() => void removePrinter(pr)}
-                        className="grid size-8 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                        className="grid size-8 place-items-center rounded-full text-muted-foreground transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-destructive/10 hover:text-destructive active:scale-[0.97]"
                       >
                         <Trash2 className="size-3.5" />
                       </button>
@@ -613,11 +691,8 @@ export function DevicesPage({ s, set }: PageProps) {
       </Group>
 
       <Group title="Other devices">
-        <Row label="Cash drawer opens" help="The drawer is wired to the counter printer.">
+        <Row label="Cash drawer opens" help="The drawer is wired to the receipt printer marked Cash drawer above.">
           <Segmented label="Cash drawer opens" value={s.drawerKick} onChange={(v) => set("drawerKick", v)} options={[{ v: "cash", label: "On Cash Only" }, { v: "all", label: "Every Payment" }, { v: "never", label: "Never" }]} />
-        </Row>
-        <Row label="Customer display" help="A second screen facing the guest shows the order and total. Needs the server version; saved for later.">
-          <Toggle on={s.customerDisplay} onChange={(v) => set("customerDisplay", v)} label="Customer display" />
         </Row>
       </Group>
     </>
@@ -632,12 +707,6 @@ export function StaffPage(p: PageProps) {
     <>
       <RolesPage {...p} />
       <Group title="Attendance">
-        <Row label="Clock in with a PIN" help="Each person types their own PIN on the till to start a shift.">
-          <Toggle on={s.clockInPin} onChange={(v) => set("clockInPin", v)} label="Clock in with a PIN" />
-        </Row>
-        <Row label="Clock everyone out at" help="For anyone who forgot, so the timecard stays right." htmlFor="st-out">
-          <TextField id="st-out" label="Clock everyone out at" type="time" w="w-[130px]" value={s.autoClockOut} onChange={(v) => set("autoClockOut", v)} />
-        </Row>
         <Row label="Paid breaks" help={s.paidBreaks ? "Breaks count as working time." : "Breaks are taken off the hours worked."}>
           <Toggle on={s.paidBreaks} onChange={(v) => set("paidBreaks", v)} label="Paid breaks" />
         </Row>
@@ -664,12 +733,9 @@ export function InventoryPage({ s, set }: PageProps) {
         </Row>
       </Group>
 
-      <Group title="Alerts & counts">
+      <Group title="Alerts & waste">
         <Row label="Low stock alert" help="When an item falls below this share of its usual level.">
           <NumField label="Low stock alert" value={s.lowStockPct} max={100} onChange={(v) => set("lowStockPct", v)} unit="%" />
-        </Row>
-        <Row label="Count stock" help="A reminder to count the store and correct the figures.">
-          <Segmented label="Count stock" value={s.countEvery} onChange={(v) => set("countEvery", v)} options={[{ v: "daily", label: "Daily" }, { v: "weekly", label: "Weekly" }, { v: "monthly", label: "Monthly" }]} />
         </Row>
         <Row label="Waste needs a reason" help="Spoiled, burnt or dropped, for the waste report.">
           <Toggle on={s.wasteNeedsReason} disabled={off} onChange={(v) => set("wasteNeedsReason", v)} label="Waste needs a reason" />
@@ -682,6 +748,8 @@ export function InventoryPage({ s, set }: PageProps) {
 /* ------------------------------------------------------------ 13 · discounts & promotions */
 
 export function DiscountsPage({ s, set }: PageProps) {
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
   const [next, setNext] = useState(25);
   const presets = [...s.discountPresets].sort((a, b) => a - b);
   return (
@@ -707,11 +775,8 @@ export function DiscountsPage({ s, set }: PageProps) {
             )}
           </span>
         </Row>
-        <Row label="Largest discount without a PIN" help="Bigger discounts ask for a manager PIN.">
-          <NumField label="Largest discount without a PIN" value={s.discountMax} max={100} onChange={(v) => set("discountMax", v)} unit="%" />
-        </Row>
-        <Row label="Staff meal discount" help="On orders rung up for staff.">
-          <NumField label="Staff meal discount" value={s.staffMeal} max={100} onChange={(v) => set("staffMeal", v)} unit="%" />
+        <Row label="Largest discount without a PIN" help={isManager ? "Bigger discounts ask for a manager PIN." : "Only managers can change this limit."}>
+          <NumField label="Largest discount without a PIN" disabled={!isManager} value={s.discountMax} max={100} onChange={(v) => isManager && set("discountMax", v)} unit="%" />
         </Row>
       </Group>
 
@@ -738,6 +803,9 @@ export function DiscountsPage({ s, set }: PageProps) {
           <NumField label="Points per Rs 100" value={s.loyaltyRate} max={10} onChange={(v) => set("loyaltyRate", Math.max(1, v))} unit="pt" w="w-[84px]" />
           <Toggle on={s.loyalty} onChange={(v) => set("loyalty", v)} label="Loyalty points" />
         </Row>
+        <Row label="Max bill paid with points" help="Caps how much of a single bill can be redeemed with loyalty points.">
+          <NumField label="Max loyalty redemption percent" value={s.loyaltyMaxRedeemPct} max={100} onChange={(v) => set("loyaltyMaxRedeemPct", v)} unit="%" w="w-[92px]" />
+        </Row>
       </Group>
     </>
   );
@@ -746,27 +814,19 @@ export function DiscountsPage({ s, set }: PageProps) {
 /* ------------------------------------------------------------ 14 · notifications */
 
 export function NotificationsPage(p: PageProps) {
-  return (
-    <>
-      <NotifyPage {...p} />
-      <Group title="Channels">
-        <ConnectRow {...p} app="whatsapp" label="WhatsApp Business" help="Sends receipts to guests and alerts to managers." />
-        <Row label="Accounts email" help={p.s.email}>
-          <StatusBadge on onText="Verified" />
-        </Row>
-      </Group>
-    </>
-  );
+  return <NotifyPage {...p} />;
 }
 
 /* ------------------------------------------------------------ 15 · security & privacy */
 
 export function SecurityPage(p: PageProps) {
   const { s, set } = p;
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
   const [signingOutAll, setSigningOutAll] = useState(false);
 
   const signOutAll = async () => {
-    if (signingOutAll) return;
+    if (!isManager || signingOutAll) return;
     setSigningOutAll(true);
     try {
       const res = await apiPost<{ revokedCount: number }>("/api/auth/logout", { all: true });
@@ -788,20 +848,20 @@ export function SecurityPage(p: PageProps) {
   return (
     <>
       <Group title="Sign-in">
+        {!isManager && (
+          <Row label="Manager only" help="Only managers can change security settings or sign out other tills." />
+        )}
         <Row label="Lock the till after" help="When nobody uses it for this long. The next person signs in with their PIN.">
-          <Segmented label="Lock the till after" value={s.autoLock} onChange={(v) => set("autoLock", v)} options={[{ v: "1", label: "1 min" }, { v: "5", label: "5 min" }, { v: "15", label: "15 min" }, { v: "off", label: "Never" }]} />
+          <Segmented label="Lock the till after" value={s.autoLock} onChange={(v) => isManager && set("autoLock", v)} options={[{ v: "1", label: "1 min" }, { v: "5", label: "5 min" }, { v: "15", label: "15 min" }, { v: "off", label: "Never" }]} />
         </Row>
         <Row label="Staff PIN length">
-          <Segmented label="Staff PIN length" value={s.pinLength} onChange={(v) => set("pinLength", v)} options={[{ v: "4", label: "4 digits" }, { v: "6", label: "6 digits" }]} />
-        </Row>
-        <Row label="Two-step sign-in for owners" help="A code by SMS when an owner signs in on a new device.">
-          <Toggle on={s.ownerTwoStep} onChange={(v) => set("ownerTwoStep", v)} label="Two-step sign-in for owners" />
+          <Segmented label="Staff PIN length" value={s.pinLength} onChange={(v) => isManager && set("pinLength", v)} options={[{ v: "4", label: "4 digits" }, { v: "6", label: "6 digits" }]} />
         </Row>
         <Row label="Signed-in tills" help="Signs out every other till and kitchen screen on this branch.">
           <button
             type="button"
-            disabled={signingOutAll}
-            className={cn(PILL, "text-[#b42318] hover:ring-[#fecdca] dark:text-[#fca5a5] dark:hover:ring-red-400/30")}
+            disabled={!isManager || signingOutAll}
+            className={cn(PILL, "text-[#b42318] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:ring-[#fecdca] active:scale-[0.97] dark:text-[#fca5a5] dark:hover:ring-red-400/30")}
             onClick={() => void signOutAll()}
           >
             <LogOut className="size-3.5" /> {signingOutAll ? "Signing out…" : "Sign out all"}
@@ -810,8 +870,8 @@ export function SecurityPage(p: PageProps) {
       </Group>
 
       <Group title="Privacy">
-        <Row label="Hide customer phone numbers" help="Shown as 0300 ••• 4412 on receipts and to staff without the Customers permission.">
-          <Toggle on={s.maskPhones} onChange={(v) => set("maskPhones", v)} label="Hide customer phone numbers" />
+        <Row label="Hide customer phone numbers" help="Shown as 0300 •••• 412 on receipts and to staff without the Customers permission.">
+          <Toggle on={s.maskPhones} disabled={!isManager} onChange={(v) => set("maskPhones", v)} label="Hide customer phone numbers" />
         </Row>
         <Row label="Activity log" help="Every void, refund, discount and setting change is recorded with who did it. Always on.">
           <StatusBadge on onText="Recording" />

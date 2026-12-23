@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import {
   Armchair,
@@ -26,7 +27,11 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import { apiGet } from "@/lib/api-client";
+import { uploadResizedImage } from "@/lib/image-resize";
+import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
+import { useDashboard } from "@/components/dashboard/dashboard-context";
 import {
   changedKeys,
   getSettings,
@@ -60,6 +65,11 @@ import {
 import { SEARCH_BOX, SEARCH_INPUT } from "@/lib/search-style";
 import { ScreenHeading } from "@/components/screen-heading";
 
+interface MissingContext {
+  activeBranchId: string;
+  hasEnabledPrinter: boolean | null;
+}
+
 interface Section {
   id: string;
   /** its name in the list and on its panel */
@@ -71,7 +81,7 @@ interface Section {
   Page: ComponentType<PageProps>;
   Side?: ComponentType<{ s: Settings }>;
   /** what still needs filling in; empty when the section is complete */
-  missing?: (s: Settings) => (string | false)[];
+  missing?: (s: Settings, ctx: MissingContext) => (string | false)[];
 }
 
 const SECTIONS: Section[] = [
@@ -79,30 +89,33 @@ const SECTIONS: Section[] = [
     id: "profile",
     tab: "Restaurant profile",
     about: "Your restaurant's name, contact details, tax registration, address and opening hours.",
-    words: "name logo ntn email phone legal branches gulberg dha johar address hours open",
+    words: "name logo ntn email phone legal branch address hours open",
     icon: Store,
     Page: RestaurantPage,
-    missing: (s) => [
-      !s.name.trim() && "restaurant name",
-      !s.legalName.trim() && "legal name",
-      !s.phone.trim() && "phone",
-      !s.email.trim() && "accounts email",
-      !s.ntn.trim() && "NTN",
-      !s.praNo.trim() && `${s.authority} number`,
-      Object.values(s.branches).some((b) => !b.address.trim() || !b.phone.trim()) && "a branch address or phone",
-    ],
+    missing: (s, ctx) => {
+      const activeBranch = s.branches[ctx.activeBranchId];
+      return [
+        !s.name.trim() && "restaurant name",
+        !s.legalName.trim() && "legal name",
+        !s.phone.trim() && "phone",
+        !s.email.trim() && "accounts email",
+        !s.ntn.trim() && "NTN",
+        !s.praNo.trim() && `${s.authority} number`,
+        activeBranch && (!activeBranch.address.trim() || !activeBranch.phone.trim()) ? "branch address or phone" : false,
+      ];
+    },
   },
-  { id: "general", tab: "General", about: "Language, date and time, the business day and how the POS looks.", words: "language urdu date time format week currency day close theme dark light appearance", icon: SlidersHorizontal, Page: GeneralPage },
+  { id: "general", tab: "General", about: "Date and time, the business day and how the POS looks.", words: "date time format currency day close theme dark light appearance", icon: SlidersHorizontal, Page: GeneralPage },
   {
     id: "orders",
     tab: "Orders",
     about: "Which orders you take, their numbers, and delivery.",
-    words: "dine-in takeaway delivery order number prefix hold cancel foodpanda online minimum radius",
+    words: "dine-in takeaway delivery order number prefix hold minimum radius",
     icon: ClipboardList,
     Page: OrdersPage,
     missing: (s) => [!s.orderTypes.length && "an order type", !s.orderPrefix.trim() && "order number prefix"],
   },
-  { id: "tables", tab: "Tables & dining", about: "How tables, guests and reservations work on the floor.", words: "table floor guests waiter merge move free turn reservation hold", icon: Armchair, Page: TablesPage },
+  { id: "tables", tab: "Tables & dining", about: "How tables, guests and reservations work on the floor.", words: "table floor guests waiter merge move free turn reservation hold deposit", icon: Armchair, Page: TablesPage },
   { id: "menu", tab: "Menu & categories", about: "How dishes show and are ordered on the POS.", words: "menu dish category photos sort sold out 86 modifiers add-ons size open price", icon: BookOpen, Page: MenuPage },
   {
     id: "kitchen",
@@ -113,12 +126,12 @@ const SECTIONS: Section[] = [
     Page: KitchenPage,
     missing: (s) => [s.kdsWarn > s.kdsTarget && "an amber time before the late time"],
   },
-  { id: "inventory", tab: "Inventory", about: "How stock is counted as dishes are sold.", words: "stock inventory recipe low stock count waste deduct", icon: Package, Page: InventoryPage },
+  { id: "inventory", tab: "Inventory", about: "How stock is counted as dishes are sold.", words: "stock inventory recipe low stock waste deduct", icon: Package, Page: InventoryPage },
   {
     id: "billing",
     tab: "Billing & receipt",
     about: "Bill numbers, splitting, and what the printed receipt shows.",
-    words: "bill invoice receipt print split reprint paper logo footer qr waiter copies thermal",
+    words: "bill invoice receipt print split reprint paper logo footer waiter copies thermal",
     icon: ReceiptText,
     Page: BillingPage,
     Side: ReceiptPreview,
@@ -128,32 +141,30 @@ const SECTIONS: Section[] = [
     id: "payments",
     tab: "Payments",
     about: "How guests can pay, and what happens at the counter.",
-    words: "cash card jazzcash easypaisa bank transfer raast on account credit tips drawer",
+    words: "cash card jazzcash easypaisa foodpanda bank transfer raast on account credit tips manual",
     icon: Banknote,
     Page: PaymentsPage,
-    missing: (s) => [s.methods.jazzcash && !s.connected.jazzcash && "connect the JazzCash merchant", s.methods.easypaisa && !s.connected.easypaisa && "connect the Easypaisa merchant"],
   },
   { id: "tax", tab: "Tax & service charges", about: "How tax, service charge and rounding are added to every bill.", words: "pra srb fbr gst sales tax service charge delivery packaging rounding card", icon: Percent, Page: TaxPage, Side: BillExample },
-  { id: "discounts", tab: "Discounts & promotions", about: "Discount buttons, limits, happy hour and loyalty.", words: "discount promo code happy hour staff meal loyalty points offer", icon: BadgePercent, Page: DiscountsPage },
-  { id: "staff", tab: "Staff & permissions", about: "Who can do what on the till, what needs a manager, and attendance.", words: "roles permissions pin void refund manager cashier waiter clock in attendance breaks", icon: Users, Page: StaffPage },
-  { id: "security", tab: "Security & privacy", about: "Signing in, privacy, backups and your data.", words: "security lock pin two-step sign out privacy phone activity log backup export download reset delete", icon: ShieldCheck, Page: SecurityPage },
+  { id: "discounts", tab: "Discounts & promotions", about: "Discount buttons, limits, happy hour and loyalty.", words: "discount promo code happy hour loyalty points offer redeem", icon: BadgePercent, Page: DiscountsPage },
+  { id: "staff", tab: "Staff & permissions", about: "Who can do what on the till, what needs a manager, and breaks.", words: "roles permissions pin void refund manager cashier waiter approval expense breaks", icon: Users, Page: StaffPage },
+  { id: "security", tab: "Security & privacy", about: "Signing in, privacy, backups and your data.", words: "security lock pin sign out privacy phone activity log backup export download reset", icon: ShieldCheck, Page: SecurityPage },
   {
     id: "devices",
     tab: "Printers & devices",
-    about: "Receipt and kitchen printers, the cash drawer and the customer display.",
-    words: "printer test print cash drawer customer display usb lan bluetooth offline",
+    about: "Receipt and kitchen printers and the cash drawer.",
+    words: "printer test print cash drawer usb lan escpos",
     icon: Printer,
     Page: DevicesPage,
-    missing: (s) => [!s.printers.some((p) => p.on) && "a printer that is switched on"],
+    missing: (_s, ctx) => [ctx.hasEnabledPrinter === false && "an enabled printer"],
   },
   {
     id: "notifications",
     tab: "Notifications",
-    about: "Which alerts managers get, and where.",
-    words: "alerts whatsapp email late stock reservation day close refunds",
+    about: "Which in-app alerts managers receive.",
+    words: "alerts in app late stock reservation day close refunds",
     icon: Bell,
     Page: NotificationsPage,
-    missing: (s) => [Object.values(s.notify).some((ch) => ch.includes("wa")) && !s.connected.whatsapp && "connect WhatsApp Business"],
   },
 ];
 
@@ -168,7 +179,8 @@ const TABS: { id: string; label: string; sections: string[] }[] = [
 
 const byId = (id: string) => SECTIONS.find((x) => x.id === id)!;
 const tabOf = (id: string) => TABS.find((t) => t.sections.includes(id))!;
-const missingIn = (sec: Section, s: Settings) => (sec.missing?.(s).filter(Boolean) as string[] | undefined) ?? [];
+const missingIn = (sec: Section, s: Settings, ctx: MissingContext) =>
+  (sec.missing?.(s, ctx).filter(Boolean) as string[] | undefined) ?? [];
 
 const noSubscribe = () => () => {};
 
@@ -179,6 +191,8 @@ export function SettingsScreen() {
 }
 
 function Screen() {
+  const session = useSession();
+  const { branch } = useDashboard();
   // ?s=tax opens a section directly
   const initial = new URLSearchParams(window.location.search).get("s");
   const [active, setActive] = useState(() => (SECTIONS.some((x) => x.id === initial) ? initial! : "profile"));
@@ -189,6 +203,18 @@ function Screen() {
   const [saving, setSaving] = useState(false);
   const savedRef = useRef<Settings>(saved);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const printersQuery = useQuery({
+    queryKey: ["printers", session?.branchId ?? "default"],
+    queryFn: () => apiGet<{ printers: Array<{ enabled: boolean }> }>("/api/printers"),
+    enabled: Boolean(session && !session.locked),
+    staleTime: 15_000,
+  });
+
+  const hasEnabledPrinter = printersQuery.data
+    ? printersQuery.data.printers.some((p) => p.enabled)
+    : null;
+  const activeBranchId = session?.branchId ?? branch.id;
 
   useEffect(() => {
     savedRef.current = saved;
@@ -216,7 +242,13 @@ function Screen() {
   const changed = changedKeys(draft, saved);
   const section = byId(active);
   const tab = tabOf(active);
-  const missing = useMemo(() => Object.fromEntries(SECTIONS.map((x) => [x.id, missingIn(x, draft)])), [draft]);
+  const missing = useMemo(
+    () =>
+      Object.fromEntries(
+        SECTIONS.map((x) => [x.id, missingIn(x, draft, { activeBranchId, hasEnabledPrinter })]),
+      ),
+    [draft, activeBranchId, hasEnabledPrinter],
+  );
   const done = SECTIONS.filter((x) => !missing[x.id].length).length;
 
   const open = (id: string) => {
@@ -273,13 +305,13 @@ function Screen() {
     <div ref={scrollRef} className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
       <div className="p-4 sm:p-6 md:px-px md:pt-px">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-4">
-          <ScreenHeading className="mr-auto" trail={[{ label: "Finance" }, { label: "Settings" }]} title="Settings" description={saved.name.trim() || "Spice Route"} />
+          <ScreenHeading className="mr-auto" trail={[{ label: "Finance" }, { label: "Settings" }]} title="Settings" description={saved.name.trim() || branch.name} />
           <SettingsSearch onOpen={open} />
         </div>
 
         <TabStrip active={tab.id} onPick={(id) => open(lastIn[id] ?? TABS.find((t) => t.id === id)!.sections[0])} />
 
-        {tab.id === "setup" && <RestaurantCard s={draft} set={props.set} done={done} missing={missing} onOpen={open} />}
+        {tab.id === "setup" && <RestaurantCard s={draft} set={props.set} activeBranchId={activeBranchId} branchName={branch.name} done={done} missing={missing} onOpen={open} />}
 
         <div className={cn("mt-5 grid items-start gap-5 lg:grid-cols-[212px_minmax(0,1fr)] lg:gap-6", Side && "xl:grid-cols-[212px_minmax(0,1fr)_272px]")}>
           <SectionList items={items} active={active} missing={missing} onPick={open} />
@@ -515,48 +547,53 @@ function SectionList({ items, active, missing, onPick }: { items: Section[]; act
 
 /* ------------------------------------------------------------ the restaurant card */
 
-/** Shrinks a picked picture to a 160 px square (cropped to fill), small enough to keep with the settings. */
-function readLogo(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      const size = 160;
-      const canvas = document.createElement("canvas");
-      canvas.width = canvas.height = size;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return reject(new Error("no canvas"));
-      const k = Math.max(size / img.width, size / img.height);
-      ctx.drawImage(img, (size - img.width * k) / 2, (size - img.height * k) / 2, img.width * k, img.height * k);
-      URL.revokeObjectURL(url);
-      resolve(canvas.toDataURL("image/webp", 0.9));
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("not an image"));
-    };
-    img.src = url;
-  });
-}
-
-function RestaurantCard({ s, set, done, missing, onOpen }: { s: Settings; set: PageProps["set"]; done: number; missing: Record<string, string[]>; onOpen: (id: string) => void }) {
+function RestaurantCard({
+  s,
+  set,
+  activeBranchId,
+  branchName,
+  done,
+  missing,
+  onOpen,
+}: {
+  s: Settings;
+  set: PageProps["set"];
+  activeBranchId: string;
+  branchName: string;
+  done: number;
+  missing: Record<string, string[]>;
+  onOpen: (id: string) => void;
+}) {
   const file = useRef<HTMLInputElement>(null);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
   const total = SECTIONS.length;
   const pct = Math.round((done / total) * 100);
-  const open = Object.values(s.branches).filter((b) => b.open).length;
-  const branchCount = Object.keys(s.branches).length;
-  const state = open === branchCount ? "taking orders" : open === 0 ? "closed" : `${open} of ${branchCount} branches taking orders`;
+  const activeBranch = s.branches[activeBranchId];
+  const state = activeBranch ? (activeBranch.open ? `${branchName} taking orders` : `${branchName} closed`) : branchName;
   const next = SECTIONS.find((x) => missing[x.id].length);
-  const name = s.name.trim() || "Spice Route";
+  const name = s.name.trim() || branchName;
 
   const pickLogo = async (f: File | undefined) => {
-    if (!f) return;
-    if (!f.type.startsWith("image/")) return toast.error("That file is not a picture", { description: "Pick a PNG, JPG or WebP logo." });
-    if (f.size > 8 * 1024 * 1024) return toast.error("That picture is too big", { description: "Pick one under 8 MB." });
+    if (!f || uploadingLogo) return;
+    if (!f.type.startsWith("image/")) {
+      toast.error("That file is not a picture", { description: "Pick a PNG, JPG or WebP logo." });
+      return;
+    }
+    if (f.size > 5 * 1024 * 1024) {
+      toast.error("That picture is too big", { description: "Pick one under 5 MB." });
+      return;
+    }
+    setUploadingLogo(true);
     try {
-      set("logo", await readLogo(f));
-    } catch {
-      toast.error("Could not read that picture");
+      const url = await uploadResizedImage(f, { maxLongSide: 256, quality: 0.9 });
+      set("logo", url);
+      toast.success("Logo uploaded", { description: "Press Save to apply it across tills." });
+    } catch (err) {
+      toast.error("Could not upload logo", {
+        description: err instanceof Error ? err.message : "Please try again.",
+      });
+    } finally {
+      setUploadingLogo(false);
     }
   };
 
@@ -565,10 +602,11 @@ function RestaurantCard({ s, set, done, missing, onOpen }: { s: Settings; set: P
       <div className="flex items-center gap-4 py-4">
         <button
           type="button"
+          disabled={uploadingLogo}
           onClick={() => file.current?.click()}
           aria-label={s.logo ? "Change the restaurant logo" : "Add a restaurant logo"}
           title={s.logo ? "Change logo" : "Add logo"}
-          className="group relative size-14 shrink-0 rounded-full focus-visible:ring-2 focus-visible:ring-[#ea580c]/45 focus-visible:ring-offset-2 focus-visible:outline-none"
+          className="group relative size-14 shrink-0 rounded-full transition-transform duration-150 ease-[var(--ease-out)] active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-[#ea580c]/45 focus-visible:ring-offset-2 focus-visible:outline-none disabled:opacity-60"
         >
           {s.logo ? (
             // eslint-disable-next-line @next/next/no-img-element

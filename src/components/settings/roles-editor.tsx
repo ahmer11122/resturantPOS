@@ -10,6 +10,7 @@ import { useStaff } from "@/components/staff/staff-store";
 import { Access, PERM_ICON } from "@/components/staff/member-panel";
 import { EmpId, MemberAvatar, StatusPill } from "@/components/staff/staff-bits";
 import { useDashboard } from "@/components/dashboard/dashboard-context";
+import { useSession } from "@/lib/session";
 import { PERMS, statusOf, TEAM_OF_ROLE, TEAMS, type Member, type Perm, type RoleId, type TeamId } from "@/lib/staff-data";
 import { phoneText } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
@@ -126,7 +127,9 @@ export function RolesGroups() {
 /* ------------------------------------------------------------ one role */
 
 function RoleEditor({ roleId }: { roleId: RoleId }) {
-  const { roles, members, roleOf, setRolePerm, saveAccess, canManageStaff } = useStaff();
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
+  const { roles, members, roleOf, setRolePerm, saveAccess } = useStaff();
   const { now } = useDashboard();
   const role = roleOf(roleId)!;
   const [tab, setTab] = useState<"perms" | "people">("people");
@@ -134,14 +137,14 @@ function RoleEditor({ roleId }: { roleId: RoleId }) {
   const [busy, setBusy] = useState(false);
   const list = members.filter((m) => m.role === roleId);
   const others = members.filter((m) => m.role !== roleId && m.active);
-  const locked = roleId === "manager" || !canManageStaff || busy;
+  const locked = roleId === "manager" || !isManager || busy;
   const team = TEAM_OF_ROLE[roleId];
 
   const picked = person ? members.find((m) => m.id === person) : undefined;
   if (picked) return <PersonView m={picked} now={now?.getTime() ?? 0} onBack={() => setPerson(null)} />;
 
   const flip = async (p: (typeof PERMS)[number], on: boolean) => {
-    if (!canManageStaff || busy) return;
+    if (!isManager || busy) return;
     setBusy(true);
     try {
       await setRolePerm(roleId, p.id, on);
@@ -157,7 +160,7 @@ function RoleEditor({ roleId }: { roleId: RoleId }) {
 
   const moveIn = async (id: string) => {
     const m = members.find((x) => x.id === id);
-    if (!m || !canManageStaff || busy) return;
+    if (!m || !isManager || busy) return;
     const from = roleOf(m.role)?.name;
     setBusy(true);
     try {
@@ -223,8 +226,8 @@ function RoleEditor({ roleId }: { roleId: RoleId }) {
           </ul>
           <p className={cn("mx-6 my-4 flex gap-2 rounded-xl bg-[#faf8f5] px-3.5 py-3 text-[12.5px] leading-[18px] dark:bg-white/[0.03]", MUTED)}>
             <Lock className="mt-0.5 size-3.5 shrink-0 text-[#ea580c]" />
-            {!canManageStaff
-              ? "Only team members with permission to manage staff can change role permissions."
+            {!isManager
+              ? "Only managers can change role permissions."
               : roleId === "manager"
                 ? "Managers always keep every permission, so nobody gets locked out of the till."
                 : `Changes apply to everyone in the ${role.name} role at once. To change one person only, open them under People.`}
@@ -263,7 +266,7 @@ function RoleEditor({ roleId }: { roleId: RoleId }) {
               <p className="mb-2 flex items-center gap-1.5 text-[12.5px] font-semibold">
                 <UserPlus className="size-3.5" /> Give someone the {role.name} role
               </p>
-              <Select value="" onValueChange={(v) => void moveIn(v)} disabled={!canManageStaff || busy}>
+              <Select value="" onValueChange={(v) => void moveIn(v)} disabled={!isManager || busy}>
                 <SelectTrigger className="h-10! w-full rounded-full px-4" aria-label={`Move someone into ${role.name}`}>
                   <SelectValue placeholder="Pick a person from another role" />
                 </SelectTrigger>

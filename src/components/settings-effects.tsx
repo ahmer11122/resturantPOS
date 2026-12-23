@@ -7,16 +7,11 @@ import { notifiesInApp, useSettings } from "@/lib/use-settings";
 
 /**
  * Settings that act on the whole app rather than one screen, mounted once in the shell:
- * the page language, the restaurant name in the browser tab, and the in-app "order running late" alert.
+ * the restaurant name in the browser tab, and the in-app "order running late" alert.
  */
 export function SettingsEffects() {
   const s = useSettings();
   const { lateTickets } = useKitchen();
-
-  // Settings › General › language
-  useEffect(() => {
-    document.documentElement.lang = s.language === "ur" ? "ur" : "en";
-  }, [s.language]);
 
   // Settings › Restaurant profile › name, in the browser tab ("Reports · Spice Route")
   useEffect(() => {

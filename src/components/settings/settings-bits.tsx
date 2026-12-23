@@ -94,32 +94,36 @@ export function Segmented<T extends string>({ value, options, onChange, label }:
 }
 
 /** A whole-number field with a unit before ("Rs") or after ("min"). */
-export function NumField({ value, onChange, unit, before, w = "w-[92px]", max, label, id }: { value: number; onChange: (n: number) => void; unit?: string; before?: string; w?: string; max?: number; label: string; id?: string }) {
+export function NumField({ value, onChange, unit, before, w = "w-[92px]", max, label, id, disabled }: { value: number; onChange: (n: number) => void; unit?: string; before?: string; w?: string; max?: number; label: string; id?: string; disabled?: boolean }) {
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState("");
   const clamp = (n: number) => (max !== undefined ? Math.min(max, n) : n);
   return (
-    <span className={cn("flex h-[38px] items-center gap-1.5 px-3.5", FIELD, w)}>
+    <span className={cn("flex h-[38px] items-center gap-1.5 px-3.5", FIELD, w, disabled && "opacity-45")}>
       {before && <span className="text-[12px] font-medium text-[#a8a29e]">{before}</span>}
       <input
         id={id}
         aria-label={label}
         inputMode="decimal"
+        disabled={disabled}
         value={focused ? draft : value.toLocaleString("en-PK")}
         onFocus={() => {
+          if (disabled) return;
           setFocused(true);
           setDraft(String(value));
         }}
         onChange={(e) => {
+          if (disabled) return;
           const cleaned = cleanMoneyInput(e.target.value, 9);
           setDraft(cleaned);
           onChange(clamp(parseMoney(cleaned)));
         }}
         onBlur={() => {
+          if (disabled) return;
           onChange(clamp(parseMoney(draft)));
           setFocused(false);
         }}
-        className="w-full min-w-0 bg-transparent text-right text-[13.5px] font-semibold tabular-nums outline-none"
+        className="w-full min-w-0 bg-transparent text-right text-[13.5px] font-semibold tabular-nums outline-none disabled:cursor-not-allowed"
       />
       {unit && <span className="text-[12px] font-medium text-[#a8a29e]">{unit}</span>}
     </span>

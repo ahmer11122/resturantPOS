@@ -7,7 +7,10 @@ import { ArrowUpRight, Download, Minus, Plus, RotateCcw } from "lucide-react";
 import { apiGet, apiPost } from "@/lib/api-client";
 import { toast } from "@/lib/toast";
 import { useIsDark, setTheme } from "@/hooks/use-theme";
-import { DEFAULT_SETTINGS, TAX_AUTHORITIES, type BranchId, type Channel, type Settings } from "@/lib/settings";
+import { useDashboard } from "@/components/dashboard/dashboard-context";
+import { useSession } from "@/lib/session";
+import { useServerSettings } from "@/lib/use-settings";
+import { DEFAULT_SETTINGS, TAX_AUTHORITIES, type Settings } from "@/lib/settings";
 import { PAPER } from "@/components/kitchen/kot-paper";
 import { cn } from "@/lib/utils";
 import { RolesGroups } from "./roles-editor";
@@ -37,7 +40,7 @@ export function ProfilePage({ s, set }: PageProps) {
         <Row label="Phone" htmlFor="st-phone">
           <TextField id="st-phone" label="Phone" type="tel" value={s.phone} onChange={(v) => set("phone", v)} />
         </Row>
-        <Row label="Accounts email" help="Day-close reports and invoices are sent here." htmlFor="st-email">
+        <Row label="Accounts email" help="Used as the restaurant contact email. Automatic email sending is not configured yet." htmlFor="st-email">
           <TextField id="st-email" label="Accounts email" type="email" value={s.email} onChange={(v) => set("email", v)} />
         </Row>
       </Group>
@@ -57,34 +60,49 @@ export function ProfilePage({ s, set }: PageProps) {
 
 /* ------------------------------------------------------------ branches */
 
-const BRANCH_NAMES: Record<BranchId, string> = { gulberg: "Gulberg", dha: "DHA Phase 5", johar: "Johar Town" };
-
 export function BranchesPage({ s, set }: PageProps) {
-  const patch = (id: BranchId, change: Partial<Settings["branches"][BranchId]>) => set("branches", { ...s.branches, [id]: { ...s.branches[id], ...change } });
+  const { branch } = useDashboard();
+  const serverSettings = useServerSettings();
+  const serverBranch = serverSettings.data?.branch;
+  const activeId = serverBranch?.id ?? branch.id;
+  const activeName = serverBranch?.name ?? branch.name;
+  const b = s.branches[activeId] ?? {
+    address: serverBranch?.address ?? "",
+    phone: serverBranch?.phone ?? "",
+    opens: serverBranch?.opensAt ?? "12:00",
+    closes: serverBranch?.closesAt ?? "01:00",
+    open: serverBranch?.isOpen ?? true,
+  };
+  const patch = (change: Partial<typeof b>) =>
+    set("branches", { ...s.branches, [activeId]: { ...b, ...change } });
+
   return (
-    <>
-      {(Object.keys(BRANCH_NAMES) as BranchId[]).map((id) => {
-        const b = s.branches[id];
-        return (
-          <Group key={id} title={BRANCH_NAMES[id]} action={<StatusBadge on={b.open} onText="Taking orders" offText="Closed" />}>
-            <Row label="Address" htmlFor={`st-${id}-addr`}>
-              <TextField id={`st-${id}-addr`} label={`${BRANCH_NAMES[id]} address`} w="w-full sm:w-[340px]" value={b.address} onChange={(v) => patch(id, { address: v })} />
-            </Row>
-            <Row label="Phone" htmlFor={`st-${id}-phone`}>
-              <TextField id={`st-${id}-phone`} label={`${BRANCH_NAMES[id]} phone`} type="tel" w="w-full sm:w-[200px]" value={b.phone} onChange={(v) => patch(id, { phone: v })} />
-            </Row>
-            <Row label="Opening hours" help="A closing time after midnight runs into the next day.">
-              <TextField label={`${BRANCH_NAMES[id]} opens`} type="time" w="w-[130px]" value={b.opens} onChange={(v) => patch(id, { opens: v })} />
-              <span className={cn("text-[12.5px]", MUTED)}>to</span>
-              <TextField label={`${BRANCH_NAMES[id]} closes`} type="time" w="w-[130px]" value={b.closes} onChange={(v) => patch(id, { closes: v })} />
-            </Row>
-            <Row label="Taking orders" help={b.open ? "Tills and delivery apps can send orders here." : "Paused: tills and delivery apps cannot send orders here."}>
-              <Toggle on={b.open} onChange={(v) => patch(id, { open: v })} label={`${BRANCH_NAMES[id]} taking orders`} />
-            </Row>
-          </Group>
-        );
-      })}
-    </>
+    <Group
+      title={activeName}
+      action={
+        <span className="flex items-center gap-2">
+          <span className="inline-flex h-6 items-center rounded-full bg-[#f3f0ec] px-2.5 text-[11.5px] font-semibold text-[#78716c] dark:bg-white/[0.06] dark:text-white/55">
+            Single-branch
+          </span>
+          <StatusBadge on={b.open} onText="Taking orders" offText="Closed" />
+        </span>
+      }
+    >
+      <Row label="Address" htmlFor={`st-${activeId}-addr`}>
+        <TextField id={`st-${activeId}-addr`} label={`${activeName} address`} w="w-full sm:w-[340px]" value={b.address} onChange={(v) => patch({ address: v })} />
+      </Row>
+      <Row label="Phone" htmlFor={`st-${activeId}-phone`}>
+        <TextField id={`st-${activeId}-phone`} label={`${activeName} phone`} type="tel" w="w-full sm:w-[200px]" value={b.phone} onChange={(v) => patch({ phone: v })} />
+      </Row>
+      <Row label="Opening hours" help="A closing time after midnight runs into the next day.">
+        <TextField label={`${activeName} opens`} type="time" w="w-[130px]" value={b.opens} onChange={(v) => patch({ opens: v })} />
+        <span className={cn("text-[12.5px]", MUTED)}>to</span>
+        <TextField label={`${activeName} closes`} type="time" w="w-[130px]" value={b.closes} onChange={(v) => patch({ closes: v })} />
+      </Row>
+      <Row label="Taking orders" help={b.open ? "Tills can send orders for this branch." : "Paused: tills cannot send orders for this branch."}>
+        <Toggle on={b.open} onChange={(v) => patch({ open: v })} label={`${activeName} taking orders`} />
+      </Row>
+    </Group>
   );
 }
 
@@ -236,8 +254,8 @@ export function ReceiptPage({ s, set }: PageProps) {
         <Row label="Tax breakdown" help="Service charge, tax and rounding as separate lines.">
           <Toggle on={s.showTaxBreak} onChange={(v) => set("showTaxBreak", v)} label="Print tax breakdown" />
         </Row>
-        <Row label={`${s.authority} verification QR`} help={s.connected.pra ? "Guests can scan it to check the invoice." : "Needs e-invoicing to be connected in Integrations."}>
-          <Toggle on={s.showQr && s.connected.pra} disabled={!s.connected.pra} onChange={(v) => set("showQr", v)} label="Print verification QR" />
+        <Row label={`${s.authority} verification QR`} help={`Live ${s.authority}/FBR verification QR is not integrated yet.`}>
+          <StatusBadge on={false} offText="Not integrated" />
         </Row>
       </Group>
 
@@ -291,13 +309,19 @@ const BILL = [
 
 /** Live preview beside Receipt & invoice, drawn at about real size. */
 export function ReceiptPreview({ s }: { s: Settings }) {
+  const { branch } = useDashboard();
+  const serverSettings = useServerSettings();
+  const activeId = serverSettings.data?.branch?.id ?? branch.id;
   const sub = BILL.reduce((a, b) => a + b.qty * b.price, 0);
   const svc = s.service && s.serviceOn.includes("dine") ? Math.round((sub * s.serviceRate) / 100) : 0;
   const tax = s.inclusive ? 0 : Math.round(((sub + svc) * s.taxCash) / 100);
   const exact = sub + svc + tax;
   const step = s.round === "off" ? 1 : Number(s.round);
   const total = Math.round(exact / step) * step;
-  const b = s.branches.gulberg;
+  const b = s.branches[activeId] ?? {
+    address: serverSettings.data?.branch?.address ?? "",
+    phone: serverSettings.data?.branch?.phone ?? s.phone,
+  };
   const n = (v: number) => Math.round(v).toLocaleString("en-PK");
   return (
     <aside aria-label="Receipt preview" className="pt-1">
@@ -309,9 +333,9 @@ export function ReceiptPreview({ s }: { s: Settings }) {
         <div className={cn("px-4 pt-5 pb-7 font-ticket text-[10.5px] text-[#292524] drop-shadow-[0_10px_12px_rgba(60,35,20,0.14)]", s.paper === "80" ? "w-[256px]" : "w-[200px]")} style={{ ...PAPER, backgroundColor: "#fbfbf7" }}>
           <div className="text-center">
             <p className="text-[1.45em] leading-tight font-bold tracking-[0.04em]">{(s.receiptName || s.name).toUpperCase()}</p>
-            {s.showAddress && (
+            {s.showAddress && (b.address || b.phone) && (
               <p className="text-[#57534e]">
-                {b.address} · {b.phone}
+                {[b.address, b.phone].filter(Boolean).join(" · ")}
               </p>
             )}
             {s.showNtn && (
@@ -354,11 +378,6 @@ export function ReceiptPreview({ s }: { s: Settings }) {
             <span>TOTAL</span>
             <span>RS {n(total)}</span>
           </div>
-          {s.showQr && s.connected.pra && (
-            <p className="mt-2 text-center text-[#57534e]">
-              [ QR ] {s.authority} INVOICE 0042-261207-01052
-            </p>
-          )}
           <Dash />
           <div className="text-center">
             {s.footerLang !== "ur" && <p>{s.footer.toUpperCase()}</p>}
@@ -385,20 +404,28 @@ const Pair = ({ k, v }: { k: string; v: string }) => (
 /* ------------------------------------------------------------ roles & permissions */
 
 export function RolesPage({ s, set }: PageProps) {
+  const session = useSession();
+  const isManager = session?.member?.role === "manager";
   return (
     <>
       <RolesGroups />
 
       <Group title="Manager approval">
+        {!isManager && (
+          <Row label="Manager only" help="Only managers can change approval thresholds and PIN rules." />
+        )}
         <Row label="Voids need a manager PIN" help={s.pinVoids ? `For any void above ${rs(s.voidLimit)}.` : "Anyone with the void permission can void."}>
-          <NumField label="Void PIN limit" before="Rs" value={s.voidLimit} onChange={(v) => set("voidLimit", v)} w="w-[104px]" />
-          <Toggle on={s.pinVoids} onChange={(v) => set("pinVoids", v)} label="Voids need a manager PIN" />
+          <NumField label="Void PIN limit" before="Rs" disabled={!isManager} value={s.voidLimit} onChange={(v) => isManager && set("voidLimit", v)} w="w-[104px]" />
+          <Toggle on={s.pinVoids} disabled={!isManager} onChange={(v) => set("pinVoids", v)} label="Voids need a manager PIN" />
         </Row>
         <Row label="Refunds need a manager">
-          <Toggle on={s.refundsNeedManager} onChange={(v) => set("refundsNeedManager", v)} label="Refunds need a manager" />
+          <Toggle on={s.refundsNeedManager} disabled={!isManager} onChange={(v) => set("refundsNeedManager", v)} label="Refunds need a manager" />
         </Row>
         <Row label="Opening the drawer without a sale needs a PIN">
-          <Toggle on={s.drawerNeedsPin} onChange={(v) => set("drawerNeedsPin", v)} label="Opening the drawer without a sale needs a PIN" />
+          <Toggle on={s.drawerNeedsPin} disabled={!isManager} onChange={(v) => set("drawerNeedsPin", v)} label="Opening the drawer without a sale needs a PIN" />
+        </Row>
+        <Row label="Expense approval threshold" help={s.expenseApprovalAbove > 0 ? `Expenses above ${rs(s.expenseApprovalAbove)} stay pending until approved.` : "0 means managers can approve their own expenses immediately."}>
+          <NumField label="Expense approval threshold" before="Rs" disabled={!isManager} value={s.expenseApprovalAbove} onChange={(v) => isManager && set("expenseApprovalAbove", v)} w="w-[116px]" />
         </Row>
       </Group>
     </>
@@ -407,13 +434,8 @@ export function RolesPage({ s, set }: PageProps) {
 
 /* ------------------------------------------------------------ notifications */
 
-const CHANNELS: { v: Channel; label: string }[] = [
-  { v: "app", label: "In app" },
-  { v: "wa", label: "WhatsApp" },
-  { v: "email", label: "Email" },
-];
 const ALERTS: { k: keyof Settings["notify"]; label: string; help: string }[] = [
-  { k: "late", label: "Late kitchen orders", help: "A ticket passes its 15 minute target." },
+  { k: "late", label: "Late kitchen orders", help: "A ticket passes its kitchen target." },
   { k: "stock", label: "Low stock", help: "An ingredient drops below its reorder level." },
   { k: "dayClose", label: "Day-close report", help: "Sales, cash and expenses when the day closes." },
   { k: "refunds", label: "Refunds & voids", help: "Each refund or void above the PIN limit." },
@@ -422,12 +444,19 @@ const ALERTS: { k: keyof Settings["notify"]; label: string; help: string }[] = [
 
 export function NotifyPage({ s, set }: PageProps) {
   return (
-    <Group title="Tell managers about">
-      {ALERTS.map((a) => (
-        <Row key={a.k} label={a.label} help={s.notify[a.k].length ? a.help : "Muted."}>
-          <Chips value={s.notify[a.k]} options={CHANNELS} onChange={(v) => set("notify", { ...s.notify, [a.k]: v })} />
-        </Row>
-      ))}
+    <Group title="In-app alerts">
+      {ALERTS.map((a) => {
+        const on = s.notify[a.k].includes("app");
+        return (
+          <Row key={a.k} label={a.label} help={on ? a.help : "Muted in the app."}>
+            <Toggle
+              on={on}
+              onChange={(v) => set("notify", { ...s.notify, [a.k]: v ? ["app"] : [] })}
+              label={a.label}
+            />
+          </Row>
+        );
+      })}
     </Group>
   );
 }
@@ -529,9 +558,6 @@ export function BackupGroups({ s, set, replace }: PageProps) {
       </Group>
 
       <Group title="Your data">
-        <Row label="Keep deleted bills for" help="Voided and deleted bills stay viewable this long, then are removed.">
-          <Segmented label="Keep deleted bills for" value={s.keepDeleted} onChange={(v) => set("keepDeleted", v)} options={[{ v: "30", label: "30 days" }, { v: "90", label: "90 days" }, { v: "365", label: "1 year" }]} />
-        </Row>
         <Row label="Download settings" help="A copy of these settings, to keep or move to a new branch.">
           <button type="button" className={PILL} onClick={download}>
             <Download className="size-3.5" /> Download

@@ -2,10 +2,46 @@ import { eq } from "drizzle-orm";
 import { ALL_PERMS, ALL_ROLES, parsePermList, parseRolePerms, type RolePermsMap } from "@/lib/permissions";
 import type { OrderKind } from "@/lib/settings";
 import type { PatchBranchInput, PatchSettingsInput } from "@/lib/validators/settings";
-import type { PosDb } from "@/server/db";
+import type { PosDb, PosDbOrTx } from "@/server/db";
 import { branches, settings, type BranchRow, type SettingsRow } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
 import { writeAuditLog } from "./audit";
+
+export interface BranchSecurityConfig {
+  pinVoids: boolean;
+  voidLimit: number;
+  maxCashierDiscountPct: number;
+  refundsNeedManager: boolean;
+  drawerNeedsPin: boolean;
+  reprintNeedsPin: boolean;
+  idleLockMins: number;
+  pinLength: 4 | 6;
+  maskPhones: boolean;
+}
+
+/** Reads branch security enforcement settings safely (usable inside or outside sync transactions). */
+export function getBranchSecurityConfig(db: PosDbOrTx, branchId: string): BranchSecurityConfig {
+  const row = db
+    .select({ securityConfigJson: settings.securityConfigJson })
+    .from(settings)
+    .where(eq(settings.branchId, branchId))
+    .get();
+  const raw = safeJsonObject(row?.securityConfigJson);
+  return {
+    pinVoids: raw.pinVoids !== false,
+    voidLimit: typeof raw.voidLimit === "number" && Number.isFinite(raw.voidLimit) ? Math.max(0, raw.voidLimit) : 500,
+    maxCashierDiscountPct:
+      typeof raw.maxCashierDiscountPct === "number" && Number.isFinite(raw.maxCashierDiscountPct)
+        ? Math.min(100, Math.max(0, raw.maxCashierDiscountPct))
+        : 20,
+    refundsNeedManager: raw.refundsNeedManager !== false,
+    drawerNeedsPin: raw.drawerNeedsPin !== false,
+    reprintNeedsPin: raw.reprintNeedsPin !== false,
+    idleLockMins: typeof raw.idleLockMins === "number" && Number.isFinite(raw.idleLockMins) ? Math.max(0, raw.idleLockMins) : 5,
+    pinLength: raw.pinLength === 6 ? 6 : 4,
+    maskPhones: raw.maskPhones !== false,
+  };
+}
 
 export interface BranchSettingsDto {
   id: string;

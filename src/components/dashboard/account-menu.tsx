@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useQuery } from "@tanstack/react-query";
 import { Banknote, ChevronDown, Info, KeyRound, Lock, LogOut, Settings, UserRound, X } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { approveIf } from "@/components/manager-approval";
+import { askManagerToken } from "@/components/manager-approval";
 import { useStaff } from "@/components/staff/staff-store";
 import { useDashboard } from "./dashboard-context";
 import { Logo } from "./logo";
@@ -14,7 +15,7 @@ import { effectivePerms, firstName, initials, type Member } from "@/lib/staff-da
 import { openStaffProfile } from "@/lib/staff-focus";
 import { useSettings } from "@/lib/use-settings";
 import { toast } from "@/lib/toast";
-import { ApiClientError } from "@/lib/api-client";
+import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 import pkg from "../../../package.json";
 
@@ -46,14 +47,63 @@ export function AccountMenu() {
   const settings = useSettings();
   const me = session ? members.find((m) => m.id === session.memberId) : undefined;
   const [dialog, setDialog] = useState<"about" | "pin" | null>(null);
+  const [drawerBusy, setDrawerBusy] = useState(false);
 
   const openDrawer = async () => {
-    if (!me) return;
-    // managers open it themselves; others need the drawer permission, and a manager's PIN when Settings asks for one
-    const isManager = me.role === "manager";
-    const allowed = session?.perms?.includes("drawer") ?? effectivePerms(me, roleOf(me.role)).has("drawer");
-    const ok = await approveIf(!isManager && (settings.drawerNeedsPin || !allowed), "Approve opening the cash drawer", `No sale · asked by ${me.name}`);
-    if (ok) toast("Cash drawer opened", { description: "No sale. Close it when you're done." });
+    if (!me || drawerBusy) return;
+    setDrawerBusy(true);
+    try {
+      const current = await apiGet<{ shift: { id: string } | null }>("/api/shifts/current");
+      if (!current.shift) {
+        toast.error("No open shift", {
+          description: "Open a shift before opening the cash drawer.",
+        });
+        return;
+      }
+
+      const isManager = me.role === "manager";
+      const allowed = session?.perms?.includes("drawer") ?? effectivePerms(me, roleOf(me.role)).has("drawer");
+      const needsApproval = !isManager && (settings.drawerNeedsPin || !allowed);
+      let approvalToken: string | undefined;
+
+      if (needsApproval) {
+        const approved = await askManagerToken({
+          title: "Approve opening the cash drawer",
+          detail: `No sale · asked by ${me.name}`,
+          action: "drawer",
+          entityId: current.shift.id,
+          params: { kind: "no_sale" },
+        });
+        if (!approved) return;
+        approvalToken = approved.approvalToken;
+      }
+
+      const res = await apiPost<{
+        drawerKick: { attempted: boolean; ok: boolean; printerName?: string; warning?: string };
+      }>("/api/shifts/current/no-sale", { reason: "No sale" }, { approvalToken });
+
+      if (res.drawerKick.ok) {
+        toast.success(`Cash drawer opened on ${res.drawerKick.printerName} (no-sale logged)`);
+      } else if (!res.drawerKick.attempted) {
+        toast("No-sale logged · no drawer printer configured", {
+          description: res.drawerKick.warning,
+        });
+      } else {
+        toast.error("Cash drawer failed to open", {
+          description: res.drawerKick.warning ?? "Check the receipt printer cable and power.",
+          action: {
+            label: "Retry",
+            onClick: () => {
+              void openDrawer();
+            },
+          },
+        });
+      }
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not open cash drawer");
+    } finally {
+      setDrawerBusy(false);
+    }
   };
 
   return (
@@ -117,7 +167,7 @@ export function AccountMenu() {
           <DropdownMenuItem className={ITEM} onSelect={() => router.push("/settings")}>
             <Settings strokeWidth={1.9} /> Settings
           </DropdownMenuItem>
-          <DropdownMenuItem className={ITEM} disabled={!me} onSelect={openDrawer}>
+          <DropdownMenuItem className={ITEM} disabled={!me || drawerBusy} onSelect={() => void openDrawer()}>
             <Banknote strokeWidth={1.9} /> Open cash drawer
           </DropdownMenuItem>
           <DropdownMenuItem className={ITEM} onSelect={() => setDialog("about")}>
@@ -149,15 +199,45 @@ export function AccountMenu() {
 
 /* ------------------------------------------------------------------ About */
 
+interface HealthSummaryDto {
+  backup: {
+    snapshotCount: number;
+    latestAt: number | null;
+    stale: boolean;
+    warning: string | null;
+  };
+}
+
+function formatBackupStatus(health: HealthSummaryDto | undefined, isLoading: boolean, isError: boolean): string {
+  if (isLoading) return "Checking…";
+  if (isError || !health) return "Unavailable";
+  const b = health.backup;
+  if (!b.latestAt) return b.warning || "No backup yet";
+  const when = new Date(b.latestAt).toLocaleString("en-GB", {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return b.stale ? `${when} (stale)` : `${when} · ${b.snapshotCount} kept`;
+}
+
 function AboutDialog({ open, onClose, me }: { open: boolean; onClose: () => void; me?: Member }) {
   const settings = useSettings();
   const { branch } = useDashboard();
+  const healthQuery = useQuery({
+    queryKey: ["system", "health"],
+    queryFn: () => apiGet<HealthSummaryDto>("/api/system/health"),
+    enabled: open,
+    staleTime: 30_000,
+  });
   const rows: [string, string][] = [
     ["Version", pkg.version],
-    ["Restaurant", settings.name || "Spice Route"],
+    ["Restaurant", settings.name || branch.name],
     ["Branch", branch.name],
     ["Signed in", me ? `${me.name} · ${me.title}` : "Nobody"],
-    ["Data", "Saved on this device"],
+    ["Data", "Restaurant server (SQLite)"],
+    ["Backup", formatBackupStatus(healthQuery.data, healthQuery.isLoading, healthQuery.isError)],
   ];
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
@@ -192,34 +272,49 @@ function CloseButton({ onClose }: { onClose: () => void }) {
 /* --------------------------------------------------------- Change lock PIN */
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "⌫"];
-const NEW_LENGTH = 4;
 type Step = "current" | "new" | "again";
-const STEP_TEXT: Record<Step, string> = { current: "Enter your current PIN", new: "Choose a new 4-digit PIN", again: "Type the new PIN again" };
 
-/** Current PIN, then the new PIN twice; the same dots and keypad as manager approval. */
+/** Current PIN, then the new PIN twice; length follows server member pinLength and Settings › Staff PIN length. */
 function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => void; me: Member }) {
+  const session = useSession();
+  const settings = useSettings();
   const { setPin: savePin } = useStaff();
-  const [step, setStep] = useState<Step>(me.pin ? "current" : "new");
+  const newPinLength = settings.pinLength === "6" ? 6 : 4;
+  const currentPinLength =
+    session?.member?.pinLength === 6
+      ? 6
+      : session?.member?.pinLength === 4
+        ? 4
+        : me.pin
+          ? me.pin.length
+          : newPinLength;
+  const hasCurrentPin = Boolean(session?.member?.pinLength || me.pin);
+  const stepText: Record<Step, string> = {
+    current: "Enter your current PIN",
+    new: `Choose a new ${newPinLength}-digit PIN`,
+    again: "Type the new PIN again",
+  };
+  const [step, setStep] = useState<Step>(hasCurrentPin ? "current" : "new");
   const [pin, setPin] = useState("");
   const [currentPin, setCurrentPin] = useState("");
   const [first, setFirst] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const input = useRef<HTMLInputElement>(null);
-  const length = step === "current" && me.pin ? me.pin.length : NEW_LENGTH;
+  const length = step === "current" && hasCurrentPin ? currentPinLength : newPinLength;
 
   // start over each time it opens
   useEffect(() => {
     if (!open) return;
     /* eslint-disable react-hooks/set-state-in-effect */
-    setStep(me.pin ? "current" : "new");
+    setStep(hasCurrentPin ? "current" : "new");
     setPin("");
     setCurrentPin("");
     setFirst("");
     setError("");
     setSaving(false);
     /* eslint-enable react-hooks/set-state-in-effect */
-  }, [open, me.pin]);
+  }, [open, hasCurrentPin]);
 
   const done = async (value: string) => {
     if (saving) return;
@@ -297,17 +392,17 @@ function ChangePinDialog({ open, onClose, me }: { open: boolean; onClose: () => 
             inputMode="numeric"
             type="password"
             autoComplete="off"
-            aria-label={STEP_TEXT[step]}
+            aria-label={stepText[step]}
             className="sr-only"
           />
-          <p className="mb-3 text-center text-[13px] font-medium">{STEP_TEXT[step]}</p>
+          <p className="mb-3 text-center text-[13px] font-medium">{stepText[step]}</p>
           <div className="flex justify-center gap-2.5" onClick={() => input.current?.focus()}>
             {Array.from({ length }, (_, i) => (
               <span key={i} className={cn("size-3.5 rounded-full border-2 transition-colors", i < pin.length ? "border-[#f26b2a] bg-[#f26b2a]" : error ? "border-red-400" : "border-[#d6d3d1] dark:border-white/20")} />
             ))}
           </div>
           <p role={error ? "alert" : undefined} className={cn("mt-2 h-4 text-center text-[12px]", error ? "text-red-600" : "text-muted-foreground")}>
-            {error || (step === "again" ? "Same four digits as before" : "")}
+            {error || (step === "again" ? `Same ${newPinLength} digits as before` : "")}
           </p>
         </div>
         <div className="grid grid-cols-3 gap-2 p-5">

@@ -1,10 +1,10 @@
 import type { NextRequest } from "next/server";
-import { updatePrinterSchema } from "@/lib/validators/kitchen";
+import { updatePrinterSchema, validatePrinterAddressForLink } from "@/lib/validators/kitchen";
 import { requireAuth, requirePerm } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
 import { publishPosEvent } from "@/server/events/bus";
-import { ok, parseJson, withHandler } from "@/server/http";
-import { deletePrinter, updatePrinter } from "@/server/services/kitchen";
+import { ApiError, ok, parseJson, withHandler } from "@/server/http";
+import { deletePrinter, getPrinterById, updatePrinter } from "@/server/services/kitchen";
 
 export const PATCH = withHandler(
   async (req: NextRequest, ctx: { params: Promise<{ id: string }> }) => {
@@ -14,6 +14,14 @@ export const PATCH = withHandler(
 
     const { id } = await ctx.params;
     const input = await parseJson(req, updatePrinterSchema);
+    const existing = getPrinterById(db, auth.branchId, id);
+    const nextLink = input.linkType ?? existing.linkType;
+    const nextAddress = input.address ?? existing.address;
+    const addrError = validatePrinterAddressForLink(nextLink, nextAddress);
+    if (addrError) {
+      throw new ApiError(400, "VALIDATION_ERROR", addrError);
+    }
+
     const printer = updatePrinter(db, auth, id, input);
 
     publishPosEvent(auth.branchId, "printer.updated", {

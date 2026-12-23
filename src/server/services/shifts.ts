@@ -22,7 +22,9 @@ import {
   type ShiftRow,
 } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
+import { publishPosEvent } from "@/server/events/bus";
 import { writeAuditLog } from "./audit";
+import { getBranchSecurityConfig } from "./settings";
 
 export interface ShiftDto {
   id: string;
@@ -384,7 +386,7 @@ export function openShift(
   db: PosDb,
   opts: { auth: AuthContext; input: OpenShiftInput },
 ): { shift: ShiftDto; report: ShiftReportDto } {
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const { auth, input } = opts;
     const settingsRow = tx
       .select({ dayClosesAt: settings.dayClosesAt })
@@ -436,6 +438,12 @@ export function openShift(
     const report = buildShiftReport(tx, auth.branchId, shiftId);
     return { shift: report.shift, report };
   });
+
+  publishPosEvent(opts.auth.branchId, "shift.updated", {
+    shiftId: result.shift.id,
+    action: "opened",
+  });
+  return result;
 }
 
 export function recordCashDrawerMove(
@@ -447,7 +455,7 @@ export function recordCashDrawerMove(
     approvalToken: string | null;
   },
 ): { move: CashDrawerMoveDto; report: ShiftReportDto } {
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const { auth, shiftId, input } = opts;
     const shift = tx
       .select()
@@ -461,8 +469,11 @@ export function recordCashDrawerMove(
       throw new ApiError(409, "SHIFT_CLOSED", "Cannot record drawer moves on a closed shift");
     }
 
+    const security = getBranchSecurityConfig(tx, auth.branchId);
     let approvedById: string | null = null;
-    const needsApproval = !auth.perms.has("drawer");
+    const needsApproval =
+      !auth.perms.has("drawer") ||
+      (security.drawerNeedsPin && input.kind === "no_sale" && auth.member.role !== "manager");
     if (needsApproval || opts.approvalToken) {
       const consumed = consumeApprovalToken(tx, {
         token: opts.approvalToken,
@@ -509,6 +520,13 @@ export function recordCashDrawerMove(
     const move = report.drawerMoves.moves.find((m) => m.id === moveId)!;
     return { move, report };
   });
+
+  publishPosEvent(opts.auth.branchId, "shift.updated", {
+    shiftId: opts.shiftId,
+    action: opts.input.kind,
+    moveId: result.move.id,
+  });
+  return result;
 }
 
 /**
@@ -519,7 +537,7 @@ export function closeShift(
   db: PosDb,
   opts: { auth: AuthContext; shiftId: string; input: CloseShiftInput },
 ): { shift: ShiftDto; report: ShiftReportDto } {
-  return db.transaction((tx) => {
+  const result = db.transaction((tx) => {
     const { auth, shiftId, input } = opts;
     const shift = tx
       .select()
@@ -595,4 +613,10 @@ export function closeShift(
     const report = buildShiftReport(tx, auth.branchId, shiftId);
     return { shift: report.shift, report };
   });
+
+  publishPosEvent(opts.auth.branchId, "shift.updated", {
+    shiftId: opts.shiftId,
+    action: "closed",
+  });
+  return result;
 }

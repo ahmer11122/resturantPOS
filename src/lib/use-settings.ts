@@ -72,23 +72,64 @@ export function happyHourNow(s: Settings = getSettings(), now = new Date()) {
   return isHappyHourActive(s, now.getTime());
 }
 
-/** The printers that are switched on and print this kind of ticket. */
+/** @deprecated Removed once Wave 2 updates POS/Bills to read `/api/printers` directly. */
 export function printersFor(kind: "receipt" | string, s: Settings = getSettings()) {
   return s.printers.filter((p) => p.on && (kind === "receipt" ? /receipt|bill/i.test(p.prints) : new RegExp(`KOT.*${kind}`, "i").test(p.prints)));
 }
 
-/** Does the cash drawer open for this payment (Settings › Payments and Printers & devices)? */
+/** Does the cash drawer open for this payment (Settings › Printers & devices)? */
 export function drawerOpens(method: "cash" | "card" | "wallet" | "other", s: Settings = getSettings()) {
   if (s.drawerKick === "never") return false;
   if (s.drawerKick === "all") return true;
-  return method === "cash" && s.drawerOnCash;
+  return method === "cash";
 }
 
-/** Where a receipt prints: "Counter printer × 2", or why it did not. */
+/** @deprecated Removed once Wave 2 uses real server print outcomes via `formatPrintOutcome`. */
 export function receiptPrintText(s: Settings = getSettings()) {
   const ps = printersFor("receipt", s);
-  if (!ps.length) return "no receipt printer is switched on";
+  if (!ps.length) return `configured printer · ${s.paper} mm`;
   return `${ps.map((p) => p.name).join(", ")}${s.copies > 1 ? ` × ${s.copies} copies` : ""} · ${s.paper} mm`;
+}
+
+export interface PrintOutcomeEntry {
+  ok: boolean;
+  printerName: string;
+  error?: string;
+}
+
+/** Formats real server ESC/POS print outcomes without inventing fake printer names. */
+export function formatPrintOutcome(results: readonly PrintOutcomeEntry[]): {
+  sentNames: string[];
+  failed: Array<{ printerName: string; error: string }>;
+  summary: string;
+} {
+  const sentNames = [...new Set(results.filter((r) => r.ok && r.printerName).map((r) => r.printerName))];
+  const failed = results
+    .filter((r) => !r.ok)
+    .map((r) => ({
+      printerName: r.printerName || "printer",
+      error: r.error || "Print failed",
+    }));
+
+  if (sentNames.length === 0 && failed.length === 0) {
+    return { sentNames, failed, summary: "No enabled printer configured" };
+  }
+  if (sentNames.length > 0 && failed.length === 0) {
+    return { sentNames, failed, summary: `Sent to ${sentNames.join(", ")}` };
+  }
+  if (sentNames.length === 0) {
+    const first = failed[0]!;
+    return {
+      sentNames,
+      failed,
+      summary: `Failed on ${first.printerName}: ${first.error}`,
+    };
+  }
+  return {
+    sentNames,
+    failed,
+    summary: `Sent to ${sentNames.join(", ")} · failed on ${failed.map((f) => f.printerName).join(", ")}`,
+  };
 }
 
 /** Settings › Notifications: does this alert show inside the POS? */

@@ -22,7 +22,6 @@ export const securityConfigPatchSchema = z
     idleLockMins: z.number().int().min(0).max(240).optional(),
     pinLength: z.union([z.literal(4), z.literal(6)]).optional(),
     maskPhones: z.boolean().optional(),
-    ownerTwoStep: z.boolean().optional(),
   })
   .catchall(z.unknown());
 

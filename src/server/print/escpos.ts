@@ -24,6 +24,13 @@ export interface BatchPrintOutcome {
   error?: string;
 }
 
+export interface DrawerKickOutcome {
+  attempted: boolean;
+  ok: boolean;
+  printerName?: string;
+  warning?: string;
+}
+
 export interface ReceiptPrintOptions {
   restaurantName: string;
   branchAddress?: string;
@@ -109,7 +116,7 @@ export function encodeReceiptEscPos(
   enc.initialize().codepage("cp437");
 
   // Header
-  enc.align("center").bold(true).size(2, 1).line(sanitizeAscii(opts.restaurantName || "SPICE ROUTE").toUpperCase()).size(1, 1).bold(false);
+  enc.align("center").bold(true).size(2, 1).line(sanitizeAscii(opts.restaurantName || "RESTAURANT").toUpperCase()).size(1, 1).bold(false);
   if (opts.showAddress !== false && (opts.branchAddress || opts.branchPhone)) {
     const addr = [opts.branchAddress, opts.branchPhone].filter(Boolean).join(" - ");
     if (addr) enc.line(sanitizeAscii(addr));
@@ -206,10 +213,6 @@ export function encodeReceiptEscPos(
     enc.align("center").bold(true).line("*** UNPAID CHECK ***").bold(false).align("left");
   }
 
-  if (opts.showQr && opts.praNo) {
-    enc.newline().align("center").line(sanitizeAscii(`${opts.taxAuthority ?? "PRA"} REF: ${opts.praNo}-${bill.billNo}`));
-  }
-
   enc.rule({ style: "single" });
   enc.align("center").line(sanitizeAscii(opts.footer || "Thank you for dining with us!"));
   enc.newline();
@@ -217,6 +220,90 @@ export function encodeReceiptEscPos(
   if (opts.kickDrawer) {
     enc.pulse(0, 100, 500);
   }
+  enc.cut("partial");
+
+  return enc.encode();
+}
+
+/**
+ * Encodes an unpaid guest check / pre-bill clearly marked as NOT a tax receipt.
+ * Never includes payment lines, tax invoice refs, or cash drawer kick pulses.
+ */
+export function encodePreBillEscPos(
+  bill: BillDto,
+  paperWidth: PaperWidthMm,
+  opts: ReceiptPrintOptions,
+): Uint8Array {
+  const cols = columnsForPaper(paperWidth);
+  const enc = makeEncoder(paperWidth);
+  const prefix = opts.billPrefix ?? "INV-";
+
+  enc.initialize().codepage("cp437");
+
+  enc.align("center").bold(true).line("*** PRE-BILL - NOT A TAX RECEIPT ***").bold(false);
+  enc.bold(true).size(2, 1).line(sanitizeAscii(opts.restaurantName || "RESTAURANT").toUpperCase()).size(1, 1).bold(false);
+  if (opts.showAddress !== false && (opts.branchAddress || opts.branchPhone)) {
+    const addr = [opts.branchAddress, opts.branchPhone].filter(Boolean).join(" - ");
+    if (addr) enc.line(sanitizeAscii(addr));
+  }
+
+  enc.align("left").rule({ style: "single" });
+
+  const billCode = `${prefix}${bill.billNo}`;
+  const where =
+    bill.serviceType === "dine-in"
+      ? bill.tableNo
+        ? `Table ${bill.tableNo}`
+        : "Dine-in"
+      : `${bill.serviceType.toUpperCase()}${bill.customerName ? ` - ${bill.customerName}` : ""}`;
+
+  enc.line(formatPair(`Check ${billCode}`, where, cols));
+  enc.line(formatPair(formatTime(bill.openedAt), bill.businessDate, cols));
+  if (opts.showWaiter !== false && bill.serverName) {
+    enc.line(sanitizeAscii(`Waiter: ${bill.serverName}`));
+  }
+
+  enc.rule({ style: "single" });
+
+  for (const line of bill.lines) {
+    const lineTotal = line.unitPrice * line.qty;
+    enc.line(formatPair(`${line.qty}x ${line.name}`, formatMoney(lineTotal), cols));
+    if (line.detail) {
+      enc.line(sanitizeAscii(`   ${line.detail}`));
+    }
+    if (opts.showNotes !== false && line.note) {
+      enc.line(sanitizeAscii(`   Note: ${line.note}`));
+    }
+  }
+
+  enc.rule({ style: "single" });
+  enc.line(formatPair("Subtotal", formatMoney(bill.subtotal), cols));
+  if (bill.discountAmount > 0) {
+    const discLabel = bill.promoCode ? `Discount (${bill.promoCode})` : `Discount (${bill.discountPct}%)`;
+    enc.line(formatPair(discLabel, `-${formatMoney(bill.discountAmount)}`, cols));
+  }
+  if (opts.showTaxBreak !== false) {
+    if (bill.serviceCharge > 0) {
+      enc.line(formatPair("Service charge", formatMoney(bill.serviceCharge), cols));
+    }
+    if (bill.packagingFee > 0) {
+      enc.line(formatPair("Packaging", formatMoney(bill.packagingFee), cols));
+    }
+    if (bill.deliveryFee > 0) {
+      enc.line(formatPair("Delivery", formatMoney(bill.deliveryFee), cols));
+    }
+    const taxPct = (bill.taxBps / 100).toFixed(bill.taxBps % 100 === 0 ? 0 : 1);
+    enc.line(formatPair(`Est. ${opts.taxAuthority ?? "PRA"} Tax (${taxPct}%)`, formatMoney(bill.taxAmount), cols));
+    if (bill.roundOff !== 0) {
+      enc.line(formatPair("Rounding", formatMoney(bill.roundOff), cols));
+    }
+  }
+
+  enc.rule({ style: "double" });
+  enc.bold(true).line(formatPair("EST. TOTAL", formatMoney(bill.total), cols)).bold(false);
+  enc.rule({ style: "single" });
+  enc.align("center").bold(true).line("*** PRE-BILL - NOT A TAX RECEIPT ***").bold(false);
+  enc.newline();
   enc.cut("partial");
 
   return enc.encode();
@@ -250,7 +337,7 @@ export function encodeKotEscPos(
     enc
       .align("center")
       .bold(true)
-      .line(sanitizeAscii(`${opts.restaurantName || "SPICE ROUTE"} - KOT`).toUpperCase())
+      .line(sanitizeAscii(`${opts.restaurantName || "RESTAURANT"} - KOT`).toUpperCase())
       .bold(false);
   }
 
@@ -289,7 +376,7 @@ export function encodeKotEscPos(
 export function encodeTestPageEscPos(
   printerName: string,
   paperWidth: PaperWidthMm,
-  branchName = "Gulberg",
+  branchName = "Main branch",
 ): Uint8Array {
   const cols = columnsForPaper(paperWidth);
   const enc = makeEncoder(paperWidth);
@@ -467,7 +554,7 @@ export async function printTicketsForBranch(
   const prefs = parseJsonObject(settingsRow?.prefsJson);
   const kotAutoPrint = prefs.kotAutoPrint !== false;
   const kotPerStation = prefs.kotPerStation !== false;
-  const restaurantName = settingsRow?.restaurantName ?? "Spice Route";
+  const restaurantName = settingsRow?.restaurantName ?? "Restaurant";
 
   if (!opts.force && !kotAutoPrint) {
     return { ok: true, results: [], warnings: [] };
@@ -598,7 +685,7 @@ export async function printBillReceiptForBranch(
     restaurantName:
       (typeof receiptCfg.receiptName === "string" && receiptCfg.receiptName.trim()) ||
       settingsRow?.restaurantName ||
-      "Spice Route",
+      "Restaurant",
     branchAddress: branchRow?.address ?? "",
     branchPhone: branchRow?.phone || settingsRow?.phone || "",
     ntn: settingsRow?.ntn ?? "",
@@ -609,29 +696,36 @@ export async function printBillReceiptForBranch(
     showWaiter: receiptCfg.showWaiter !== false,
     showNotes: receiptCfg.showNotes !== false,
     showTaxBreak: receiptCfg.showTaxBreak !== false,
-    showQr: receiptCfg.showQr === true,
+    showQr: false,
     footer: typeof receiptCfg.footer === "string" ? receiptCfg.footer : "Thank you for dining with us!",
     billPrefix: typeof prefs.billPrefix === "string" ? prefs.billPrefix : "INV-",
   };
 
   const results: PrintResult[] = [];
   const warnings: string[] = [];
+  const isClosed = bill.status === "closed";
 
   for (const printer of targets) {
     const paperWidth = normalizePaperWidth(printer.paperWidth, defaultPaper);
-    const shouldKick = Boolean(opts.kickDrawer && printer.kickDrawer === 1);
+    const shouldKick = Boolean(isClosed && opts.kickDrawer && printer.kickDrawer === 1);
 
     for (let copy = 0; copy < copies; copy++) {
-      const bytes = encodeReceiptEscPos(bill, paperWidth, {
-        ...printOptsBase,
-        kickDrawer: shouldKick && copy === 0,
-      });
+      const bytes = isClosed
+        ? encodeReceiptEscPos(bill, paperWidth, {
+            ...printOptsBase,
+            kickDrawer: shouldKick && copy === 0,
+          })
+        : encodePreBillEscPos(bill, paperWidth, {
+            ...printOptsBase,
+            kickDrawer: false,
+          });
       const res = await sendRawToPrinter(printer, bytes, { timeoutMs: opts.timeoutMs });
       results.push(res);
       if (!res.ok) {
         warnings.push(`Failed to print receipt #${bill.billNo} on ${printer.name}: ${res.error ?? "Printer unreachable"}`);
         break; // Don't retry remaining copies on an already-failed socket
       }
+      if (!isClosed) break; // Pre-bills only print one guest check copy
     }
   }
 
@@ -641,5 +735,54 @@ export async function printBillReceiptForBranch(
     results,
     warnings,
     error: warnings[0],
+  };
+}
+
+/**
+ * Fires a standalone ESC/POS cash drawer pulse (`ESC p 0`) on the branch's enabled receipt printer(s)
+ * configured with `kickDrawer = 1`. Call strictly OUTSIDE `db.transaction`.
+ */
+export async function kickDrawerForBranch(
+  db: PosDb,
+  branchId: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<DrawerKickOutcome> {
+  const targets = db
+    .select()
+    .from(printers)
+    .where(
+      and(
+        eq(printers.branchId, branchId),
+        eq(printers.enabled, 1),
+        eq(printers.prints, "receipt"),
+        eq(printers.kickDrawer, 1),
+      ),
+    )
+    .all();
+
+  if (targets.length === 0) {
+    return {
+      attempted: false,
+      ok: false,
+      warning: "No enabled receipt printer with cash drawer kick configured",
+    };
+  }
+
+  const bytes = encodeDrawerKickEscPos();
+  const warnings: string[] = [];
+
+  for (const printer of targets) {
+    const res = await sendRawToPrinter(printer, bytes, { timeoutMs: opts.timeoutMs });
+    if (res.ok) {
+      return { attempted: true, ok: true, printerName: printer.name };
+    }
+    warnings.push(`${printer.name}: ${res.error ?? "Printer unreachable"}`);
+  }
+
+  return {
+    attempted: true,
+    ok: false,
+    printerName: targets[0]!.name,
+    warning: warnings[0],
   };
 }

@@ -5,10 +5,11 @@
 import { apiPatch } from "./api-client";
 import { CHARGES } from "./menu-data";
 
-export type Channel = "app" | "wa" | "email";
+export type Channel = "app";
 export type OrderKind = "dine" | "take" | "del";
-export type BranchId = "gulberg" | "dha" | "johar";
+export type BranchId = string;
 export type PayMethod = "cash" | "card" | "jazzcash" | "easypaisa" | "bank" | "credit";
+/** @deprecated Removed once Wave 2 updates POS/Bills to read `/api/printers` directly. */
 export interface Printer {
   id: string;
   name: string;
@@ -63,27 +64,22 @@ export interface Settings {
   discountMax: number;
   refundsNeedManager: boolean;
   drawerNeedsPin: boolean;
-  /* notifications */
+  /* notifications (in-app only) */
   notify: Record<"late" | "stock" | "dayClose" | "refunds" | "reservations", Channel[]>;
-  /* integrations */
+  /** @deprecated Removed once Wave 2 updates POS/Bills — always all false. */
   connected: Record<"pra" | "foodpanda" | "jazzcash" | "easypaisa" | "whatsapp", boolean>;
   /* backup */
   autoBackup: boolean;
   backupTime: string;
-  keepDeleted: "30" | "90" | "365";
   /* general */
-  language: "en" | "ur";
   dateFormat: "dmy" | "mdy" | "ymd";
   timeFormat: "12" | "24";
-  weekStarts: "mon" | "sat" | "sun";
   /* orders */
   orderTypes: OrderKind[];
   orderPrefix: string;
   nextOrderNo: number;
   phoneRequired: OrderKind[];
-  autoAcceptOnline: boolean;
   holdOrders: boolean;
-  cancelNeedsReason: boolean;
   minDelivery: number;
   deliveryRadius: number;
   prepEstimate: number;
@@ -95,6 +91,8 @@ export interface Settings {
   autoFreeTable: boolean;
   turnTarget: number;
   reservationHold: number;
+  depositFromGuests: number;
+  depositPerGuest: number;
   /* menu */
   soldOut: "hide" | "grey";
   showPhotos: boolean;
@@ -109,7 +107,6 @@ export interface Settings {
   reprintNeedsPin: boolean;
   /* payments */
   methods: Record<PayMethod, boolean>;
-  drawerOnCash: boolean;
   quickCash: boolean;
   tips: boolean;
   creditLimit: number;
@@ -121,20 +118,16 @@ export interface Settings {
   kotPerStation: boolean;
   ticketSound: "chime" | "bell" | "off";
   bumpTellsWaiter: boolean;
-  /* printers & devices */
+  /** @deprecated Removed once Wave 2 updates POS/Bills — always empty; use `/api/printers`. */
   printers: Printer[];
-  customerDisplay: boolean;
   drawerKick: "cash" | "all" | "never";
   /* staff */
-  clockInPin: boolean;
-  autoClockOut: string;
   paidBreaks: boolean;
   /* inventory */
   trackStock: boolean;
   deductOn: "sent" | "paid";
   sellWhenOut: boolean;
   lowStockPct: number;
-  countEvery: "daily" | "weekly" | "monthly";
   wasteNeedsReason: boolean;
   /* discounts & promotions */
   discountPresets: number[];
@@ -144,15 +137,23 @@ export interface Settings {
   happyPct: number;
   happyOn: "drinks" | "all";
   promoCodes: boolean;
-  staffMeal: number;
   loyalty: boolean;
   loyaltyRate: number;
+  loyaltyMaxRedeemPct: number;
+  expenseApprovalAbove: number;
   /* security */
   autoLock: "1" | "5" | "15" | "off";
   pinLength: "4" | "6";
-  ownerTwoStep: boolean;
   maskPhones: boolean;
 }
+
+const NO_CONNECTIONS: Settings["connected"] = {
+  pra: false,
+  foodpanda: false,
+  jazzcash: false,
+  easypaisa: false,
+  whatsapp: false,
+};
 
 export const DEFAULT_SETTINGS: Settings = {
   name: "Spice Route",
@@ -163,11 +164,7 @@ export const DEFAULT_SETTINGS: Settings = {
   praNo: "P-0042",
   logo: "",
   dayCloses: "04:00",
-  branches: {
-    gulberg: { address: "MM Alam Road, Gulberg III, Lahore", phone: "042-3577 1122", opens: "12:00", closes: "01:00", open: true },
-    dha: { address: "Y Block, DHA Phase 5, Lahore", phone: "042-3569 4410", opens: "12:00", closes: "01:00", open: true },
-    johar: { address: "Main Boulevard, Johar Town, Lahore", phone: "042-3531 8802", opens: "12:00", closes: "00:00", open: true },
-  },
+  branches: {},
   authority: "PRA",
   taxCash: CHARGES.taxRate * 100,
   taxCard: 5,
@@ -186,7 +183,7 @@ export const DEFAULT_SETTINGS: Settings = {
   showWaiter: true,
   showNotes: true,
   showTaxBreak: true,
-  showQr: true,
+  showQr: false,
   footer: "Thank you for dining with us! Follow @spiceroute.pk",
   footerLang: "both",
   paper: "80",
@@ -197,22 +194,17 @@ export const DEFAULT_SETTINGS: Settings = {
   discountMax: 20,
   refundsNeedManager: true,
   drawerNeedsPin: true,
-  notify: { late: ["app"], stock: ["app", "wa"], dayClose: ["email", "wa"], refunds: ["app"], reservations: ["app"] },
-  connected: { pra: false, foodpanda: true, jazzcash: true, easypaisa: false, whatsapp: true },
+  notify: { late: ["app"], stock: ["app"], dayClose: ["app"], refunds: ["app"], reservations: ["app"] },
+  connected: { ...NO_CONNECTIONS },
   autoBackup: true,
   backupTime: "02:00",
-  keepDeleted: "90",
-  language: "en",
   dateFormat: "dmy",
   timeFormat: "12",
-  weekStarts: "mon",
   orderTypes: ["dine", "take", "del"],
   orderPrefix: "SR-",
   nextOrderNo: 1053,
   phoneRequired: ["del"],
-  autoAcceptOnline: true,
   holdOrders: true,
-  cancelNeedsReason: true,
   minDelivery: 800,
   deliveryRadius: 6,
   prepEstimate: 25,
@@ -223,6 +215,8 @@ export const DEFAULT_SETTINGS: Settings = {
   autoFreeTable: true,
   turnTarget: 75,
   reservationHold: 15,
+  depositFromGuests: 8,
+  depositPerGuest: 500,
   soldOut: "grey",
   showPhotos: true,
   menuSort: "popular",
@@ -234,7 +228,6 @@ export const DEFAULT_SETTINGS: Settings = {
   splitBill: true,
   reprintNeedsPin: true,
   methods: { cash: true, card: true, jazzcash: true, easypaisa: true, bank: false, credit: true },
-  drawerOnCash: true,
   quickCash: true,
   tips: false,
   creditLimit: 10000,
@@ -245,23 +238,13 @@ export const DEFAULT_SETTINGS: Settings = {
   kotPerStation: true,
   ticketSound: "chime",
   bumpTellsWaiter: true,
-  printers: [
-    { id: "counter", name: "Counter printer", branch: "Gulberg", link: "USB", prints: "Receipts & bills", on: true },
-    { id: "kitchen", name: "Kitchen printer", branch: "Gulberg", link: "LAN", prints: "KOT · Kitchen", on: true },
-    { id: "tandoor", name: "Tandoor printer", branch: "Gulberg", link: "LAN", prints: "KOT · Tandoor", on: true },
-    { id: "bbq", name: "BBQ printer", branch: "Gulberg", link: "LAN", prints: "KOT · BBQ", on: true },
-    { id: "bar", name: "Bar printer", branch: "Gulberg", link: "Bluetooth", prints: "KOT · Bar", on: true },
-  ],
-  customerDisplay: true,
+  printers: [],
   drawerKick: "cash",
-  clockInPin: true,
-  autoClockOut: "03:00",
   paidBreaks: false,
   trackStock: true,
   deductOn: "sent",
   sellWhenOut: false,
   lowStockPct: 20,
-  countEvery: "weekly",
   wasteNeedsReason: true,
   discountPresets: CHARGES.discountPresets.filter((p) => p > 0),
   happyHour: false,
@@ -270,12 +253,12 @@ export const DEFAULT_SETTINGS: Settings = {
   happyPct: 15,
   happyOn: "drinks",
   promoCodes: true,
-  staffMeal: 50,
   loyalty: false,
   loyaltyRate: 1,
+  loyaltyMaxRedeemPct: 50,
+  expenseApprovalAbove: 0,
   autoLock: "5",
   pinLength: "4",
-  ownerTwoStep: true,
   maskPhones: true,
 };
 
@@ -289,12 +272,39 @@ export const TAX_AUTHORITIES = [
 
 const KEY = "pos-settings";
 
+function sanitizeNotify(
+  raw: unknown,
+  fallback: Settings["notify"],
+): Settings["notify"] {
+  if (!raw || typeof raw !== "object") return { ...fallback };
+  const input = raw as Partial<Record<keyof Settings["notify"], unknown>>;
+  const pick = (k: keyof Settings["notify"]): Channel[] =>
+    Array.isArray(input[k])
+      ? (input[k] as unknown[]).filter((x): x is Channel => x === "app")
+      : [...fallback[k]];
+  return {
+    late: pick("late"),
+    stock: pick("stock"),
+    dayClose: pick("dayClose"),
+    refunds: pick("refunds"),
+    reservations: pick("reservations"),
+  };
+}
+
 /** Saved settings, filled in with defaults for anything added since they were saved. */
 export function loadSettings(): Settings {
   if (typeof window === "undefined") return DEFAULT_SETTINGS;
   try {
     const raw = localStorage.getItem(KEY);
-    return raw ? { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) } : DEFAULT_SETTINGS;
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<Settings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      connected: { ...NO_CONNECTIONS },
+      printers: [],
+      notify: sanitizeNotify(parsed.notify, DEFAULT_SETTINGS.notify),
+    };
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -408,20 +418,22 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
   const autoLock: Settings["autoLock"] =
     idleMins <= 0 ? "off" : idleMins <= 1 ? "1" : idleMins <= 5 ? "5" : "15";
 
-  const branches = { ...base.branches };
-  if (dto.branch && dto.branch.id in branches) {
-    const bid = dto.branch.id as BranchId;
-    branches[bid] = {
-      address: dto.branch.address,
-      phone: dto.branch.phone,
-      opens: dto.branch.opensAt,
-      closes: dto.branch.closesAt,
-      open: dto.branch.isOpen,
-    };
-  }
+  const branches: Settings["branches"] = dto.branch
+    ? {
+        [dto.branch.id]: {
+          address: dto.branch.address,
+          phone: dto.branch.phone,
+          opens: dto.branch.opensAt,
+          closes: dto.branch.closesAt,
+          open: dto.branch.isOpen,
+        },
+      }
+    : { ...base.branches };
 
   return {
     ...base,
+    connected: { ...NO_CONNECTIONS },
+    printers: [],
     name: dto.restaurantName || base.name,
     legalName: dto.legalName ?? base.legalName,
     phone: dto.phone ?? base.phone,
@@ -465,7 +477,6 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
     autoLock,
     pinLength: sc.pinLength === 6 ? "6" : sc.pinLength === 4 ? "4" : base.pinLength,
     maskPhones: typeof sc.maskPhones === "boolean" ? sc.maskPhones : base.maskPhones,
-    ownerTwoStep: typeof sc.ownerTwoStep === "boolean" ? sc.ownerTwoStep : base.ownerTwoStep,
     openPrice: typeof pf.openPrice === "boolean" ? pf.openPrice : base.openPrice,
     orderPrefix: typeof pf.orderPrefix === "string" ? pf.orderPrefix : base.orderPrefix,
     billPrefix: typeof pf.billPrefix === "string" ? pf.billPrefix : base.billPrefix,
@@ -474,11 +485,9 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
     kdsWarn: typeof pf.kdsWarn === "number" ? pf.kdsWarn : base.kdsWarn,
     kotPerStation: typeof pf.kotPerStation === "boolean" ? pf.kotPerStation : base.kotPerStation,
     ticketSound: pf.ticketSound === "chime" || pf.ticketSound === "bell" || pf.ticketSound === "off" ? pf.ticketSound : base.ticketSound,
-    language: pf.language === "en" || pf.language === "ur" ? pf.language : base.language,
     paidBreaks: typeof pf.paidBreaks === "boolean" ? pf.paidBreaks : base.paidBreaks,
-    autoClockOut: typeof pf.autoClockOut === "string" ? pf.autoClockOut : base.autoClockOut,
     soldOut: pf.soldOut === "hide" || pf.soldOut === "grey" ? pf.soldOut : base.soldOut,
-    notify: pf.notify && typeof pf.notify === "object" ? { ...base.notify, ...(pf.notify as Partial<Settings["notify"]>) } : base.notify,
+    notify: sanitizeNotify(pf.notify, base.notify),
     happyHour: typeof pf.happyHour === "boolean" ? pf.happyHour : base.happyHour,
     happyFrom: typeof pf.happyFrom === "string" ? pf.happyFrom : base.happyFrom,
     happyTo: typeof pf.happyTo === "string" ? pf.happyTo : base.happyTo,
@@ -507,6 +516,30 @@ function mergeServerIntoSettings(base: Settings, dto: ServerSettingsSnapshot): S
     promoCodes: typeof pf.promoCodes === "boolean" ? pf.promoCodes : base.promoCodes,
     autoBackup: typeof pf.autoBackup === "boolean" ? pf.autoBackup : base.autoBackup,
     backupTime: typeof pf.backupTime === "string" ? pf.backupTime : base.backupTime,
+    wasteNeedsReason: typeof pf.wasteNeedsReason === "boolean" ? pf.wasteNeedsReason : base.wasteNeedsReason,
+    dateFormat: pf.dateFormat === "dmy" || pf.dateFormat === "mdy" || pf.dateFormat === "ymd" ? pf.dateFormat : base.dateFormat,
+    timeFormat: pf.timeFormat === "12" || pf.timeFormat === "24" ? pf.timeFormat : base.timeFormat,
+    phoneRequired: Array.isArray(pf.phoneRequired)
+      ? pf.phoneRequired.filter((x): x is OrderKind => x === "dine" || x === "take" || x === "del")
+      : base.phoneRequired,
+    prepEstimate: typeof pf.prepEstimate === "number" ? pf.prepEstimate : base.prepEstimate,
+    assignWaiter: typeof pf.assignWaiter === "boolean" ? pf.assignWaiter : base.assignWaiter,
+    turnTarget: typeof pf.turnTarget === "number" ? pf.turnTarget : base.turnTarget,
+    reservationHold: typeof pf.reservationHold === "number" ? pf.reservationHold : base.reservationHold,
+    showPhotos: typeof pf.showPhotos === "boolean" ? pf.showPhotos : base.showPhotos,
+    menuSort: pf.menuSort === "popular" || pf.menuSort === "az" || pf.menuSort === "manual" ? pf.menuSort : base.menuSort,
+    askModifiers: typeof pf.askModifiers === "boolean" ? pf.askModifiers : base.askModifiers,
+    printBeforePay: typeof pf.printBeforePay === "boolean" ? pf.printBeforePay : base.printBeforePay,
+    creditLimit: typeof pf.creditLimit === "number" ? pf.creditLimit : base.creditLimit,
+    mergeTables: typeof pf.mergeTables === "boolean" ? pf.mergeTables : base.mergeTables,
+    sellWhenOut: typeof pf.sellWhenOut === "boolean" ? pf.sellWhenOut : base.sellWhenOut,
+    lowStockPct: typeof pf.lowStockPct === "number" ? pf.lowStockPct : base.lowStockPct,
+    loyalty: typeof pf.loyalty === "boolean" ? pf.loyalty : base.loyalty,
+    loyaltyRate: typeof pf.loyaltyRate === "number" ? pf.loyaltyRate : base.loyaltyRate,
+    loyaltyMaxRedeemPct: typeof pf.loyaltyMaxRedeemPct === "number" ? pf.loyaltyMaxRedeemPct : base.loyaltyMaxRedeemPct,
+    expenseApprovalAbove: typeof pf.expenseApprovalAbove === "number" ? pf.expenseApprovalAbove : base.expenseApprovalAbove,
+    depositFromGuests: typeof pf.depositFromGuests === "number" ? pf.depositFromGuests : base.depositFromGuests,
+    depositPerGuest: typeof pf.depositPerGuest === "number" ? pf.depositPerGuest : base.depositPerGuest,
   };
 }
 
@@ -572,7 +605,6 @@ function buildFullServerSettingsPayload(s: Settings) {
       idleLockMins: s.autoLock === "off" ? 0 : Number(s.autoLock),
       pinLength: s.pinLength === "6" ? 6 : 4,
       maskPhones: s.maskPhones,
-      ownerTwoStep: s.ownerTwoStep,
     } as Record<string, unknown>,
     prefs: {
       openPrice: s.openPrice,
@@ -583,11 +615,9 @@ function buildFullServerSettingsPayload(s: Settings) {
       kdsWarn: s.kdsWarn,
       kotPerStation: s.kotPerStation,
       ticketSound: s.ticketSound,
-      language: s.language,
       paidBreaks: s.paidBreaks,
-      autoClockOut: s.autoClockOut,
       soldOut: s.soldOut,
-      notify: s.notify,
+      notify: sanitizeNotify(s.notify, DEFAULT_SETTINGS.notify),
       happyHour: s.happyHour,
       happyFrom: s.happyFrom,
       happyTo: s.happyTo,
@@ -612,6 +642,28 @@ function buildFullServerSettingsPayload(s: Settings) {
       promoCodes: s.promoCodes,
       autoBackup: s.autoBackup,
       backupTime: s.backupTime,
+      wasteNeedsReason: s.wasteNeedsReason,
+      dateFormat: s.dateFormat,
+      timeFormat: s.timeFormat,
+      phoneRequired: s.phoneRequired,
+      prepEstimate: Math.round(s.prepEstimate),
+      assignWaiter: s.assignWaiter,
+      turnTarget: Math.round(s.turnTarget),
+      reservationHold: Math.round(s.reservationHold),
+      showPhotos: s.showPhotos,
+      menuSort: s.menuSort,
+      askModifiers: s.askModifiers,
+      printBeforePay: s.printBeforePay,
+      creditLimit: Math.round(s.creditLimit),
+      mergeTables: s.mergeTables,
+      sellWhenOut: s.sellWhenOut,
+      lowStockPct: Math.round(s.lowStockPct),
+      loyalty: s.loyalty,
+      loyaltyRate: s.loyaltyRate,
+      loyaltyMaxRedeemPct: Math.round(s.loyaltyMaxRedeemPct),
+      expenseApprovalAbove: Math.round(s.expenseApprovalAbove),
+      depositFromGuests: Math.round(s.depositFromGuests),
+      depositPerGuest: Math.round(s.depositPerGuest),
     } as Record<string, unknown>,
   };
 }

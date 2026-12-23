@@ -1,10 +1,11 @@
 import type { NextRequest } from "next/server";
 import { printBillSchema } from "@/lib/validators/kitchen";
-import { requireAuth } from "@/server/auth/guard";
+import { getApprovalTokenHeader, requireAuth } from "@/server/auth/guard";
 import { getDb } from "@/server/db";
 import { ApiError, ok, withHandler } from "@/server/http";
 import { printBillReceiptForBranch } from "@/server/print/escpos";
-import { getBillById } from "@/server/services/bills";
+import { getBillById, reprintBill } from "@/server/services/bills";
+import { getBranchSecurityConfig } from "@/server/services/settings";
 
 export const POST = withHandler(
   async (req: NextRequest, ctx: { params: Promise<{ id: string }> }) => {
@@ -25,12 +26,35 @@ export const POST = withHandler(
       }
     }
     const input = printBillSchema.parse(rawBody);
+    const approvalToken = getApprovalTokenHeader(req);
 
-    const bill = getBillById(db, auth.branchId, id);
+    const security = getBranchSecurityConfig(db, auth.branchId);
+    if (
+      input.kickDrawer &&
+      (!auth.perms.has("drawer") || (security.drawerNeedsPin && auth.member.role !== "manager"))
+    ) {
+      throw new ApiError(
+        403,
+        "FORBIDDEN",
+        'Permission "drawer" and manager approval are required to open the cash drawer',
+      );
+    }
+
+    const existing = getBillById(db, auth.branchId, id);
+    const bill =
+      existing.status === "closed"
+        ? reprintBill(db, {
+            auth,
+            billId: id,
+            input: { reason: input.reason ?? "" },
+            approvalToken,
+          }).bill
+        : existing;
+
     const outcome = await printBillReceiptForBranch(db, auth.branchId, bill, {
       force: true,
       printerId: input.printerId,
-      kickDrawer: input.kickDrawer,
+      kickDrawer: Boolean(input.kickDrawer && bill.status === "closed"),
     });
 
     return ok(
