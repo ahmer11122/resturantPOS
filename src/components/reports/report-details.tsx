@@ -15,8 +15,9 @@ import {
   reportById,
   REPORTS,
   type Compare,
+  type ReportDaypart,
 } from "@/lib/report-defs";
-import type { Range } from "@/lib/reports-data";
+import type { Channel, Range } from "@/lib/reports-data";
 import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { change, fmtBig } from "./report-format";
@@ -25,9 +26,11 @@ import { ReportTable } from "./report-table";
 import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 
 const BTN =
-  "inline-flex h-10 items-center gap-2 rounded-full border border-[#e7e2dd] bg-white px-4 text-[13.5px] font-semibold whitespace-nowrap transition-colors hover:bg-[#faf8f5] dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]";
+  "inline-flex h-10 items-center gap-2 rounded-full border border-[#e7e2dd] bg-white px-4 text-[13.5px] font-semibold whitespace-nowrap transition-[background-color,border-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#faf8f5] active:scale-[0.97] dark:border-white/10 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]";
 const CARD = "rounded-[20px] border border-[#ece8e4] bg-white dark:border-white/[0.08] dark:bg-card";
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const VALID_CHANNELS = new Set<string>(["dine-in", "takeaway", "delivery", "foodpanda"]);
+const VALID_DAYPARTS = new Set<string>(["lunch", "afternoon", "dinner", "late"]);
 
 /**
  * Full-page table view for one live report (/reports/details?report=expenses&from=...&to=...).
@@ -60,7 +63,17 @@ export function ReportDetails() {
   const rawCmp = params.get("compare");
   const compare: Compare =
     rawCmp === "none" || rawCmp === "lastYear" || rawCmp === "previous" ? rawCmp : "previous";
-  const channels = params.get("channels")?.split(",").filter(Boolean) ?? [];
+  const supportedFilters = def.filters ?? [];
+  const rawChannels = params.get("channels")?.split(",").map((s) => s.trim()).filter((s): s is Channel => VALID_CHANNELS.has(s)) ?? [];
+  const rawStaffIds = params.get("staffIds")?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
+  const rawCategories = params.get("categories")?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
+  const rawDayparts = params.get("dayparts")?.split(",").map((s) => s.trim()).filter((s): s is ReportDaypart => VALID_DAYPARTS.has(s)) ?? [];
+
+  const channels = supportedFilters.includes("channels") ? [...new Set(rawChannels)] : [];
+  const staffIds = supportedFilters.includes("staff") ? [...new Set(rawStaffIds)] : [];
+  const categories = supportedFilters.includes("categories") ? [...new Set(rawCategories)] : [];
+  const dayparts = supportedFilters.includes("dayparts") ? [...new Set(rawDayparts)] : [];
+
   const allowed = canAccessReport(session?.perms, def.id);
   const isLive = Boolean(def.live && !def.locked);
 
@@ -71,6 +84,9 @@ export function ReportDetails() {
     compare,
     groupBy: range ? autoGroup(range) : "day",
     channels,
+    staffIds,
+    categories,
+    dayparts,
   });
 
   if (!now || !range || session === undefined) {
@@ -100,6 +116,25 @@ export function ReportDetails() {
           <p className="mt-1 max-w-md text-[13.5px] text-muted-foreground">
             {def.title} is not backed by live SQLite data yet.
           </p>
+        </section>
+      </div>
+    );
+  }
+
+  if (liveQuery.isError) {
+    return (
+      <div className="flex flex-col items-start gap-4">
+        {backLink}
+        <section className={`${CARD} grid w-full place-items-center px-6 py-16 text-center`}>
+          <p className="text-[16px] font-semibold text-[#b91c1c] dark:text-red-400">
+            Could not load {def.title}
+          </p>
+          <p className="mt-1 max-w-md text-[13.5px] text-muted-foreground">
+            {liveQuery.error instanceof Error ? liveQuery.error.message : "Server error"}
+          </p>
+          <button type="button" onClick={() => void liveQuery.refetch()} className={`${BTN} mt-4`}>
+            Retry
+          </button>
         </section>
       </div>
     );
@@ -139,6 +174,9 @@ export function ReportDetails() {
         compare,
         groupBy: liveQuery.data.groupBy,
         channels,
+        staffIds,
+        categories,
+        dayparts,
       });
     } catch (err) {
       toast.error("Could not export report", {

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Boxes, ChefHat, ChevronDown, ChevronRight, Clock3, IdCard, Landmark, Lock, ReceiptText, Search, ShieldAlert, Star, UsersRound, UtensilsCrossed, Wallet, X, type LucideIcon } from "lucide-react";
+import { Boxes, ChefHat, ChevronDown, ChevronRight, IdCard, Landmark, Lock, ReceiptText, Search, ShieldAlert, Star, UsersRound, UtensilsCrossed, Wallet, X, type LucideIcon } from "lucide-react";
 import { canAccessReport, CATEGORIES, REPORTS, type CategoryId } from "@/lib/report-defs";
 import type { Perm } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
@@ -23,7 +23,7 @@ export const CATEGORY_ICON: Record<CategoryId, LucideIcon> = {
 const CADENCE: Record<string, string> = { "kpi-dashboard": "Daily", "sales-summary": "Daily", "z-report": "Daily", "x-report": "Each shift", "item-sales": "Weekly", "stock-levels": "Daily", "tax-summary": "Monthly", pnl: "Monthly" };
 
 /** The list of every report on the left: pinned ones first, then the catalogue by category. */
-export function ReportLibrary({ current, pins, onPick, nextEmail, perms, className }: { current: string; pins: string[]; onPick: (id: string) => void; nextEmail: string | null; perms: readonly Perm[] | undefined; className?: string }) {
+export function ReportLibrary({ current, pins, onPick, perms, className }: { current: string; pins: string[]; onPick: (id: string) => void; perms: readonly Perm[] | undefined; className?: string }) {
   const currentCat = REPORTS.find((r) => r.id === current)?.category ?? "sales";
   const [open, setOpen] = useState<Set<CategoryId>>(() => new Set([currentCat]));
   const [q, setQ] = useState("");
@@ -40,7 +40,7 @@ export function ReportLibrary({ current, pins, onPick, nextEmail, perms, classNa
         onClick={() => onPick(id)}
         aria-current={on ? "page" : undefined}
         className={cn(
-          "flex w-full items-center gap-2 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] transition-colors",
+          "flex w-full items-center gap-2 rounded-[10px] px-2.5 py-[7px] text-left text-[13.5px] transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
           on ? "bg-[#fff3ea] font-semibold text-[#c2410c] shadow-[inset_0_0_0_1px_#fbd9c2] dark:bg-[#f26b2a]/15 dark:text-[#fdba74] dark:shadow-none" : "text-[#44403c] hover:bg-[#faf6f2] dark:text-white/75 dark:hover:bg-white/[0.05]",
         )}
       >
@@ -68,7 +68,7 @@ export function ReportLibrary({ current, pins, onPick, nextEmail, perms, classNa
           className={`${SEARCH_FIELD} h-10 pr-9`}
         />
         {q && (
-          <button type="button" aria-label="Clear" onClick={() => setQ("")} className="absolute top-1/2 right-2 grid size-6 -translate-y-1/2 place-items-center rounded-full text-muted-foreground hover:bg-muted">
+          <button type="button" aria-label="Clear" onClick={() => setQ("")} className="absolute top-1/2 right-2 grid size-6 -translate-y-1/2 place-items-center rounded-full text-muted-foreground transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-muted active:scale-[0.95]">
             <X className="size-3.5" />
           </button>
         )}
@@ -90,7 +90,7 @@ export function ReportLibrary({ current, pins, onPick, nextEmail, perms, classNa
                 const r = REPORTS.find((x) => x.id === id);
                 if (!r) return null;
                 return (
-                  <button key={id} type="button" onClick={() => onPick(id)} className={cn("flex items-center gap-2.5 rounded-[11px] px-2 py-2 text-left text-[13.5px] font-medium transition-colors hover:bg-[#faf6f2] dark:hover:bg-white/[0.05]", id === current && "text-[#c2410c] dark:text-[#fdba74]")}>
+                  <button key={id} type="button" onClick={() => onPick(id)} className={cn("flex items-center gap-2.5 rounded-[11px] px-2 py-2 text-left text-[13.5px] font-medium transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#faf6f2] active:scale-[0.97] dark:hover:bg-white/[0.05]", id === current && "text-[#c2410c] dark:text-[#fdba74]")}>
                     <Star className="size-[15px] shrink-0 fill-[#fcd34d] text-[#f59e0b]" />
                     <span className="min-w-0 flex-1 truncate">{r.title}</span>
                     {CADENCE[id] && <span className="text-[11.5px] font-medium text-[#a8a29e]">{CADENCE[id]}</span>}
@@ -109,7 +109,7 @@ export function ReportLibrary({ current, pins, onPick, nextEmail, perms, classNa
             const isOpen = open.has(c.id);
             return (
               <div key={c.id}>
-                <button type="button" aria-expanded={isOpen} onClick={() => toggle(c.id)} className="flex w-full items-center gap-[11px] rounded-[12px] px-2 py-[6px] text-left text-[14px] font-[550] transition-colors hover:bg-[#faf6f2] dark:hover:bg-white/[0.04]">
+                <button type="button" aria-expanded={isOpen} onClick={() => toggle(c.id)} className="flex w-full items-center gap-[11px] rounded-[12px] px-2 py-[6px] text-left text-[14px] font-[550] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#faf6f2] active:scale-[0.98] dark:hover:bg-white/[0.04]">
                   <span className={cn("grid size-8 shrink-0 place-items-center rounded-full border text-[#c2410c] dark:text-[#fdba74]", isOpen ? "border-[#fbd9c2] bg-[#fff3ea] dark:border-[#f26b2a]/30 dark:bg-[#f26b2a]/15" : "border-[#ece8e4] bg-[#faf8f5] dark:border-white/10 dark:bg-white/[0.04]")}>
                     <Icon className="size-[15px]" />
                   </span>
@@ -128,13 +128,6 @@ export function ReportLibrary({ current, pins, onPick, nextEmail, perms, classNa
             );
           })}
         </>
-      )}
-
-      {nextEmail && (
-        <div className="mt-4 flex items-start gap-2.5 border-t border-[#f3f0ed] px-2 pt-3.5 text-[13px] text-muted-foreground dark:border-white/[0.06]">
-          <Clock3 className="mt-0.5 size-4 shrink-0" />
-          <span>{nextEmail}</span>
-        </div>
       )}
     </nav>
   );

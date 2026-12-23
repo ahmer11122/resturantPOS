@@ -134,6 +134,16 @@ export interface ReportCtx {
 
 export type CategoryId = "sales" | "menu" | "payments" | "audit" | "inventory" | "staff" | "operations" | "customers" | "finance";
 
+export type ReportDaypart = "lunch" | "afternoon" | "dinner" | "late";
+export type ReportFilterKey = "channels" | "dayparts" | "staff" | "categories";
+
+export const REPORT_DAYPARTS: ReadonlyArray<{ id: ReportDaypart; label: string; hint: string }> = [
+  { id: "lunch", label: "Lunch", hint: "12 – 3 PM" },
+  { id: "afternoon", label: "Afternoon", hint: "3 – 6 PM" },
+  { id: "dinner", label: "Dinner", hint: "6 – 10 PM" },
+  { id: "late", label: "Late night", hint: "10 PM – 4 AM" },
+];
+
 export interface ReportDef {
   id: string;
   title: string;
@@ -141,6 +151,8 @@ export interface ReportDef {
   description: string;
   /** reports laid out over time offer these groupings */
   groups?: GroupBy[];
+  /** filter controls supported by this live report */
+  filters?: ReadonlyArray<ReportFilterKey>;
   isNew?: boolean;
   /** true for reports connected to live SQLite tables */
   live?: boolean;
