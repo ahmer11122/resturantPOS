@@ -4,7 +4,8 @@ import { useState } from "react";
 import { Boxes, Check, CircleDollarSign, Lock, Pencil, Tag, X } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { OUTLINE, PRIMARY } from "@/components/expenses/expense-bits";
-import { DELIVERY, LOCS, fmtQty, type CustomSupplier, type ItemEdit, type StockItem } from "@/lib/stock-data";
+import type { LiveStockItem } from "@/hooks/use-stock-query";
+import { LOCS, fmtQty, type CustomSupplier, type ItemEdit } from "@/lib/stock-data";
 import { cn } from "@/lib/utils";
 import { AddablePicker, BAD, type CustomUnit, ExpiryGroup, FIELD, Field, Group, SupplierPicker, UnitPicker } from "./add-stock-dialog";
 
@@ -28,17 +29,17 @@ export function EditStockDialog({
   onAddUnit,
   customLocs,
   onAddLocation,
-  customSuppliers,
+  suppliers,
   onAddSupplier,
 }: {
-  item: StockItem;
+  item: LiveStockItem;
   onClose: () => void;
   onSave: (id: string, e: ItemEdit) => void;
   customUnits: CustomUnit[];
   onAddUnit: (u: CustomUnit) => void;
   customLocs: string[];
   onAddLocation: (name: string) => void;
-  customSuppliers: CustomSupplier[];
+  suppliers: CustomSupplier[];
   onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier>;
 }) {
   const [unit, setUnit] = useState(item.unit);
@@ -118,8 +119,15 @@ export function EditStockDialog({
               </div>
             </Field>
             <Field label="Supplier">
-              <SupplierPicker value={supplierId} onChange={setSupplierId} custom={customSuppliers} onCreate={onAddSupplier} />
-              {DELIVERY[supplierId] && <p className="mt-1.5 text-[12px] text-muted-foreground">Next drop {DELIVERY[supplierId].when}</p>}
+              <SupplierPicker value={supplierId} onChange={setSupplierId} suppliers={suppliers} onCreate={onAddSupplier} />
+              {(() => {
+                const sel = suppliers.find((s) => s.id === supplierId);
+                return sel && sel.every > 0 ? (
+                  <p className="mt-1.5 text-[12px] text-muted-foreground">
+                    Delivery cycle: every {sel.every} day{sel.every === 1 ? "" : "s"}
+                  </p>
+                ) : null;
+              })()}
             </Field>
           </Group>
 

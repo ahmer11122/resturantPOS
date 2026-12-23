@@ -6,8 +6,9 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { PRIMARY, OUTLINE } from "@/components/expenses/expense-bits";
+import type { LiveStockItem } from "@/hooks/use-stock-query";
 import { rs } from "@/lib/format";
-import { CATEGORIES, DELIVERY, LOCS, SUPPLIERS, type CustomSupplier, daysLabel, skuOf, fmtQty, type NewStockItem, type StockItem } from "@/lib/stock-data";
+import { CATEGORIES, LOCS, type CustomSupplier, skuOf, fmtQty, type NewStockItem } from "@/lib/stock-data";
 import { cn } from "@/lib/utils";
 import { ParBar, StatusChip } from "./stock-bits";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
@@ -36,12 +37,12 @@ export function AddStockDialog({
   onAddUnit,
   customLocs,
   onAddLocation,
-  customSuppliers,
+  suppliers,
   onAddSupplier,
   issued,
   receiveId,
 }: {
-  stock: StockItem[];
+  stock: LiveStockItem[];
   onClose: () => void;
   onCreate: (n: NewStockItem) => void;
   onReceive: (id: string, qty: number, note?: string) => void;
@@ -52,7 +53,7 @@ export function AddStockDialog({
   onAddUnit: (u: CustomUnit) => void;
   customLocs: string[];
   onAddLocation: (name: string) => void;
-  customSuppliers: CustomSupplier[];
+  suppliers: CustomSupplier[];
   onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier>;
   /** how many SKUs have ever been issued, so a deleted item's code is never reused */
   issued: number;
@@ -82,7 +83,7 @@ export function AddStockDialog({
           </button>
         </div>
         {mode === "new" ? (
-          <NewItemForm stock={stock} onClose={onClose} onCreate={onCreate} customCats={customCats} onAddCategory={onAddCategory} customUnits={customUnits} onAddUnit={onAddUnit} customLocs={customLocs} onAddLocation={onAddLocation} customSuppliers={customSuppliers} onAddSupplier={onAddSupplier} issued={issued} />
+          <NewItemForm stock={stock} onClose={onClose} onCreate={onCreate} customCats={customCats} onAddCategory={onAddCategory} customUnits={customUnits} onAddUnit={onAddUnit} customLocs={customLocs} onAddLocation={onAddLocation} suppliers={suppliers} onAddSupplier={onAddSupplier} issued={issued} />
         ) : (
           <ReceiveForm stock={stock} onClose={onClose} onReceive={onReceive} initialId={receiveId} />
         )}
@@ -108,7 +109,7 @@ type Draft = {
 
 const num = (v: string) => (v.trim() === "" ? NaN : Number(v));
 
-function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, customUnits, onAddUnit, customLocs, onAddLocation, customSuppliers, onAddSupplier, issued }: { issued: number; stock: StockItem[]; onClose: () => void; onCreate: (n: NewStockItem) => void; customCats: string[]; onAddCategory: (name: string) => void; customUnits: CustomUnit[]; onAddUnit: (u: CustomUnit) => void; customLocs: string[]; onAddLocation: (name: string) => void; customSuppliers: CustomSupplier[]; onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
+function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, customUnits, onAddUnit, customLocs, onAddLocation, suppliers, onAddSupplier, issued }: { issued: number; stock: LiveStockItem[]; onClose: () => void; onCreate: (n: NewStockItem) => void; customCats: string[]; onAddCategory: (name: string) => void; customUnits: CustomUnit[]; onAddUnit: (u: CustomUnit) => void; customLocs: string[]; onAddLocation: (name: string) => void; suppliers: CustomSupplier[]; onAddSupplier: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
   const [d, setD] = useState<Draft>({
     name: "",
     category: "",
@@ -217,8 +218,15 @@ function NewItemForm({ stock, onClose, onCreate, customCats, onAddCategory, cust
             </div>
           </Field>
           <Field label="Supplier" error={bad("supplierId") ? err.supplierId : ""}>
-            <SupplierPicker value={d.supplierId} onChange={(v) => set("supplierId", v)} bad={bad("supplierId")} custom={customSuppliers} onCreate={onAddSupplier} />
-            {d.supplierId && DELIVERY[d.supplierId] && <p className="mt-1.5 text-[12px] text-muted-foreground">Next drop {DELIVERY[d.supplierId].when}</p>}
+            <SupplierPicker value={d.supplierId} onChange={(v) => set("supplierId", v)} bad={bad("supplierId")} suppliers={suppliers} onCreate={onAddSupplier} />
+            {(() => {
+              const sel = suppliers.find((s) => s.id === d.supplierId);
+              return sel && sel.every > 0 ? (
+                <p className="mt-1.5 text-[12px] text-muted-foreground">
+                  Delivery cycle: every {sel.every} day{sel.every === 1 ? "" : "s"}
+                </p>
+              ) : null;
+            })()}
           </Field>
         </Group>
 
@@ -439,21 +447,20 @@ export function AddablePicker({ noun, value, onChange, builtin, custom, onCreate
   );
 }
 
-/** Supplier dropdown with search, plus "Add new supplier" (name only). */
-export function SupplierPicker({ value, onChange, bad, custom, onCreate }: { value: string; onChange: (id: string) => void; bad?: boolean; custom: CustomSupplier[]; onCreate: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
+/** Supplier dropdown with search, plus "Add new supplier" (server-backed list only). */
+export function SupplierPicker({ value, onChange, bad, suppliers, onCreate }: { value: string; onChange: (id: string) => void; bad?: boolean; suppliers: CustomSupplier[]; onCreate: (n: { name: string; phone: string; every: number }) => CustomSupplier | Promise<CustomSupplier> }) {
   const [making, setMaking] = useState(false);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState("");
   const [problem, setProblem] = useState("");
   const seen = new Set<string>();
-  const all = [
-    ...custom.map((s) => ({ id: s.id, name: s.name, custom: !SUPPLIERS.some((b) => b.id === s.id), phone: s.phone })),
-    ...SUPPLIERS.map((s) => ({ id: s.id, name: s.name, custom: false, phone: "" })),
-  ].filter((s) => {
-    if (seen.has(s.id)) return false;
-    seen.add(s.id);
-    return true;
-  });
+  const all = suppliers
+    .map((s) => ({ id: s.id, name: s.name, custom: false, phone: s.phone }))
+    .filter((s) => {
+      if (seen.has(s.id)) return false;
+      seen.add(s.id);
+      return true;
+    });
 
   const add = async () => {
     const n = name.trim().replace(/\s+/g, " ");
@@ -653,27 +660,34 @@ function Select({ value, onChange, options, placeholder, bad }: { value: string;
 
 /* ------------------------------------------------------------------ receive */
 
-function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockItem[]; onClose: () => void; onReceive: (id: string, qty: number, note?: string) => void; initialId?: string }) {
-  // the most urgent item first, since that is usually what just arrived
-  const sorted = [...stock].sort((a, b) => a.days - b.days);
-  const [id, setId] = useState(initialId && stock.some((s) => s.id === initialId) ? initialId : sorted[0].id);
+function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: LiveStockItem[]; onClose: () => void; onReceive: (id: string, qty: number, note?: string) => void; initialId?: string }) {
+  const sorted = [...stock].sort((a, b) => a.name.localeCompare(b.name));
+  const [id, setId] = useState(initialId && stock.some((s) => s.id === initialId) ? initialId : (sorted[0]?.id ?? ""));
   const [qty, setQty] = useState("");
   const [note, setNote] = useState("");
   const [tried, setTried] = useState(false);
 
-  const item = stock.find((s) => s.id === id)!;
+  const item = stock.find((s) => s.id === id) ?? sorted[0];
+  if (!item) {
+    return (
+      <div className="px-6 py-10 text-center">
+        <p className="text-[14px] text-muted-foreground">No stock items are available to receive yet.</p>
+        <button type="button" onClick={onClose} className={cn(OUTLINE, "mt-4")}>
+          Close
+        </button>
+      </div>
+    );
+  }
   const n = Number(qty);
   const valid = qty !== "" && Number.isFinite(n) && n > 0;
   const after = valid ? item.on + n : item.on;
-  const afterDays = item.daily ? after / item.daily : 99;
-  const del = DELIVERY[item.supplierId] ?? { inDays: 2, when: "On order", cutoff: "Order a day before" };
   const quick = item.unit === "pcs" ? [50, 100, 500] : item.par >= 20 ? [5, 10, 25] : [1, 2, 5];
   const afterStatus = after <= 0 ? "out" : after < item.par * 0.5 ? "low" : after > item.par * 1.15 ? "over" : "ok";
 
   const save = () => {
     setTried(true);
     if (!valid) return;
-    onReceive(id, n, note.trim() || undefined);
+    onReceive(item.id, n, note.trim() || undefined);
     onClose();
   };
 
@@ -681,9 +695,11 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockIte
     <>
       <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [overflow-y-auto::-webkit-scrollbar]:hidden px-6 pb-2">
         <p className={LABEL}>Ingredient</p>
-        <Select value={id} onChange={setId} options={sorted.map((s) => [s.id, s.name])} />
+        <Select value={item.id} onChange={setId} options={sorted.map((s) => [s.id, s.name])} />
         <p className="mt-1.5 text-[12px] text-muted-foreground">
-          <span className="font-mono font-semibold text-foreground">{item.sku}</span> · {item.loc} · {item.supplier} · next drop {del.when}
+          <span className="font-mono font-semibold text-foreground">{item.sku}</span> · {item.loc}
+          {item.supplier ? ` · ${item.supplier}` : ""}
+          {item.deliveryEveryDays !== null ? ` · every ${item.deliveryEveryDays}d` : ""}
         </p>
 
         <p className={cn(LABEL, "mt-5")}>Quantity received</p>
@@ -718,7 +734,7 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockIte
           <span>Bill no. or note</span>
           <span className="text-[11.5px] font-normal text-[#a8a29e]">optional</span>
         </p>
-        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder={`e.g. ${item.supplier} bill #4821`} className={FIELD} />
+        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder={item.supplier ? `e.g. ${item.supplier} bill #4821` : "e.g. Delivery bill #4821"} className={FIELD} />
 
         <div className="mt-5 mb-2 rounded-[18px] bg-[#faf8f6] p-4 ring-1 ring-[#efebe6] dark:bg-white/[0.03] dark:ring-white/[0.06]">
           <div className="flex items-center justify-between">
@@ -732,10 +748,8 @@ function ReceiveForm({ stock, onClose, onReceive, initialId }: { stock: StockIte
           </p>
           <ParBar on={after} par={item.par} status={valid ? afterStatus : item.status} className="mt-3" />
           <div className="mt-3 flex items-center justify-between text-[12.5px] text-muted-foreground">
-            <span>
-              Lasts <b className={cn("font-semibold", afterDays < del.inDays ? "text-[#b42318] dark:text-[#fca5a5]" : "text-foreground")}>{daysLabel(afterDays).replace(" left", "")}</b>
-            </span>
-            <span>{valid ? `Worth ${rs(n * item.cost)}` : `${rs(item.cost)} per ${item.unit}`}</span>
+            <span>{item.daily !== null && item.daily > 0 ? `Est. ${(after / item.daily).toFixed(1)} days` : "No consumption data yet"}</span>
+            <span className="tabular-nums">{valid ? `Worth ${rs(n * item.cost)}` : `${rs(item.cost)} per ${item.unit}`}</span>
           </div>
         </div>
       </div>

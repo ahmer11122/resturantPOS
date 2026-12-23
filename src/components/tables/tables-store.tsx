@@ -282,12 +282,12 @@ export function TablesProvider({ children }: { children: ReactNode }) {
   );
 
   const seat = useCallback(
-    (no: string, guests: number, server = "Ayesha", serverId?: string | null) => {
+    (no: string, guests: number, server?: string, serverId?: string | null) => {
       update(no, (t) => ({
         ...t,
         status: "occupied",
         guests,
-        server,
+        server: server || undefined,
         seatedAt: Date.now(),
         bill: 0,
         reservation: undefined,
@@ -306,7 +306,7 @@ export function TablesProvider({ children }: { children: ReactNode }) {
               ...t,
               status: "occupied",
               guests,
-              server: server ?? t.server ?? "Ayesha",
+              server: server || t.server || undefined,
               seatedAt: Date.now(),
               bill: 0,
               reservation: undefined,

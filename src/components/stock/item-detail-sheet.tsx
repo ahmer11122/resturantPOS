@@ -2,8 +2,9 @@
 
 import { Boxes, MapPin, PackagePlus, Pencil, Scale, Trash2, Truck, X, type LucideIcon } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import type { LiveStockItem } from "@/hooks/use-stock-query";
 import { rs } from "@/lib/format";
-import { DELIVERY, STATUS_TONE, daysLabel, fmtQty, type StockItem } from "@/lib/stock-data";
+import { STATUS_TONE, daysLabel, fmtQty } from "@/lib/stock-data";
 import { cn } from "@/lib/utils";
 import { ParBar } from "./stock-bits";
 
@@ -19,13 +20,13 @@ export function ItemDetailSheet({
   onEdit,
   onDelete,
 }: {
-  item: StockItem | null;
+  item: LiveStockItem | null;
   now: Date | null;
   onClose: () => void;
-  onReceive: (s: StockItem) => void;
-  onAdjust?: (s: StockItem) => void;
-  onEdit: (s: StockItem) => void;
-  onDelete: (s: StockItem) => void;
+  onReceive: (s: LiveStockItem) => void;
+  onAdjust?: (s: LiveStockItem) => void;
+  onEdit: (s: LiveStockItem) => void;
+  onDelete: (s: LiveStockItem) => void;
 }) {
   return (
     <Dialog open={!!item} onOpenChange={(o) => !o && onClose()}>
@@ -36,21 +37,26 @@ export function ItemDetailSheet({
   );
 }
 
-function Body({ item: s, now, onClose, onReceive, onAdjust, onEdit, onDelete }: { item: StockItem; now: Date | null; onClose: () => void; onReceive: (s: StockItem) => void; onAdjust?: (s: StockItem) => void; onEdit: (s: StockItem) => void; onDelete: (s: StockItem) => void }) {
+function Body({ item: s, now, onClose, onReceive, onAdjust, onEdit, onDelete }: { item: LiveStockItem; now: Date | null; onClose: () => void; onReceive: (s: LiveStockItem) => void; onAdjust?: (s: LiveStockItem) => void; onEdit: (s: LiveStockItem) => void; onDelete: (s: LiveStockItem) => void }) {
   const tone = STATUS_TONE[s.status];
-  const del = DELIVERY[s.supplierId];
   const pct = s.par > 0 ? Math.round((s.on / s.par) * 100) : 0;
-  const hasUse = s.daily > 0;
-  const maxUse = Math.max(...s.use7, 1);
-  const total7 = s.use7.reduce((a, b) => a + b, 0);
+  const hasUse = s.daily !== null && s.daily > 0 && s.use7 !== null;
+  const use7 = s.use7 ?? [];
+  const maxUse = Math.max(...use7, 1);
+  const total7 = use7.reduce((a, b) => a + b, 0);
   // last seven days, oldest first, ending today
-  const days = s.use7.map((v, i) => ({ v, label: DAY[new Date((now ?? new Date()).getTime() - (6 - i) * 86_400_000).getDay()] }));
+  const days = use7.map((v, i) => ({ v, label: DAY[new Date((now ?? new Date()).getTime() - (6 - i) * 86_400_000).getDay()] }));
 
   const facts: { label: string; value: string; sub?: string; tone?: "bad"; icon?: LucideIcon }[] = [
-    { label: "Lasts", value: hasUse ? daysLabel(s.days) : "No use yet", tone: s.short ? "bad" : undefined, sub: hasUse ? `at ${fmtQty(s.daily, s.unit)} a day` : undefined },
+    {
+      label: "Lasts",
+      value: s.daily !== null && s.daily > 0 && s.days !== null ? daysLabel(s.days) : "No consumption data yet",
+      tone: s.short ? "bad" : undefined,
+      sub: s.daily !== null && s.daily > 0 ? `at ${fmtQty(s.daily, s.unit)} a day` : undefined,
+    },
     { label: "Stock value", value: rs(s.value), sub: `${rs(s.cost)} per ${s.unit}` },
     { label: "Storage area", value: s.loc, icon: MapPin },
-    { label: "Last counted", value: s.counted },
+    { label: "Last counted", value: s.counted ?? "Not counted yet" },
   ];
   if (s.exp !== undefined) facts.push({ label: "Use-by", value: s.exp <= 0 ? "Expired" : `${s.exp} day${s.exp === 1 ? "" : "s"} left`, tone: s.exp <= 1 ? "bad" : undefined, sub: s.exp <= 0 ? "past its use-by date" : "until it goes off" });
 
@@ -103,18 +109,11 @@ function Body({ item: s, now, onClose, onReceive, onAdjust, onEdit, onDelete }: 
             <Truck className="size-4 text-[#78716c] dark:text-muted-foreground" /> Supplier
           </h3>
           <div className="rounded-2xl border border-[#ece7e1] p-4 dark:border-white/[0.07]">
-            <p className="text-[14.5px] font-medium">{s.supplier}</p>
-            {del && (
-              <dl className="mt-2.5 grid grid-cols-2 gap-3 text-[13px]">
-                <div>
-                  <dt className="text-muted-foreground">Next drop</dt>
-                  <dd className="mt-0.5 font-medium">{del.when}</dd>
-                </div>
-                <div>
-                  <dt className="text-muted-foreground">Order cut-off</dt>
-                  <dd className="mt-0.5 font-medium">{del.cutoff.replace("Order by ", "")}</dd>
-                </div>
-              </dl>
+            <p className="text-[14.5px] font-medium">{s.supplier || "No supplier assigned"}</p>
+            {s.deliveryEveryDays !== null && (
+              <p className="mt-1 text-[13px] text-muted-foreground">
+                Delivery cycle: every {s.deliveryEveryDays} day{s.deliveryEveryDays === 1 ? "" : "s"}
+              </p>
             )}
             {s.short && <p className="mt-3 rounded-xl bg-[#fdeeec] px-3 py-2 text-[12.5px] font-medium text-[#b42318] dark:bg-[#ef4444]/15 dark:text-[#fca5a5]">Runs out before the next drop.</p>}
           </div>
@@ -143,11 +142,14 @@ function Body({ item: s, now, onClose, onReceive, onAdjust, onEdit, onDelete }: 
                 ))}
               </div>
               <p className="mt-3 border-t border-[#f2eee9] pt-3 text-[12.5px] text-muted-foreground dark:border-white/[0.05]">
-                Averages <b className="font-semibold text-foreground">{fmtQty(Math.round((total7 / 7) * 10) / 10, s.unit)}</b> a day. Counted use is {s.varPct === 0 ? "in line with" : `${Math.abs(s.varPct).toFixed(1)}% ${s.varPct < 0 ? "above" : "below"}`} what the recipes say.
+                Averages <b className="font-semibold text-foreground">{fmtQty(Math.round((total7 / 7) * 10) / 10, s.unit)}</b> a day.
+                {s.varPct !== null && (
+                  <> Counted use is {s.varPct === 0 ? "in line with" : `${Math.abs(s.varPct).toFixed(1)}% ${s.varPct < 0 ? "above" : "below"}`} what the recipes say.</>
+                )}
               </p>
             </div>
           ) : (
-            <p className="rounded-2xl border border-dashed border-[#e0d9d1] px-4 py-5 text-center text-[13px] text-muted-foreground dark:border-white/10">No sales have used this item yet.</p>
+            <p className="rounded-2xl border border-dashed border-[#e0d9d1] px-4 py-5 text-center text-[13px] text-muted-foreground dark:border-white/10">No consumption data yet.</p>
           )}
         </section>
 

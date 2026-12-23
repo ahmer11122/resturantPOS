@@ -5,6 +5,7 @@ import { AlertTriangle, ChefHat, Flame, HandPlatter, Printer } from "lucide-reac
 import { useKitchen, type LiveTicket } from "@/components/dashboard/kitchen-store";
 import type { Station } from "@/lib/pos-data";
 import { mmss } from "@/lib/format";
+import { useSettings } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
 import { KEY, PAPER, PAPER_SHADOW, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "./kot-paper";
 
@@ -45,6 +46,8 @@ interface Props {
 export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprint }: Props) {
   const opened = useOpenedAt();
   const { lateSec, warnSec } = useKitchen();
+  const settings = useSettings();
+  const brandHeader = `${settings.name?.trim() || "Kitchen"} · KOT`.toUpperCase();
   const isVoid = t.kind === "void_kot" || /-x\d+$/.test(t.id);
   const displayNo = t.ticketNo ?? t.id;
   const u = isVoid ? "late" : urgency(t, lateSec, warnSec);
@@ -95,7 +98,7 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onReprin
           isNew && <span className="absolute top-3 right-3 rounded bg-[#ea580c] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">NEW</span>
         )}
         <span className={cn("text-center text-[10.5px] tracking-[0.12em]", isVoid ? "font-bold text-[#dc2626] dark:text-[#f87171]" : "text-kot-faint")}>
-          {isVoid ? "VOID / CANCEL KOT" : "SPICE ROUTE · KOT"}
+          {isVoid ? "VOID / CANCEL KOT" : brandHeader}
         </span>
         <span className={cn("mt-0.5 text-center text-[22px] leading-tight font-bold", isVoid && "text-[#dc2626] dark:text-[#f87171]")}>{displayNo}</span>
         <span className="mt-0.5 truncate text-center text-[12px] font-bold">{placeOf(t)}</span>

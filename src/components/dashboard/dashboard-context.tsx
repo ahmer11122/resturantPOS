@@ -75,11 +75,11 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
 
   const serverBranch = serverSettings.data?.branch;
   const branch = useMemo<Branch>(() => {
-    const id = (serverBranch?.id ?? (branchId === "all" ? "gulberg" : branchId)) as BranchId;
+    const id = (serverBranch?.id ?? branchId) as BranchId;
     return {
       id,
       name: serverBranch?.name ?? "Main branch",
-      meta: "Main branch",
+      meta: serverBranch ? "Active branch" : "Main branch",
       share: 1,
       avgMod: 1,
     };

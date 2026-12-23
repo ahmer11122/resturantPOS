@@ -8,7 +8,6 @@ import {
   fmtMin,
   isActive,
   overlaps,
-  seedBookings,
   type Booking,
   type BookingSource,
   type BookingStatus,
@@ -41,6 +40,10 @@ interface ServerReservationDto {
 
 interface ReservationsState {
   bookings: Booking[];
+  isLoading: boolean;
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
   /** active bookings on the same table + day that overlap the given slot */
   clashes: (b: Pick<Booking, "table" | "day" | "start" | "duration">, ignoreId?: string) => Booking[];
   add: (b: NewBooking, nowMin: number | null) => Booking;
@@ -96,8 +99,20 @@ export function ReservationsProvider({ children }: { children: ReactNode }) {
     staleTime: 15_000,
   });
 
+  const { refetch: queryRefetch } = query;
+  const isLoading = enabled && query.isLoading && !query.data;
+  const isError = enabled && query.isError && !query.data;
+  const error = isError
+    ? query.error instanceof Error
+      ? query.error
+      : new Error("Could not load reservations from the server.")
+    : null;
+  const refetch = useCallback(() => {
+    void queryRefetch();
+  }, [queryRefetch]);
+
   const bookings = useMemo<Booking[]>(
-    () => (query.data ? query.data.reservations.map(fromServerReservation) : seedBookings),
+    () => (query.data ? query.data.reservations.map(fromServerReservation) : []),
     [query.data],
   );
 
@@ -254,14 +269,19 @@ export function ReservationsProvider({ children }: { children: ReactNode }) {
           ...(nextStatus ? { status: nextStatus } : {}),
         })
           .then(() => invalidate())
-          .catch(() => invalidate());
+          .catch((err) => {
+            toast.error("Could not mark deposit paid", {
+              description: err instanceof Error ? err.message : undefined,
+            });
+            invalidate();
+          });
       }
     },
     [bookings, enabled, invalidate, queryClient],
   );
 
   return (
-    <Ctx.Provider value={{ bookings, clashes, add, setStatus, markDepositPaid }}>
+    <Ctx.Provider value={{ bookings, isLoading, isError, error, refetch, clashes, add, setStatus, markDepositPaid }}>
       {children}
     </Ctx.Provider>
   );
