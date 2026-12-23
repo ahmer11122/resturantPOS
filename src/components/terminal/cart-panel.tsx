@@ -501,7 +501,7 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                         type="button"
                         aria-label={`Remove ${l.name}`}
                         title="Remove dish"
-                        onClick={() => (l.sentQty ? cancelSent(l.key, true) : dispatch({ type: "remove", key: l.key }))}
+                        onClick={() => (l.sentQty ? void cancelSent(l.key, true) : dispatch({ type: "remove", key: l.key }))}
                         className={cn("-mt-0.5 -mr-1 grid size-6 place-items-center rounded-md transition-colors hover:bg-[#fbeee8] hover:text-[#b4441c] dark:hover:bg-white/10 dark:hover:text-[#fdba74]", FAINT)}
                       >
                         <Trash2 className="size-4" />
@@ -510,7 +510,7 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
                         <Step
                           label={`Decrease ${l.name}`}
                           disabled={l.qty <= 1 && !l.sentQty}
-                          onClick={() => (l.qty > l.sentQty ? dispatch({ type: "qty", key: l.key, delta: -1 }) : cancelSent(l.key, false))}
+                          onClick={() => (l.qty > l.sentQty ? dispatch({ type: "qty", key: l.key, delta: -1 }) : void cancelSent(l.key, false))}
                         >
                           <Minus className="size-3.5" />
                         </Step>

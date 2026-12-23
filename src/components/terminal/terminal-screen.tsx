@@ -5,14 +5,22 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { Clock, PauseCircle, PlayCircle, ShoppingCart } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Topbar } from "@/components/dashboard/topbar";
-import { usePos } from "@/components/pos/pos-store";
-import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
+import { computeTotals, usePos } from "@/components/pos/pos-store";
+import { orderLabel } from "@/components/pos/use-order-actions";
+import { apiGet, apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
 import { useHasPerm, useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
-import { useSettings } from "@/lib/use-settings";
-import { fmt } from "@/lib/format";
+import { orderCode, useSettings } from "@/lib/use-settings";
+import { fmt, rs2 } from "@/lib/format";
 import { SideNav } from "@/components/side-nav";
 import { ScrollRail } from "@/components/scroll-rail";
 import { SortMenu, type SortId } from "./terminal-header";
@@ -46,10 +54,11 @@ export function TerminalScreen() {
   const [openingFloat, setOpeningFloat] = useState("5000");
   const [openingShiftBusy, setOpeningShiftBusy] = useState(false);
 
-  const { state, totals } = usePos();
+  const { state, dispatch, totals } = usePos();
   const mainRef = useRef<HTMLElement>(null);
   const [query, setQuery] = useState("");
-  const { menuSort } = useSettings();
+  const settings = useSettings();
+  const { menuSort } = settings;
 
   const handleOpenShift = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,15 +114,54 @@ export function TerminalScreen() {
 
   const held = state.held.length;
   const heldButton =
-    held > 0 && !showCart ? (
-      <button
-        type="button"
-        onClick={openCart}
-        className="flex h-10 items-center gap-2 rounded-full border px-4 text-[13px] font-medium transition-colors hover:border-[#f2c3a5] hover:bg-[#fff3ea] hover:text-[#c2410c] dark:hover:bg-[#f26b2a]/10 dark:hover:text-[#fdba74]"
-      >
-        <PauseCircle className="size-4" /> Held orders
-        <span className="grid h-5 min-w-5 place-items-center rounded-full bg-[#f26b2a] px-1 text-[11px] font-semibold text-white tabular-nums">{held}</span>
-      </button>
+    held > 0 ? (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            className="flex h-10 items-center gap-2 rounded-full border px-4 text-[13px] font-medium transition-colors hover:border-[#f2c3a5] hover:bg-[#fff3ea] hover:text-[#c2410c] dark:hover:bg-[#f26b2a]/10 dark:hover:text-[#fdba74]"
+          >
+            <PauseCircle className="size-4" /> Held orders
+            <span className="grid h-5 min-w-5 place-items-center rounded-full bg-[#f26b2a] px-1 text-[11px] font-semibold text-white tabular-nums">{held}</span>
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-72 rounded-2xl p-1.5">
+          <DropdownMenuLabel className="text-[11px] tracking-wide text-muted-foreground uppercase">
+            Resume held order
+          </DropdownMenuLabel>
+          {state.held.map((h) => (
+            <DropdownMenuItem
+              key={h.number}
+              className="rounded-xl py-2"
+              onSelect={() => {
+                dispatch({ type: "resume", number: h.number });
+                openCart();
+                if (h.serverId && !h.pendingSync) {
+                  void apiPatch(`/api/orders/${encodeURIComponent(h.serverId)}/park`, { parked: false })
+                    .then(() => {
+                      void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+                    })
+                    .catch((err) => {
+                      toast.error("Resumed locally; could not unpark on server", {
+                        description: err instanceof ApiClientError ? err.message : undefined,
+                      });
+                    });
+                }
+              }}
+            >
+              <span className="grid min-w-0 leading-tight">
+                <span className="truncate text-[13px] font-medium">
+                  {orderCode(h.number, settings)} · {orderLabel(h)}
+                </span>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {h.pendingSync ? "Pending sync · " : `held ${h.heldAt} · `}
+                  {rs2(computeTotals(h, { s: settings }).total)}
+                </span>
+              </span>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
     ) : null;
 
   return (

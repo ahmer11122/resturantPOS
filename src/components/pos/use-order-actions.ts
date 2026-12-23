@@ -1,7 +1,14 @@
 "use client";
 
+import { useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
+import {
+  apiPatch,
+  apiPost,
+  ApiClientError,
+  clearStableIdemKey,
+  getStableIdemKey,
+} from "@/lib/api-client";
 import { newId } from "@/lib/id";
 import {
   enqueueOrderCreate,
@@ -112,6 +119,7 @@ export function useOrderActions() {
   const tables = useTables();
   const { addClosed, edits, clearEdit } = useBills();
   const { items: menu } = useMenu();
+  const cancellingKeysRef = useRef<Set<string>>(new Set());
   const order = state.order;
   const cashierName = session?.member?.name ?? CASHIER;
 
@@ -154,7 +162,6 @@ export function useOrderActions() {
 
     // Persist authoritatively to SQLite via POST /api/orders or POST /api/orders/[id]/send-round
     if (!opts.skipServerSync) {
-    const idemKey = newId();
     const localNumber = order.number;
     const handlePrintWarnings = (
       tickets: Array<{ id: string; ticketNo: string }>,
@@ -211,6 +218,7 @@ export function useOrderActions() {
         sendNow: true,
         lines: payloadLines,
       };
+      const createIdemKey = getStableIdemKey("create_order", createPayload);
       const queueLabel = `${orderLabel(order)} · ${items.reduce((a, i) => a + i.qty, 0)} items`;
       const pendingDiscountPct = order.discountPct;
       const pendingApproval = order.discountApproval;
@@ -221,12 +229,13 @@ export function useOrderActions() {
           localNumber,
           serverId: clientOrderId,
           billNo: localNumber,
+          pendingSync: true,
           lineIds: [],
         });
         void enqueueOrderCreate({
           orderId: clientOrderId,
           payload: createPayload,
-          idempotencyKey: idemKey,
+          idempotencyKey: createIdemKey,
           label: queueLabel,
         })
           .then(() => {
@@ -235,6 +244,7 @@ export function useOrderActions() {
             });
           })
           .catch(() => {
+            dispatch({ type: "markPendingSync", serverId: clientOrderId, pending: false });
             toast.error("Could not queue order offline");
           });
       };
@@ -243,11 +253,16 @@ export function useOrderActions() {
         queueCreateOffline();
       } else {
         const createReq = apiPost<{
-          order: { id: string; billNo: number; lines: Array<{ id: string }> };
+          order: {
+            id: string;
+            billNo: number;
+            lines: Array<{ id: string; unitPrice?: number; detail?: string }>;
+          };
           tickets: Array<{ id: string; ticketNo: string }>;
           printWarnings?: string[];
-        }>("/api/orders", createPayload, { idempotencyKey: idemKey })
+        }>("/api/orders", createPayload, { idempotencyKey: createIdemKey })
           .then(async (res) => {
+            clearStableIdemKey("create_order", createPayload);
             removeLocalTicket(localKey);
             let persistedDiscountPct = 0;
             if (pendingDiscountPct > 0) {
@@ -302,9 +317,15 @@ export function useOrderActions() {
               localNumber,
               serverId: res.order.id,
               billNo: res.order.billNo,
+              pendingSync: false,
               serverDiscountPct: persistedDiscountPct,
               lineIds: unsentLines
-                .map((l, idx) => ({ key: l.key, serverLineId: res.order.lines[idx]?.id ?? "" }))
+                .map((l, idx) => ({
+                  key: l.key,
+                  serverLineId: res.order.lines[idx]?.id ?? "",
+                  unitPrice: res.order.lines[idx]?.unitPrice,
+                  detail: res.order.lines[idx]?.detail,
+                }))
                 .filter((x) => x.serverLineId),
             });
             handlePrintWarnings(res.tickets ?? [], res.printWarnings);
@@ -317,6 +338,7 @@ export function useOrderActions() {
             if (isLikelyNetworkError(err)) {
               queueCreateOffline();
             } else {
+              clearStableIdemKey("create_order", createPayload);
               removeLocalTicket(localKey);
               const msg = err instanceof ApiClientError ? err.message : "Could not send order to server";
               toast.error("Order not saved on server", { description: msg });
@@ -333,13 +355,16 @@ export function useOrderActions() {
       const newUnsentLines = unsentLines.filter((l) => !l.serverLineId);
       const newLines = newUnsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
       const roundPayload = { lines: newLines, lineIncrements };
+      const roundScope = `send_round:${serverOrderId}`;
+      const roundIdemKey = getStableIdemKey(roundScope, roundPayload);
       const queueLabel = `Add round · ${orderLabel(order)} (${items.reduce((a, i) => a + i.qty, 0)} items)`;
 
       const queueRoundOffline = () => {
+        dispatch({ type: "markPendingSync", serverId: serverOrderId, pending: true });
         void enqueueOrderSendRound({
           orderId: serverOrderId,
           payload: roundPayload,
-          idempotencyKey: idemKey,
+          idempotencyKey: roundIdemKey,
           label: queueLabel,
         })
           .then(() => {
@@ -352,17 +377,22 @@ export function useOrderActions() {
           });
       };
 
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
+      if (order.pendingSync || (typeof navigator !== "undefined" && !navigator.onLine)) {
         queueRoundOffline();
       } else {
         const roundReq = apiPost<{
-          order?: { id: string; billNo: number; lines: Array<{ id: string }> };
+          order?: {
+            id: string;
+            billNo: number;
+            lines: Array<{ id: string; unitPrice?: number; detail?: string }>;
+          };
           tickets: Array<{ id: string; ticketNo: string }>;
           printWarnings?: string[];
         }>(`/api/orders/${encodeURIComponent(serverOrderId)}/send-round`, roundPayload, {
-          idempotencyKey: idemKey,
+          idempotencyKey: roundIdemKey,
         })
           .then((res) => {
+            clearStableIdemKey(roundScope, roundPayload);
             removeLocalTicket(localKey);
             if (res.order?.lines && newUnsentLines.length > 0) {
               const tail = res.order.lines.slice(-newUnsentLines.length);
@@ -371,8 +401,14 @@ export function useOrderActions() {
                 localNumber,
                 serverId: res.order.id,
                 billNo: res.order.billNo,
+                pendingSync: false,
                 lineIds: newUnsentLines
-                  .map((l, idx) => ({ key: l.key, serverLineId: tail[idx]?.id ?? "" }))
+                  .map((l, idx) => ({
+                    key: l.key,
+                    serverLineId: tail[idx]?.id ?? "",
+                    unitPrice: tail[idx]?.unitPrice,
+                    detail: tail[idx]?.detail,
+                  }))
                   .filter((x) => x.serverLineId),
               });
             }
@@ -386,6 +422,7 @@ export function useOrderActions() {
             if (isLikelyNetworkError(err)) {
               queueRoundOffline();
             } else {
+              clearStableIdemKey(roundScope, roundPayload);
               removeLocalTicket(localKey);
               const msg = err instanceof ApiClientError ? err.message : "Could not send round to server";
               toast.error("Kitchen round not saved on server", { description: msg });
@@ -402,9 +439,10 @@ export function useOrderActions() {
   };
 
   /** Take food off after it has gone to the kitchen (one portion, or the whole dish): they get a cancel ticket and the bill keeps a record. */
-  const cancelSent = (key: string, whole: boolean) => {
+  const cancelSent = async (key: string, whole: boolean): Promise<boolean> => {
     const line = order.lines.find((l) => l.key === key);
     if (!line?.sentQty) return false;
+    if (cancellingKeysRef.current.has(key)) return false;
     const n = whole ? line.sentQty : 1;
     const left = whole ? 0 : line.qty - n;
     // an order with nothing left on it is not an edit any more, it is a void
@@ -412,21 +450,72 @@ export function useOrderActions() {
       toast.error("This is the last item on the bill", { description: "To call off the whole order, use Cancel order in the ⋯ menu." });
       return false;
     }
+    if (order.pendingSync) {
+      toast.error("Order is still syncing offline", {
+        description: "Wait until it syncs before cancelling sent items.",
+      });
+      return false;
+    }
     const detail = [line.variant, ...line.modifiers].filter(Boolean).join(" · ") || undefined;
     const label = detail ? `${line.name} (${detail})` : line.name;
     const no = (order.changes?.length ?? 0) + 1;
     const source = order.type === "dine-in" ? `Dine-in · ${order.table}` : orderLabel(order);
-    addTicket({ id: `#${order.number}-x${no}`, source, type: order.type, items: [{ qty: n, name: line.name, station: line.station as Station, detail, note: "Cancel" }] });
-    dispatch({ type: "cancelSent", key, qty: n, whole, change: { at: clockTime(), by: CASHIER, added: [], removed: [{ name: label, qty: n }], reason: "Removed on order screen" } });
 
     if (order.serverId && line.serverLineId) {
-      void apiPatch(
-        `/api/orders/${encodeURIComponent(order.serverId)}/lines/${encodeURIComponent(line.serverLineId)}`,
-        { qty: left, reason: "Removed on order screen" },
-      )
-        .then(() => queryClient.invalidateQueries({ queryKey: ["orders", "open"] }))
-        .catch(() => {});
+      cancellingKeysRef.current.add(key);
+      try {
+        const cfg = getSettings();
+        const needsApproval =
+          session?.member?.role !== "manager" &&
+          (!session?.perms?.includes("voids") || (cfg.pinVoids && n * line.unitPrice > cfg.voidLimit));
+        let approvalToken: string | undefined;
+        if (needsApproval) {
+          const approved = await askManagerToken({
+            title: `Approve removing ${n}× ${line.name}`,
+            detail: `${orderLabel(order)} · Removed on order screen`,
+            action: "void",
+            entityId: order.serverId,
+            maxAmount: n * line.unitPrice,
+            params: { lineId: line.serverLineId, voidQty: n },
+          });
+          if (!approved) return false;
+          approvalToken = approved.approvalToken;
+        }
+        await apiPatch(
+          `/api/orders/${encodeURIComponent(order.serverId)}/lines/${encodeURIComponent(line.serverLineId)}`,
+          { qty: left, reason: "Removed on order screen" },
+          { approvalToken },
+        );
+        dispatch({
+          type: "cancelSent",
+          key,
+          qty: n,
+          whole,
+          change: {
+            at: clockTime(),
+            by: cashierName,
+            added: [],
+            removed: [{ name: label, qty: n }],
+            reason: "Removed on order screen",
+          },
+        });
+        void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        void queryClient.invalidateQueries({ queryKey: ["bills"] });
+        void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+        toast.success(`${n} × ${line.name} taken off`, { id: `cancel-${key}`, description: "Kitchen told to cancel" });
+        return true;
+      } catch (err) {
+        const msg = err instanceof ApiClientError ? err.message : "Could not cancel item on server";
+        toast.error(msg);
+        void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        return false;
+      } finally {
+        cancellingKeysRef.current.delete(key);
+      }
     }
+
+    addTicket({ id: `#${order.number}-x${no}`, source, type: order.type, items: [{ qty: n, name: line.name, station: line.station as Station, detail, note: "Cancel" }] });
+    dispatch({ type: "cancelSent", key, qty: n, whole, change: { at: clockTime(), by: cashierName, added: [], removed: [{ name: label, qty: n }], reason: "Removed on order screen" } });
 
     // one toast per dish, so tapping minus a few times doesn't stack them up
     toast.success(`${n} × ${line.name} taken off`, { id: `cancel-${key}`, description: "Kitchen told to cancel" });
@@ -477,8 +566,17 @@ export function useOrderActions() {
   const hold = () => {
     if (!order.lines.length) return;
     if (!getSettings().holdOrders) return toast.error("Holding orders is switched off", { description: "Turn it on in Settings › Orders." });
-    if (order.serverId) {
-      void apiPatch(`/api/orders/${encodeURIComponent(order.serverId)}/park`, { parked: true }).catch(() => {});
+    if (order.serverId && !order.pendingSync) {
+      void apiPatch(`/api/orders/${encodeURIComponent(order.serverId)}/park`, { parked: true })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        })
+        .catch((err) => {
+          toast.error("Order held locally, but server park failed", {
+            description: err instanceof ApiClientError ? err.message : undefined,
+          });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+        });
     }
     dispatch({ type: "hold", at: timeText(new Date()) });
     toast(`Order ${orderCode(order.number)} put on hold`, { description: orderLabel(order) });

@@ -1,11 +1,12 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet } from "@/lib/api-client";
 import type { BillChange } from "@/lib/bills-data";
 import { newId } from "@/lib/id";
 import type { MenuItem } from "@/lib/menu-data";
+import { listOutboxItems, subscribeOutbox, subscribeOutboxDiscard } from "@/lib/offline/queue";
 import { priceOrder, type PayKind, type Priced } from "@/lib/pricing";
 import { useSession } from "@/lib/session";
 import { getSettings, type Settings } from "@/lib/settings";
@@ -44,6 +45,10 @@ export type PayWhen = "before" | "after";
 export interface Order {
   /** DB `orders.id` once persisted to SQLite */
   serverId?: string;
+  /** True while an offline create/send-round for this order is queued in IndexedDB */
+  pendingSync?: boolean;
+  /** Locally edited metadata fields not yet confirmed by the server */
+  localEdits?: Partial<Record<"type" | "table" | "guests" | "customer" | "discountPct" | "payWhen", true>>;
   /** Stable client-generated order ID used when creating the order on the server so pre-create approval tokens match `entityId`. */
   draftId?: string;
   /** Last `discountPct` confirmed persisted on the server (`orders.discountPct` in SQLite). */
@@ -69,13 +74,13 @@ export interface HeldOrder extends Order {
   heldAt: string;
 }
 
-interface State {
+export interface PosState {
   order: Order;
   held: HeldOrder[];
   nextNumber: number;
 }
 
-type Action =
+export type PosAction =
   | { type: "add"; line: Omit<CartLine, "qty" | "sentQty">; qty?: number }
   | { type: "qty"; key: string; delta: number }
   | { type: "remove"; key: string }
@@ -106,10 +111,20 @@ type Action =
   | { type: "loadBill"; order: Order }
   /** a guest order from the QR menu, accepted and already in the kitchen: joins the table's open bill, or opens one */
   | { type: "qrOrder"; table: string; guests: number; lines: Omit<CartLine, "sentQty">[]; at: string; number?: number }
-  /** binds authoritative server `id`, `billNo`, and line IDs back onto the open draft order */
-  | { type: "bindServer"; localNumber: number; serverId: string; billNo: number; serverDiscountPct?: number; lineIds: Array<{ key: string; serverLineId: string }> }
-  /** rehydrates open server orders on unlock/refresh without clobbering local unsent drafts */
-  | { type: "hydrateOpen"; orders: HeldOrder[] };
+  /** binds authoritative server `id`, `billNo`, and line IDs (and prices) back onto the open draft order */
+  | {
+      type: "bindServer";
+      localNumber: number;
+      serverId: string;
+      billNo: number;
+      serverDiscountPct?: number;
+      pendingSync?: boolean;
+      lineIds: Array<{ key: string; serverLineId: string; unitPrice?: number; detail?: string }>;
+    }
+  /** flips offline pending-sync marker on matching current/held order */
+  | { type: "markPendingSync"; serverId: string; pending: boolean }
+  /** rehydrates open server orders on unlock/refresh without clobbering local unsent drafts or queued offline orders */
+  | { type: "hydrateOpen"; orders: HeldOrder[]; outboxOrderIds?: string[] };
 
 interface ServerOpenOrderLineDto {
   id: string;
@@ -197,7 +212,7 @@ function serverOrderToHeld(o: ServerOpenOrderDto, menu: MenuItem[]): HeldOrder {
 /** Dine-in guests usually pay after eating; takeaway and delivery pay up front. */
 export const payWhenOf = (o: Pick<Order, "payWhen" | "type">): PayWhen => o.payWhen ?? (o.type === "dine-in" ? "after" : "before");
 
-const emptyOrder = (number: number): Order => ({
+export const emptyOrder = (number: number): Order => ({
   draftId: newId(),
   number,
   type: "dine-in",
@@ -210,10 +225,10 @@ const emptyOrder = (number: number): Order => ({
 });
 
 const FIRST_ORDER_NO = 1053;
-const initial: State = { order: emptyOrder(FIRST_ORDER_NO), held: [], nextNumber: FIRST_ORDER_NO + 1 };
+const initial: PosState = { order: emptyOrder(FIRST_ORDER_NO), held: [], nextNumber: FIRST_ORDER_NO + 1 };
 
 /** The next order number: in sequence, or from Settings › Orders when it has been set higher. */
-const nextNo = (state: State) => Math.max(state.nextNumber, getSettings().nextOrderNo);
+const nextNo = (state: PosState) => Math.max(state.nextNumber, getSettings().nextOrderNo);
 
 /** The type a new order starts as: dine-in, unless Settings › Orders has switched it off. */
 const firstType = (): OrderType => {
@@ -221,9 +236,78 @@ const firstType = (): OrderType => {
   return on.includes("dine") || !on.length ? "dine-in" : on.includes("take") ? "takeaway" : "delivery";
 };
 
-function reducer(state: State, a: Action): State {
+type EditableField = keyof NonNullable<Order["localEdits"]>;
+
+function withLocalEdits(o: Order, ...keys: EditableField[]): Order["localEdits"] {
+  const next: NonNullable<Order["localEdits"]> = { ...(o.localEdits ?? {}) };
+  for (const k of keys) next[k] = true;
+  return next;
+}
+
+function withoutLocalEdit(edits: Order["localEdits"], key: EditableField): Order["localEdits"] {
+  if (!edits || !edits[key]) return edits;
+  const next = { ...edits };
+  delete next[key];
+  return Object.keys(next).length ? next : undefined;
+}
+
+function syncHappyHourModifier(modifiers: string[], serverDetail?: string): string[] {
+  if (serverDetail === undefined) return modifiers;
+  const hhTag = serverDetail
+    .split(" · ")
+    .map((p) => p.trim())
+    .find((p) => p.startsWith("Happy hour"));
+  const stripped = modifiers.filter((m) => !m.startsWith("Happy hour"));
+  return hhTag ? [...stripped, hhTag] : stripped;
+}
+
+function mergeWithLocalEdits(local: Order, fresh: HeldOrder): Order {
+  const merged: Order = { ...fresh };
+  delete (merged as Partial<HeldOrder>).heldAt;
+  merged.draftId = local.draftId;
+  merged.changes = local.changes;
+  merged.pendingSync = false;
+
+  const edits: NonNullable<Order["localEdits"]> = { ...(local.localEdits ?? {}) };
+  if (edits.type) {
+    if (fresh.type === local.type) delete edits.type;
+    else merged.type = local.type;
+  }
+  if (edits.table) {
+    if (fresh.table === local.table) delete edits.table;
+    else merged.table = local.table;
+  }
+  if (edits.guests) {
+    if (fresh.guests === local.guests) delete edits.guests;
+    else merged.guests = local.guests;
+  }
+  if (edits.customer) {
+    const sameCustomer =
+      fresh.customer.name === local.customer.name &&
+      fresh.customer.phone === local.customer.phone &&
+      fresh.customer.address === local.customer.address;
+    if (sameCustomer) delete edits.customer;
+    else merged.customer = local.customer;
+  }
+  if (edits.payWhen) {
+    if (fresh.payWhen === local.payWhen) delete edits.payWhen;
+    else merged.payWhen = local.payWhen;
+  }
+  if (edits.discountPct) {
+    if (fresh.discountPct === local.discountPct) {
+      delete edits.discountPct;
+    } else {
+      merged.discountPct = local.discountPct;
+      merged.discountApproval = local.discountApproval;
+    }
+  }
+  merged.localEdits = Object.keys(edits).length ? edits : undefined;
+  return merged;
+}
+
+export function posReducer(state: PosState, a: PosAction): PosState {
   const o = state.order;
-  const setOrder = (order: Order): State => ({ ...state, order });
+  const setOrder = (order: Order): PosState => ({ ...state, order });
 
   switch (a.type) {
     case "add": {
@@ -262,22 +346,39 @@ function reducer(state: State, a: Action): State {
         }),
       });
     case "orderType":
-      return setOrder({ ...o, type: a.value, table: a.value === "dine-in" ? o.table : null });
+      return setOrder({
+        ...o,
+        type: a.value,
+        table: a.value === "dine-in" ? o.table : null,
+        localEdits: a.value === "dine-in" ? withLocalEdits(o, "type") : withLocalEdits(o, "type", "table"),
+      });
     case "table":
-      return setOrder({ ...o, table: a.value });
+      return setOrder({ ...o, table: a.value, localEdits: withLocalEdits(o, "table") });
     case "guests":
-      return setOrder({ ...o, guests: Math.max(1, Math.min(30, a.value)) });
+      return setOrder({
+        ...o,
+        guests: Math.max(1, Math.min(30, a.value)),
+        localEdits: withLocalEdits(o, "guests"),
+      });
     case "customer":
-      return setOrder({ ...o, customer: { ...o.customer, ...a.value } });
+      return setOrder({
+        ...o,
+        customer: { ...o.customer, ...a.value },
+        localEdits: withLocalEdits(o, "customer"),
+      });
     case "discount":
       return setOrder({
         ...o,
         discountPct: a.value,
         serverDiscountPct: a.serverDiscountPct ?? o.serverDiscountPct,
         discountApproval: a.approval,
+        localEdits:
+          a.serverDiscountPct !== undefined && a.serverDiscountPct === a.value
+            ? withoutLocalEdit(o.localEdits, "discountPct")
+            : withLocalEdits(o, "discountPct"),
       });
     case "payWhen":
-      return setOrder({ ...o, payWhen: a.value });
+      return setOrder({ ...o, payWhen: a.value, localEdits: withLocalEdits(o, "payWhen") });
     case "markSent":
       return setOrder({ ...o, kots: o.kots + 1, lines: o.lines.map((l) => ({ ...l, sentQty: l.qty })) });
     case "cancelSent":
@@ -312,7 +413,7 @@ function reducer(state: State, a: Action): State {
     case "openTable": {
       if (o.table === a.table && o.type === "dine-in") return state;
       const existing = state.held.find((x) => x.type === "dine-in" && x.table === a.table);
-      if (existing) return reducer(state, { type: "resume", number: existing.number });
+      if (existing) return posReducer(state, { type: "resume", number: existing.number });
       const held = o.lines.length ? [...state.held, { ...o, heldAt: "just now" }] : state.held;
       const fresh: Order = { ...emptyOrder(o.lines.length ? nextNo(state) : o.number), table: a.table, guests: a.guests };
       return { held, order: fresh, nextNumber: o.lines.length ? nextNo(state) + 1 : state.nextNumber };
@@ -323,7 +424,7 @@ function reducer(state: State, a: Action): State {
     }
     case "loadBill": {
       if (o.number === a.order.number) return state;
-      if (state.held.some((x) => x.number === a.order.number)) return reducer(state, { type: "resume", number: a.order.number });
+      if (state.held.some((x) => x.number === a.order.number)) return posReducer(state, { type: "resume", number: a.order.number });
       const held = o.lines.length ? [...state.held, { ...o, heldAt: "just now" }] : state.held;
       return { ...state, held, order: a.order };
     }
@@ -351,20 +452,35 @@ function reducer(state: State, a: Action): State {
       if (o.number === a.number) return { ...state, order: { ...emptyOrder(nextNo(state)), type: firstType() }, nextNumber: nextNo(state) + 1 };
       return { ...state, held: state.held.filter((h) => h.number !== a.number) };
     case "bindServer": {
-      const idByKey = new Map(a.lineIds.map((x) => [x.key, x.serverLineId]));
-      const patch = <T extends Order>(x: T): T =>
-        x.number !== a.localNumber
-          ? x
-          : {
-              ...x,
-              serverId: a.serverId,
-              number: a.billNo,
-              serverDiscountPct: a.serverDiscountPct ?? x.serverDiscountPct,
-              lines: x.lines.map((l) => ({
-                ...l,
-                serverLineId: idByKey.get(l.key) ?? l.serverLineId,
-              })),
+      const entryByKey = new Map(a.lineIds.map((x) => [x.key, x]));
+      const patch = <T extends Order>(x: T): T => {
+        if (x.number !== a.localNumber) return x;
+        const nextLocalEdits =
+          a.serverDiscountPct !== undefined && a.serverDiscountPct === x.discountPct
+            ? withoutLocalEdit(x.localEdits, "discountPct")
+            : x.localEdits;
+        return {
+          ...x,
+          serverId: a.serverId,
+          number: a.billNo,
+          pendingSync: a.pendingSync ?? false,
+          serverDiscountPct: a.serverDiscountPct ?? x.serverDiscountPct,
+          localEdits: nextLocalEdits,
+          lines: x.lines.map((l) => {
+            const entry = entryByKey.get(l.key);
+            if (!entry) return l;
+            return {
+              ...l,
+              serverLineId: entry.serverLineId || l.serverLineId,
+              unitPrice: entry.unitPrice !== undefined ? entry.unitPrice : l.unitPrice,
+              modifiers:
+                entry.detail !== undefined
+                  ? syncHappyHourModifier(l.modifiers, entry.detail)
+                  : l.modifiers,
             };
+          }),
+        };
+      };
       return {
         ...state,
         order: patch(o),
@@ -372,34 +488,69 @@ function reducer(state: State, a: Action): State {
         nextNumber: Math.max(state.nextNumber, a.billNo + 1),
       };
     }
+    case "markPendingSync": {
+      const patch = <T extends Order>(x: T): T =>
+        x.serverId === a.serverId ? { ...x, pendingSync: a.pending } : x;
+      return {
+        ...state,
+        order: patch(o),
+        held: state.held.map(patch),
+      };
+    }
     case "hydrateOpen": {
       const serverOrders = a.orders;
       const serverById = new Map(serverOrders.map((x) => [x.serverId!, x]));
+      const pendingOutboxSet = new Set(a.outboxOrderIds ?? []);
+      const isQueued = (ord: Order) =>
+        Boolean(ord.serverId && (ord.pendingSync || pendingOutboxSet.has(ord.serverId)));
       const hasUnsentCurrent = o.lines.some((l) => l.qty > l.sentQty);
       let nextOrder = o;
 
       if (o.serverId && !hasUnsentCurrent) {
         const fresh = serverById.get(o.serverId);
         if (fresh) {
-          const updated: Order = { ...fresh };
-          delete (updated as Partial<HeldOrder>).heldAt;
-          nextOrder = updated;
+          if (pendingOutboxSet.has(o.serverId)) {
+            nextOrder = { ...o, pendingSync: true };
+          } else {
+            nextOrder = mergeWithLocalEdits(o, fresh);
+          }
+        } else if (isQueued(o)) {
+          // Offline-queued create hasn't arrived on server yet — never wipe it from the screen
+          nextOrder = o;
         } else {
           nextOrder = { ...emptyOrder(nextNo(state)), type: firstType() };
         }
       }
 
-      const localUnsentHeld = state.held.filter((h) => !h.serverId);
-      const syncedHeld = serverOrders.filter(
-        (h) => !nextOrder.serverId || h.serverId !== nextOrder.serverId,
+      const localProtectedHeld = state.held.filter(
+        (h) =>
+          !h.serverId ||
+          (isQueued(h) && !serverById.has(h.serverId)) ||
+          pendingOutboxSet.has(h.serverId),
       );
+      const protectedServerIds = new Set(
+        localProtectedHeld.map((h) => h.serverId).filter((id): id is string => Boolean(id)),
+      );
+      const prevHeldByServerId = new Map(
+        state.held.filter((h) => h.serverId).map((h) => [h.serverId!, h]),
+      );
+      const syncedHeld = serverOrders
+        .filter(
+          (h) =>
+            (!nextOrder.serverId || h.serverId !== nextOrder.serverId) &&
+            !protectedServerIds.has(h.serverId!),
+        )
+        .map((h) => {
+          const prev = prevHeldByServerId.get(h.serverId!);
+          return prev?.localEdits ? { ...mergeWithLocalEdits(prev, h), heldAt: h.heldAt } : h;
+        });
       const maxNo = serverOrders.reduce(
         (max, x) => Math.max(max, x.number),
         state.nextNumber - 1,
       );
       return {
         order: nextOrder,
-        held: [...localUnsentHeld, ...syncedHeld],
+        held: [...localProtectedHeld, ...syncedHeld],
         nextNumber: Math.max(state.nextNumber, maxNo + 1),
       };
     }
@@ -419,8 +570,8 @@ export function computeTotals(order: Order, opts: { s?: Settings; pay?: PayKind 
 }
 
 interface PosCtx {
-  state: State;
-  dispatch: React.Dispatch<Action>;
+  state: PosState;
+  dispatch: React.Dispatch<PosAction>;
   totals: Totals;
   registerSync: (orderNo: number, promise: Promise<string | null>) => void;
   awaitSync: (orderNo: number) => Promise<string | null>;
@@ -429,11 +580,35 @@ interface PosCtx {
 const Ctx = createContext<PosCtx | null>(null);
 
 export function PosProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initial);
+  const [state, dispatch] = useReducer(posReducer, initial);
+  const queryClient = useQueryClient();
   const session = useSession();
   const { items: menu } = useMenu();
   const settings = useSettings();
   const syncMapRef = useRef<Map<number, Promise<string | null>>>(new Map());
+  const outboxOrderIdsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void listOutboxItems().then((items) => {
+        if (active) {
+          outboxOrderIdsRef.current = [...new Set(items.map((i) => i.orderId))];
+        }
+      });
+    };
+    refresh();
+    const unsubOutbox = subscribeOutbox(refresh);
+    const unsubDiscard = subscribeOutboxDiscard((orderId) => {
+      dispatch({ type: "markPendingSync", serverId: orderId, pending: false });
+      void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+    });
+    return () => {
+      active = false;
+      unsubOutbox();
+      unsubDiscard();
+    };
+  }, [queryClient]);
 
   const canReadOpen = Boolean(session && !session.locked);
   const openOrdersQuery = useQuery({
@@ -446,7 +621,11 @@ export function PosProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!openOrdersQuery.data) return;
     const mapped = openOrdersQuery.data.orders.map((o) => serverOrderToHeld(o, menu));
-    dispatch({ type: "hydrateOpen", orders: mapped });
+    dispatch({
+      type: "hydrateOpen",
+      orders: mapped,
+      outboxOrderIds: outboxOrderIdsRef.current,
+    });
   }, [openOrdersQuery.data, menu]);
 
   const registerSync = useCallback((orderNo: number, promise: Promise<string | null>) => {

@@ -48,6 +48,7 @@ export function isLikelyNetworkError(err: unknown): boolean {
 /* ------------------------------------------------------------ Reactive listeners */
 
 const outboxListeners = new Set<() => void>();
+const discardListeners = new Set<(orderId: string) => void>();
 
 export function subscribeOutbox(listener: () => void): () => void {
   outboxListeners.add(listener);
@@ -56,10 +57,27 @@ export function subscribeOutbox(listener: () => void): () => void {
   };
 }
 
+export function subscribeOutboxDiscard(listener: (orderId: string) => void): () => void {
+  discardListeners.add(listener);
+  return () => {
+    discardListeners.delete(listener);
+  };
+}
+
 function notifyOutbox(): void {
   for (const listener of outboxListeners) {
     try {
       listener();
+    } catch {
+      // Isolate listener errors
+    }
+  }
+}
+
+function notifyOutboxDiscard(orderId: string): void {
+  for (const listener of discardListeners) {
+    try {
+      listener(orderId);
     } catch {
       // Isolate listener errors
     }
@@ -452,10 +470,12 @@ export async function discardOutboxItem(
   const target = await db.outbox.get(id);
   if (!target) return;
 
+  let shouldNotifyDiscard = false;
   if (target.kind === "create_order") {
     // Discarding a failed parent order creation also discards its orphaned child send-round items
     const siblings = await db.outbox.where("orderId").equals(target.orderId).toArray();
     await db.outbox.bulkDelete(siblings.map((s) => s.id));
+    shouldNotifyDiscard = true;
   } else {
     await db.outbox.delete(id);
     const remaining = await db.outbox.where("orderId").equals(target.orderId).toArray();
@@ -473,7 +493,13 @@ export async function discardOutboxItem(
         }
       }
     }
+    if (remaining.length === 0) {
+      shouldNotifyDiscard = true;
+    }
   }
 
   notifyOutbox();
+  if (shouldNotifyDiscard) {
+    notifyOutboxDiscard(target.orderId);
+  }
 }

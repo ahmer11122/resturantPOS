@@ -10,7 +10,8 @@ import { computeTotals, payWhenOf, usePos, type Order, type Totals } from "@/com
 import { orderLabel, toApiLinePayload, useOrderActions, type PayMethod } from "@/components/pos/use-order-actions";
 import { askManagerToken } from "@/components/manager-approval";
 import { useMenu } from "@/components/menu/menu-store";
-import { apiGet, apiPost, ApiClientError } from "@/lib/api-client";
+import { apiGet, apiPost, ApiClientError, clearStableIdemKey, getStableIdemKey } from "@/lib/api-client";
+import { flushOutbox, isLikelyNetworkError, listOutboxItems } from "@/lib/offline/queue";
 import { GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
 import { cleanMoneyInput, fmt, parseMoney } from "@/lib/format";
 import { newId } from "@/lib/id";
@@ -549,29 +550,46 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
 
     if (isAuthed) {
       setSubmitting(true);
+      let activeIdem: { scope: string; payload: unknown } | null = null;
       try {
+        if (order.pendingSync && order.serverId) {
+          await flushOutbox({ force: true });
+          const remaining = await listOutboxItems();
+          if (remaining.some((i) => i.orderId === order.serverId)) {
+            toast.error("Order is still pending sync", {
+              description: "Wait for it to finish syncing before taking payment.",
+            });
+            setSubmitting(false);
+            return;
+          }
+        }
         const syncedId = await awaitSync(order.number);
         let serverOrderId = order.serverId ?? syncedId ?? undefined;
         if (!serverOrderId) {
+          const createPayload = {
+            id: order.draftId ?? newId(),
+            serviceType: order.type,
+            payWhen: payWhenOf(order),
+            tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
+            customerId: matchedCustomer?.id,
+            customerName: matchedCustomer?.name ?? order.customer.name,
+            guests: order.guests,
+            deliveryPhone: order.customer.phone,
+            deliveryAddress: order.customer.address,
+            sendNow: true,
+            lines: order.lines.map((l) => toApiLinePayload(l, l.qty, menu)),
+          };
+          const createKey = getStableIdemKey("create_order", createPayload);
+          activeIdem = { scope: "create_order", payload: createPayload };
           const created = await apiPost<{
-            order: { id: string; billNo: number; lines?: Array<{ id: string }> };
-          }>(
-            "/api/orders",
-            {
-              id: order.draftId ?? newId(),
-              serviceType: order.type,
-              payWhen: payWhenOf(order),
-              tableNo: order.type === "dine-in" ? (order.table ?? undefined) : undefined,
-              customerId: matchedCustomer?.id,
-              customerName: matchedCustomer?.name ?? order.customer.name,
-              guests: order.guests,
-              deliveryPhone: order.customer.phone,
-              deliveryAddress: order.customer.address,
-              sendNow: true,
-              lines: order.lines.map((l) => toApiLinePayload(l, l.qty, menu)),
-            },
-            { idempotencyKey: newId() },
-          );
+            order: {
+              id: string;
+              billNo: number;
+              lines?: Array<{ id: string; unitPrice?: number; detail?: string }>;
+            };
+          }>("/api/orders", createPayload, { idempotencyKey: createKey });
+          clearStableIdemKey("create_order", createPayload);
+          activeIdem = null;
           serverOrderId = created.order.id;
           paidServerOrderId = serverOrderId;
           finalOrder = { ...order, serverId: serverOrderId, number: created.order.billNo };
@@ -581,9 +599,15 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             localNumber: order.number,
             serverId: created.order.id,
             billNo: created.order.billNo,
+            pendingSync: false,
             serverDiscountPct: 0,
             lineIds: order.lines
-              .map((l, idx) => ({ key: l.key, serverLineId: created.order.lines?.[idx]?.id ?? "" }))
+              .map((l, idx) => ({
+                key: l.key,
+                serverLineId: created.order.lines?.[idx]?.id ?? "",
+                unitPrice: created.order.lines?.[idx]?.unitPrice,
+                detail: created.order.lines?.[idx]?.detail,
+              }))
               .filter((x) => x.serverLineId),
           });
           void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
@@ -597,13 +621,21 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
               .map((l) => ({ lineId: l.serverLineId!, addQty: l.qty - l.sentQty }));
             const newUnsentLines = unsentLines.filter((l) => !l.serverLineId);
             const newLines = newUnsentLines.map((l) => toApiLinePayload(l, l.qty - l.sentQty, menu));
+            const roundPayload = { lines: newLines, lineIncrements };
+            const roundScope = `send_round:${serverOrderId}`;
+            const roundKey = getStableIdemKey(roundScope, roundPayload);
+            activeIdem = { scope: roundScope, payload: roundPayload };
             const roundRes = await apiPost<{
-              order?: { id: string; billNo: number; lines: Array<{ id: string }> };
-            }>(
-              `/api/orders/${encodeURIComponent(serverOrderId)}/send-round`,
-              { lines: newLines, lineIncrements },
-              { idempotencyKey: newId() },
-            );
+              order?: {
+                id: string;
+                billNo: number;
+                lines: Array<{ id: string; unitPrice?: number; detail?: string }>;
+              };
+            }>(`/api/orders/${encodeURIComponent(serverOrderId)}/send-round`, roundPayload, {
+              idempotencyKey: roundKey,
+            });
+            clearStableIdemKey(roundScope, roundPayload);
+            activeIdem = null;
             dispatch({ type: "markSent" });
             if (roundRes.order?.lines && newUnsentLines.length > 0) {
               const tail = roundRes.order.lines.slice(-newUnsentLines.length);
@@ -612,8 +644,14 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
                 localNumber: order.number,
                 serverId: roundRes.order.id,
                 billNo: roundRes.order.billNo,
+                pendingSync: false,
                 lineIds: newUnsentLines
-                  .map((l, idx) => ({ key: l.key, serverLineId: tail[idx]?.id ?? "" }))
+                  .map((l, idx) => ({
+                    key: l.key,
+                    serverLineId: tail[idx]?.id ?? "",
+                    unitPrice: tail[idx]?.unitPrice,
+                    detail: tail[idx]?.detail,
+                  }))
                   .filter((x) => x.serverLineId),
               });
             }
@@ -656,6 +694,20 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
           }
         }
 
+        const payPayload = {
+          method: primaryApiMethod,
+          tendered: via === "cash" ? cash : undefined,
+          referenceNo: via === "card" ? [brand, approval].filter(Boolean).join(" ") : "",
+          voucherCode: voucher?.code,
+          promoCode: promo ?? undefined,
+          discountPct: effectiveDiscountPct,
+          tipAmount: tip,
+          customerId: via === "account" ? matchedCustomer?.id : undefined,
+        };
+        const payScope = `pay_order:${serverOrderId}`;
+        const payKey = getStableIdemKey(payScope, payPayload);
+        activeIdem = { scope: payScope, payload: payPayload };
+
         const payRes = await apiPost<{
           order: {
             id: string;
@@ -671,20 +723,12 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
             total: number;
           };
           printWarnings?: string[];
-        }>(
-          `/api/orders/${encodeURIComponent(serverOrderId)}/pay`,
-          {
-            method: primaryApiMethod,
-            tendered: via === "cash" ? cash : undefined,
-            referenceNo: via === "card" ? [brand, approval].filter(Boolean).join(" ") : "",
-            voucherCode: voucher?.code,
-            promoCode: promo ?? undefined,
-            discountPct: effectiveDiscountPct,
-            tipAmount: tip,
-            customerId: via === "account" ? matchedCustomer?.id : undefined,
-          },
-          { idempotencyKey: newId(), approvalToken: payApprovalToken },
-        );
+        }>(`/api/orders/${encodeURIComponent(serverOrderId)}/pay`, payPayload, {
+          idempotencyKey: payKey,
+          approvalToken: payApprovalToken,
+        });
+        clearStableIdemKey(payScope, payPayload);
+        activeIdem = null;
 
         payPrintWarnings = payRes.printWarnings ?? [];
         paidServerOrderId = payRes.order.id;
@@ -711,6 +755,14 @@ function PaymentBody({ onClose, onPaid }: { onClose: () => void; onPaid: () => v
         void queryClient.invalidateQueries({ queryKey: ["reports", "overview"] });
         void queryClient.invalidateQueries({ queryKey: ["customers", "credit"] });
       } catch (err) {
+        if (activeIdem && !isLikelyNetworkError(err)) {
+          clearStableIdemKey(activeIdem.scope, activeIdem.payload);
+        }
+        if (err instanceof ApiClientError && err.code === "ORDER_NOT_OPEN") {
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["bills"] });
+          void queryClient.invalidateQueries({ queryKey: ["tables"] });
+        }
         const msg = err instanceof ApiClientError ? err.message : "Could not complete payment";
         toast.error(msg);
         setSubmitting(false);
