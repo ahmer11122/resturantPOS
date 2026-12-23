@@ -327,7 +327,6 @@ export function loadItemSalesAgg(
     unitPrice: number;
     unitCost: number;
     qty: number;
-    voidedQty: number;
     itemName: string | null;
     itemCostPrice: number | null;
     itemIsDeal: number | null;
@@ -348,7 +347,6 @@ export function loadItemSalesAgg(
         unitPrice: orderLines.unitPrice,
         unitCost: orderLines.unitCost,
         qty: orderLines.qty,
-        voidedQty: orderLines.voidedQty,
         itemName: menuItems.name,
         itemCostPrice: menuItems.costPrice,
         itemIsDeal: menuItems.isDeal,
@@ -412,7 +410,8 @@ export function loadItemSalesAgg(
 
     const keptEntries = rawLines
       .map((line) => {
-        const kept = Math.max(0, line.qty - line.voidedQty);
+        // order_lines.qty already excludes voided qty (orders.ts decrements qty on void).
+        const kept = Math.max(0, line.qty);
         return { line, kept, gross: kept * Math.max(0, line.unitPrice) };
       })
       .filter((e) => e.kept > 0);

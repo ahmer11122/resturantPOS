@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getBusinessDate } from "@/lib/business-date";
 import type { CatId } from "@/lib/expenses-data";
@@ -459,7 +459,6 @@ function loadCategoryOrderScope(
     .select({
       orderId: orderLines.orderId,
       qty: orderLines.qty,
-      voidedQty: orderLines.voidedQty,
       unitPrice: orderLines.unitPrice,
       orderSubtotal: orders.subtotal,
       orderDiscount: orders.discountAmount,
@@ -479,7 +478,8 @@ function loadCategoryOrderScope(
     if (!matchesOrderStaff(l, ctx.staffIds) || !matchesDaypart(l.closedAt ?? l.openedAt, ctx.dayparts)) {
       continue;
     }
-    const kept = Math.max(0, l.qty - l.voidedQty);
+    // order_lines.qty already excludes voided qty (orders.ts decrements qty on void).
+    const kept = Math.max(0, l.qty);
     if (kept <= 0) continue;
     const lineGross = kept * l.unitPrice;
     const prev = map.get(l.orderId);
@@ -2630,7 +2630,6 @@ function buildPnlReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         variantId: orderLines.variantId,
         name: orderLines.name,
         qty: orderLines.qty,
-        voidedQty: orderLines.voidedQty,
         unitCost: orderLines.unitCost,
         menuItemCostPrice: menuItems.costPrice,
         sectionId: menuItems.sectionId,
@@ -2651,7 +2650,8 @@ function buildPnlReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         if (categorySet && (!l.sectionId || !categorySet.has(l.sectionId))) {
           return false;
         }
-        return l.qty - l.voidedQty > 0;
+        // order_lines.qty already excludes voided qty (orders.ts decrements qty on void).
+        return l.qty > 0;
       });
 
     const menuIds = [...new Set(lineRows.flatMap((l) => (l.menuItemId ? [l.menuItemId] : [])))];
@@ -2700,7 +2700,8 @@ function buildPnlReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
     const soldDishes = new Set<string>();
 
     for (const l of lineRows) {
-      const kept = Math.max(0, l.qty - l.voidedQty);
+      // order_lines.qty already excludes voided qty (orders.ts decrements qty on void).
+      const kept = Math.max(0, l.qty);
       if (kept <= 0) continue;
       const dishKey = l.menuItemId ?? `custom:${l.name}`;
       soldDishes.add(dishKey);
@@ -3083,7 +3084,6 @@ function topDishesForRange(
         menuItemId: orderLines.menuItemId,
         name: orderLines.name,
         qty: orderLines.qty,
-        voidedQty: orderLines.voidedQty,
         unitPrice: orderLines.unitPrice,
       })
       .from(orderLines)
@@ -3100,7 +3100,8 @@ function topDishesForRange(
 
     const map = new Map<string, { id: string; name: string; emoji: string; sold: number; revenue: number }>();
     for (const row of rows) {
-      const kept = Math.max(0, row.qty - row.voidedQty);
+      // order_lines.qty already excludes voided qty (orders.ts decrements qty on void).
+      const kept = Math.max(0, row.qty);
       if (kept <= 0) continue;
       const key = row.menuItemId ?? `custom:${row.name}`;
       const existing = map.get(key);
@@ -3157,7 +3158,6 @@ export function getOverviewReport(
       taxAmount: orders.taxAmount,
       closedAt: orders.closedAt,
       openedAt: orders.openedAt,
-      serviceType: orders.serviceType,
     })
     .from(orders)
     .where(
@@ -3179,7 +3179,7 @@ export function getOverviewReport(
 
   const dayMap = new Map<
     string,
-    { gross: number; discounts: number; tax: number; refunds: number; orders: number; delivered: number }
+    { gross: number; discounts: number; tax: number; refunds: number; orders: number }
   >();
   for (const o of closed60) {
     const entry = dayMap.get(o.businessDate) ?? {
@@ -3188,15 +3188,11 @@ export function getOverviewReport(
       tax: 0,
       refunds: 0,
       orders: 0,
-      delivered: 0,
     };
     entry.gross += o.subtotal;
     entry.discounts += o.discountAmount;
     entry.tax += o.taxAmount;
     entry.orders += 1;
-    if (o.serviceType === "delivery" || o.serviceType === "foodpanda") {
-      entry.delivered += 1;
-    }
     dayMap.set(o.businessDate, entry);
   }
   for (const r of refund60) {
@@ -3206,7 +3202,6 @@ export function getOverviewReport(
       tax: 0,
       refunds: 0,
       orders: 0,
-      delivered: 0,
     };
     entry.refunds += r.amount;
     dayMap.set(r.businessDate, entry);
@@ -3223,7 +3218,6 @@ export function getOverviewReport(
     tax: 0,
     refunds: 0,
     orders: 0,
-    delivered: 0,
   };
   const todayNet = todayEntry.gross - todayEntry.discounts - todayEntry.refunds;
   const prevDayNet = netOf(yesterdayDate);
@@ -3258,20 +3252,53 @@ export function getOverviewReport(
   ).length;
   const readyCount = ticketRows.filter((t) => t.kind !== "void_kot" && t.status === "ready").length;
 
-  const outCount = db
-    .select({ id: orders.id })
-    .from(orders)
-    .where(
-      and(
-        eq(orders.branchId, branchId),
-        inArray(orders.serviceType, ["delivery", "foodpanda"]),
-        inArray(orders.status, ["open", "parked"]),
-      ),
-    )
-    .all().length;
+  const outCount =
+    db
+      .select({ c: sql<number>`count(*)` })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.branchId, branchId),
+          inArray(orders.serviceType, ["delivery", "foodpanda"]),
+          inArray(orders.dispatchStatus, ["assigned", "out_for_delivery"]),
+          or(
+            and(
+              eq(orders.businessDate, todayDate),
+              inArray(orders.status, ["open", "parked", "closed"]),
+            ),
+            inArray(orders.status, ["open", "parked"]),
+          ),
+        ),
+      )
+      .get()?.c ?? 0;
 
-  // Hourly series for today vs 7 days ago (trading hours 10..23 + 0..3)
-  const tradingHours = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3];
+  const deliveredCount =
+    db
+      .select({ c: sql<number>`count(*)` })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.branchId, branchId),
+          eq(orders.businessDate, todayDate),
+          inArray(orders.serviceType, ["delivery", "foodpanda"]),
+          or(
+            and(
+              eq(orders.dispatchStatus, "delivered"),
+              inArray(orders.status, ["open", "parked", "closed"]),
+            ),
+            and(isNull(orders.dispatchStatus), eq(orders.status, "closed")),
+          ),
+        ),
+      )
+      .get()?.c ?? 0;
+
+  // Hourly series for today vs 7 days ago across the full 24h business day starting at dayClosesAt hour
+  const parsedCloseHour = Number.parseInt(cfg.dayClosesAt.split(":")[0] ?? "", 10);
+  const startHour =
+    Number.isFinite(parsedCloseHour) && parsedCloseHour >= 0 && parsedCloseHour <= 23
+      ? parsedCloseHour
+      : 4;
+  const tradingHours = Array.from({ length: 24 }, (_, i) => (startHour + i) % 24);
   const weekAgoDate = addDaysStr(todayDate, -7);
   const nowHour = localHourKarachi(nowMs);
   const nowHourIdx = tradingHours.indexOf(nowHour);
@@ -3293,7 +3320,7 @@ export function getOverviewReport(
 
   const dayPoints: OverviewSeriesPoint[] = tradingHours.map((h, i) => ({
     label: hourLabel(h),
-    axis: i % 3 === 0 || i === tradingHours.length - 1 ? hourLabel(h) : "",
+    axis: i % 4 === 0 || i === tradingHours.length - 1 ? hourLabel(h) : "",
     now: nowHourIdx === -1 || i <= nowHourIdx ? (hourNetToday.get(h) ?? 0) : null,
     before: hourNetLastWeek.get(h) ?? 0,
   }));
@@ -3410,7 +3437,7 @@ export function getOverviewReport(
       preparing: preparingCount,
       ready: readyCount,
       out: outCount,
-      delivered: todayEntry.delivered,
+      delivered: deliveredCount,
     },
     today: {
       netSales: todayNet,
