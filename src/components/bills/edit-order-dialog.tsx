@@ -12,14 +12,15 @@ import { useMenu } from "@/components/menu/menu-store";
 import { useKitchen } from "@/components/dashboard/kitchen-store";
 import { apiPatch, apiPost, ApiClientError, clearStableIdemKey, getStableIdemKey } from "@/lib/api-client";
 import { billTotals, REMOVE_REASONS, type BillChange, type BillLine } from "@/lib/bills-data";
-import { categories, type MenuItem } from "@/lib/menu-data";
+import { type MenuItem } from "@/lib/menu-data";
+import { useSections } from "@/lib/menu-sections";
 import { isLikelyNetworkError } from "@/lib/offline/queue";
 import type { KitchenItem, Station } from "@/lib/pos-data";
 import { useSession } from "@/lib/session";
 import { happyHourNow, useSettings } from "@/lib/use-settings";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { CASHIER, clockTime, useBills, type BillView } from "./bills-store";
+import { clockTime, useBills, type BillView } from "./bills-store";
 import { billTitle } from "./bill-dialogs";
 import { titleOf } from "./bill-bits";
 import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
@@ -161,6 +162,15 @@ function ItemOptions({ item, onAdd, onBack }: { item: MenuItem; onAdd: (d: Omit<
 
 function MenuPicker({ onPick, onQuickAdd, counts }: { onPick: (i: MenuItem) => void; onQuickAdd: (i: MenuItem) => void; counts: Record<string, number> }) {
   const { items } = useMenu();
+  const sections = useSections();
+  const categoryTabs = useMemo(
+    () => [
+      { id: "popular", label: "Popular", emoji: "⭐" },
+      { id: "all", label: "All", emoji: "🍽️" },
+      ...sections.map((sec) => ({ id: sec.id, label: sec.label, emoji: sec.emoji })),
+    ],
+    [sections],
+  );
   const [cat, setCat] = useState<string>("popular");
   const [q, setQ] = useState("");
   const shown = useMemo(() => {
@@ -186,13 +196,16 @@ function MenuPicker({ onPick, onQuickAdd, counts }: { onPick: (i: MenuItem) => v
         </label>
         {!q && (
           <div className="-mx-5 flex gap-1.5 overflow-x-auto px-5 [scrollbar-width:none]">
-            {categories.map((c) => (
+            {categoryTabs.map((c) => (
               <button
                 key={c.id}
                 type="button"
                 aria-pressed={cat === c.id}
                 onClick={() => setCat(c.id)}
-                className={cn("inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12.5px] font-medium transition-colors", cat === c.id ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground")}
+                className={cn(
+                  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12.5px] font-medium transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97]",
+                  cat === c.id ? "border-transparent bg-foreground text-background" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
               >
                 <span>{c.emoji}</span>
                 {c.label}
@@ -314,7 +327,7 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
   const save = async () => {
     setTried(true);
     if (!changed || needsReason || emptied || submitting) return;
-    const actorName = session?.member?.name ?? CASHIER;
+    const actorName = session?.member?.name ?? "";
     const at = clockTime();
     const change: BillChange = {
       at,

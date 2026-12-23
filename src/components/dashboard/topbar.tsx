@@ -3,14 +3,29 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Menu, Moon, Search, ShoppingCart, Sun, X } from "lucide-react";
+import { AlertTriangle, ArrowDownLeft, Lock, Menu, Moon, Search, ShoppingCart, Sun, X } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { SideNav } from "@/components/side-nav";
+import {
+  CashMoveDialog,
+  CloseShiftDialog,
+  OpenShiftDialog,
+  useCurrentShiftQuery,
+} from "@/components/shifts/shift-dialogs";
 import { NotificationsMenu } from "./notifications-menu";
 import { AccountMenu } from "./account-menu";
 import { Logo } from "./logo";
 import { usePos } from "@/components/pos/pos-store";
 import { setTheme, useIsDark } from "@/hooks/use-theme";
+import { rs } from "@/lib/format";
+import { useHasPerm, useSession } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import { SEARCH_BOX, SEARCH_ICON, SEARCH_INPUT } from "@/lib/search-style";
 
@@ -26,6 +41,145 @@ function ThemeButton() {
     <button type="button" onClick={() => setTheme(!dark)} aria-label={dark ? "Switch to light mode" : "Switch to dark mode"} className={ICON_BTN}>
       {dark ? <Sun className="size-[19px]" strokeWidth={1.9} /> : <Moon className="size-[19px]" strokeWidth={1.9} />}
     </button>
+  );
+}
+
+function ShiftStatusPill() {
+  const session = useSession();
+  const canDayClose = useHasPerm("dayClose");
+  const canDrawerMove = useHasPerm("drawer") || useHasPerm("orders") || canDayClose;
+  const shiftQuery = useCurrentShiftQuery();
+  const [openModal, setOpenModal] = useState(false);
+  const [cashMoveModal, setCashMoveModal] = useState(false);
+  const [closeModal, setCloseModal] = useState(false);
+
+  if (!session || session.locked) return null;
+
+  if (shiftQuery.isError) {
+    return (
+      <button
+        type="button"
+        onClick={() => void shiftQuery.refetch()}
+        title="Could not check shift status — click to retry"
+        className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#fecaca] bg-[#fef2f2] px-3 text-[12px] font-semibold text-[#b91c1c] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fee2e2] active:scale-[0.97] dark:border-[#dc2626]/35 dark:bg-[#dc2626]/12 dark:text-[#fca5a5]"
+      >
+        <AlertTriangle className="size-3.5 shrink-0" />
+        <span className="hidden sm:inline">Shift error</span>
+      </button>
+    );
+  }
+
+  if (!shiftQuery.isSuccess) {
+    return (
+      <span
+        aria-hidden
+        className="hidden h-9 w-24 shrink-0 animate-pulse rounded-full bg-[#f3ede8] sm:inline-block dark:bg-white/[0.06]"
+      />
+    );
+  }
+
+  const { shift, report } = shiftQuery.data;
+  if (!shift || !report) {
+    if (!canDayClose) {
+      return (
+        <span
+          title="No shift is open yet — payments blocked"
+          className="hidden h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#fed7aa] bg-[#fff7ed] px-3 text-[12px] font-semibold text-[#b45309] sm:inline-flex dark:border-[#ea580c]/30 dark:bg-[#ea580c]/12 dark:text-[#fdba74]"
+        >
+          <span className="size-1.5 rounded-full bg-[#f59e0b]" />
+          No shift
+        </span>
+      );
+    }
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => setOpenModal(true)}
+          className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#fed7aa] bg-[#fff7ed] px-3 text-[12px] font-semibold text-[#b45309] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#ffedd5] active:scale-[0.97] dark:border-[#ea580c]/30 dark:bg-[#ea580c]/12 dark:text-[#fdba74] dark:hover:bg-[#ea580c]/20"
+        >
+          <span className="size-1.5 rounded-full bg-[#f59e0b]" />
+          <span className="hidden sm:inline">No shift</span>
+        </button>
+        <OpenShiftDialog open={openModal} onOpenChange={setOpenModal} />
+      </>
+    );
+  }
+
+  const label =
+    shift.shiftKind === "afternoon"
+      ? "Afternoon"
+      : shift.shiftKind === "night"
+        ? "Night"
+        : "Day shift";
+
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            aria-label={`Shift open (${label}), expected cash ${rs(report.expectedCash)}`}
+            className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-[#bbf7d0] bg-[#f0fdf4] px-3 text-[12px] font-semibold text-[#15803d] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#dcfce7] active:scale-[0.97] dark:border-[#16a34a]/30 dark:bg-[#16a34a]/12 dark:text-[#86efac] dark:hover:bg-[#16a34a]/20"
+          >
+            <span className="size-1.5 shrink-0 rounded-full bg-[#16a34a]" />
+            <span className="hidden sm:inline">{label}</span>
+            <span className="hidden font-medium text-[#166534]/80 tabular-nums xl:inline dark:text-[#86efac]/80">
+              {rs(report.expectedCash)}
+            </span>
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          sideOffset={6}
+          className="w-[230px] rounded-[20px] p-1.5"
+        >
+          <div className="px-3 py-2">
+            <p className="text-[12.5px] font-semibold text-foreground">{label} open</p>
+            <p className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+              Expected cash: <span className="font-semibold text-foreground">{rs(report.expectedCash)}</span>
+            </p>
+            <p className="text-[11px] text-muted-foreground tabular-nums">
+              {report.orders.closedCount} paid · Float {rs(report.openingFloat)}
+            </p>
+          </div>
+          {(canDrawerMove || canDayClose) && <DropdownMenuSeparator />}
+          {canDrawerMove && (
+            <DropdownMenuItem
+              onSelect={() => setCashMoveModal(true)}
+              className="h-9 gap-2 rounded-xl px-3 text-[13px]"
+            >
+              <ArrowDownLeft className="size-4" />
+              Cash in / out
+            </DropdownMenuItem>
+          )}
+          {canDayClose && (
+            <DropdownMenuItem
+              onSelect={() => setCloseModal(true)}
+              className="h-9 gap-2 rounded-xl px-3 text-[13px]"
+            >
+              <Lock className="size-4" />
+              Close shift
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      {canDrawerMove && (
+        <CashMoveDialog
+          open={cashMoveModal}
+          onOpenChange={setCashMoveModal}
+          shiftId={shift.id}
+        />
+      )}
+      {canDayClose && (
+        <CloseShiftDialog
+          open={closeModal}
+          onOpenChange={setCloseModal}
+          report={report}
+        />
+      )}
+    </>
   );
 }
 
@@ -119,6 +273,7 @@ export function Topbar({ query, onQuery, placeholder = "Search live orders…", 
       </label>
 
       <div className="ml-auto flex items-center gap-1.5 sm:gap-2 md:ml-0">
+        <ShiftStatusPill />
         {(
           <Link
             href="/pos"

@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lte } from "drizzle-orm";
 import { getBusinessDate } from "@/lib/business-date";
 import { newId } from "@/lib/id";
 import { ORDER_PAYMENT_METHODS, type OrderPaymentMethod } from "@/lib/pricing";
@@ -19,6 +19,7 @@ import {
   shifts,
   staffMembers,
   type CashDrawerMoveRow,
+  type OrderRow,
   type ShiftRow,
 } from "@/server/db/schema";
 import { ApiError } from "@/server/http";
@@ -64,6 +65,14 @@ export interface MethodTotals {
   total: number;
 }
 
+export interface OpenShiftOrderDto {
+  id: string;
+  billNo: number;
+  serviceType: OrderRow["serviceType"];
+  tableNo: string | null;
+  total: number;
+}
+
 export interface ShiftReportDto {
   shift: ShiftDto;
   orders: {
@@ -96,6 +105,7 @@ export interface ShiftReportDto {
   expectedCash: number;
   countedCash: number | null;
   variance: number | null;
+  openOrders: OpenShiftOrderDto[];
 }
 
 function emptyPaymentMap(): Record<OrderPaymentMethod, MethodTotals> {
@@ -318,6 +328,19 @@ export function buildShiftReport(tx: PosDbOrTx, branchId: string, shiftId: strin
     ...moveRows.map((m) => m.actorId),
   ]);
 
+  const openOrders: OpenShiftOrderDto[] = tx
+    .select({
+      id: orders.id,
+      billNo: orders.billNo,
+      serviceType: orders.serviceType,
+      tableNo: orders.tableNo,
+      total: orders.total,
+    })
+    .from(orders)
+    .where(and(eq(orders.branchId, branchId), inArray(orders.status, ["open", "parked"])))
+    .orderBy(asc(orders.openedAt))
+    .all();
+
   const shiftDto = toShiftDto(shift, staffNames, expectedCash);
 
   return {
@@ -364,6 +387,7 @@ export function buildShiftReport(tx: PosDbOrTx, branchId: string, shiftId: strin
     expectedCash,
     countedCash: shift.countedCash,
     variance: shift.countedCash !== null ? shift.countedCash - expectedCash : null,
+    openOrders,
   };
 }
 
@@ -424,6 +448,30 @@ export function openShift(
       throw err;
     }
 
+    const preShiftOrders = tx
+      .select({ id: orders.id })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.branchId, auth.branchId),
+          isNull(orders.shiftId),
+          inArray(orders.status, ["open", "parked"]),
+        ),
+      )
+      .all();
+
+    if (preShiftOrders.length > 0) {
+      tx.update(orders)
+        .set({ shiftId, updatedAt: now })
+        .where(
+          inArray(
+            orders.id,
+            preShiftOrders.map((o) => o.id),
+          ),
+        )
+        .run();
+    }
+
     writeAuditLog(tx, {
       branchId: auth.branchId,
       actorId: auth.member.id,
@@ -432,7 +480,12 @@ export function openShift(
       entityId: shiftId,
       amount: input.openingFloat,
       summary: `Opened ${input.shiftKind} shift (${businessDate}) with Rs ${input.openingFloat} float`,
-      meta: { shiftKind: input.shiftKind, businessDate, openingFloat: input.openingFloat },
+      meta: {
+        shiftKind: input.shiftKind,
+        businessDate,
+        openingFloat: input.openingFloat,
+        attachedPreShiftCount: preShiftOrders.length,
+      },
     });
 
     const report = buildShiftReport(tx, auth.branchId, shiftId);
@@ -551,29 +604,46 @@ export function closeShift(
       throw new ApiError(409, "SHIFT_ALREADY_CLOSED", "This shift is already closed");
     }
 
-    const openDineInOrders = tx
-      .select({ id: orders.id, billNo: orders.billNo, tableNo: orders.tableNo })
+    const openOrders: OpenShiftOrderDto[] = tx
+      .select({
+        id: orders.id,
+        billNo: orders.billNo,
+        serviceType: orders.serviceType,
+        tableNo: orders.tableNo,
+        total: orders.total,
+      })
       .from(orders)
       .where(
         and(
           eq(orders.branchId, auth.branchId),
-          eq(orders.serviceType, "dine-in"),
           inArray(orders.status, ["open", "parked"]),
         ),
       )
+      .orderBy(asc(orders.openedAt))
       .all();
 
-    if (openDineInOrders.length > 0 && !input.carryOpenOrders) {
+    if (openOrders.length > 0 && !input.carryOpenOrders) {
       throw new ApiError(
         409,
         "OPEN_ORDERS_EXIST",
-        `${openDineInOrders.length} open dine-in order(s) must be settled or explicitly carried over`,
-        { openOrderCount: openDineInOrders.length, openOrders: openDineInOrders },
+        `${openOrders.length} open order(s) must be settled or explicitly carried over`,
+        { openOrderCount: openOrders.length, openOrders },
       );
     }
 
     const preReport = buildShiftReport(tx, auth.branchId, shiftId);
     const variance = input.countedCash - preReport.expectedCash;
+    const trimmedNotes = input.notes?.trim() ?? "";
+
+    if (variance !== 0 && !trimmedNotes) {
+      throw new ApiError(
+        400,
+        "VARIANCE_REASON_REQUIRED",
+        "A reason is required when counted cash does not match expected cash",
+        { expectedCash: preReport.expectedCash, countedCash: input.countedCash, variance },
+      );
+    }
+
     const now = Date.now();
 
     tx.update(shifts)
@@ -584,7 +654,7 @@ export function closeShift(
         expectedCash: preReport.expectedCash,
         countedCash: input.countedCash,
         variance,
-        notes: input.notes ?? shift.notes,
+        notes: input.notes !== undefined ? trimmedNotes : shift.notes,
       })
       .where(eq(shifts.id, shiftId))
       .run();
@@ -596,6 +666,7 @@ export function closeShift(
       entityType: "shift",
       entityId: shiftId,
       amount: preReport.orders.netSales,
+      reason: variance !== 0 ? trimmedNotes : null,
       summary: `Closed ${shift.shiftKind} shift (${shift.businessDate}): expected Rs ${preReport.expectedCash}, counted Rs ${input.countedCash} (variance ${variance >= 0 ? "+" : ""}${variance})`,
       meta: {
         shiftId,
@@ -606,7 +677,7 @@ export function closeShift(
         netSales: preReport.orders.netSales,
         totalRefunds: preReport.totalRefunds,
         carryOpenOrders: input.carryOpenOrders,
-        carriedOpenDineInCount: openDineInOrders.length,
+        carriedOpenOrderCount: openOrders.length,
       },
     });
 

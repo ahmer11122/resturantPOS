@@ -5,6 +5,7 @@ import type { RefundBillInput, ReprintBillInput, VoidBillInput } from "@/lib/val
 import { consumeApprovalToken, type AuthContext } from "@/server/auth/guard";
 import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
+  auditLogs,
   customers,
   diningTables,
   giftVouchers,
@@ -14,6 +15,7 @@ import {
   orderRefunds,
   orders,
   staffMembers,
+  type AuditLogRow,
   type KitchenTicketRow,
   type OrderLineRow,
   type OrderPaymentRow,
@@ -48,12 +50,41 @@ export interface OrderRefundDto {
   createdAt: number;
 }
 
+const BILL_AUDIT_KINDS = [
+  "order_created",
+  "order_round_sent",
+  "order_line_voided",
+  "order_discount",
+  "order_discount_applied",
+  "order_updated",
+  "order_paid",
+  "bill_voided",
+  "bill_refunded",
+  "bill_reprinted",
+  "cancel_order",
+  "order_cancelled",
+] as const;
+
+export interface BillChangeLogDto {
+  id: string;
+  kind: string;
+  summary: string;
+  reason: string | null;
+  amount: number | null;
+  actorId: string | null;
+  actorName: string | null;
+  approvedById: string | null;
+  approvedByName: string | null;
+  createdAt: number;
+}
+
 export interface BillDto extends OrderDto {
   serverName: string | null;
   cashierName: string | null;
   voidedByName: string | null;
   payments: OrderPaymentDto[];
   refunds: OrderRefundDto[];
+  changes: BillChangeLogDto[];
   paidAmount: number;
   refundedAmount: number;
 }
@@ -87,9 +118,25 @@ function toRefundDto(row: OrderRefundRow, staffNames: Map<string, string>): Orde
   };
 }
 
+function toChangeLogDto(row: AuditLogRow, staffNames: Map<string, string>): BillChangeLogDto {
+  return {
+    id: row.id,
+    kind: row.kind,
+    summary: row.summary,
+    reason: row.reason,
+    amount: row.amount,
+    actorId: row.actorId,
+    actorName: row.actorId ? (staffNames.get(row.actorId) ?? null) : null,
+    approvedById: row.approvedById,
+    approvedByName: row.approvedById ? (staffNames.get(row.approvedById) ?? null) : null,
+    createdAt: row.createdAt,
+  };
+}
+
 function hydrateBills(tx: PosDbOrTx, orderRows: OrderRow[]): BillDto[] {
   if (orderRows.length === 0) return [];
   const orderIds = orderRows.map((o) => o.id);
+  const branchIds = [...new Set(orderRows.map((o) => o.branchId))];
 
   const lineRows = tx
     .select()
@@ -98,7 +145,9 @@ function hydrateBills(tx: PosDbOrTx, orderRows: OrderRow[]): BillDto[] {
     .orderBy(asc(orderLines.createdAt))
     .all();
   const linesByOrder = new Map<string, OrderLineRow[]>();
+  const lineToOrderId = new Map<string, string>();
   for (const l of lineRows) {
+    lineToOrderId.set(l.id, l.orderId);
     const list = linesByOrder.get(l.orderId);
     if (list) list.push(l);
     else linesByOrder.set(l.orderId, [l]);
@@ -143,15 +192,43 @@ function hydrateBills(tx: PosDbOrTx, orderRows: OrderRow[]): BillDto[] {
     else refundsByOrder.set(r.orderId, [r]);
   }
 
+  const auditEntityIds = [...orderIds, ...lineRows.map((l) => l.id)];
+  const auditRows =
+    auditEntityIds.length > 0
+      ? tx
+          .select()
+          .from(auditLogs)
+          .where(
+            and(
+              inArray(auditLogs.branchId, branchIds),
+              inArray(auditLogs.entityId, auditEntityIds),
+              inArray(auditLogs.kind, [...BILL_AUDIT_KINDS]),
+            ),
+          )
+          .orderBy(asc(auditLogs.createdAt))
+          .all()
+      : [];
+
+  const auditsByOrder = new Map<string, AuditLogRow[]>();
+  for (const a of auditRows) {
+    if (!a.entityId) continue;
+    const ownerOrderId = lineToOrderId.get(a.entityId) ?? a.entityId;
+    const list = auditsByOrder.get(ownerOrderId);
+    if (list) list.push(a);
+    else auditsByOrder.set(ownerOrderId, [a]);
+  }
+
   const staffNames = loadStaffNames(tx, [
     ...orderRows.flatMap((o) => [o.serverId, o.cashierId, o.voidedById]),
     ...refundRows.flatMap((r) => [r.actorId, r.approvedById]),
+    ...auditRows.flatMap((a) => [a.actorId, a.approvedById]),
   ]);
 
   return orderRows.map((o) => {
     const base = toOrderDto(o, linesByOrder.get(o.id) ?? [], ticketsByOrder.get(o.id) ?? []);
     const payments = (paymentsByOrder.get(o.id) ?? []).map(toOrderPaymentDto);
     const refunds = (refundsByOrder.get(o.id) ?? []).map((r) => toRefundDto(r, staffNames));
+    const changes = (auditsByOrder.get(o.id) ?? []).map((a) => toChangeLogDto(a, staffNames));
     return {
       ...base,
       serverName: o.serverId ? (staffNames.get(o.serverId) ?? null) : null,
@@ -159,6 +236,7 @@ function hydrateBills(tx: PosDbOrTx, orderRows: OrderRow[]): BillDto[] {
       voidedByName: o.voidedById ? (staffNames.get(o.voidedById) ?? null) : null,
       payments,
       refunds,
+      changes,
       paidAmount: payments.reduce((acc, p) => acc + p.amount, 0),
       refundedAmount: refunds.reduce((acc, r) => acc + r.amount, 0),
     };

@@ -14,8 +14,8 @@ import { apiPost, ApiClientError } from "@/lib/api-client";
 import { useSession } from "@/lib/session";
 import { timeAgo, useBillActions, useBills, type BillView } from "./bills-store";
 import { billTitle, METHOD_ICON, quickCash, settleMethods } from "./bill-dialogs";
-import { approveIf, askManagerToken } from "@/components/manager-approval";
-import { drawerOpens, receiptPrintText, useSettings } from "@/lib/use-settings";
+import { askManagerToken } from "@/components/manager-approval";
+import { billCode, formatPrintOutcome, useSettings, type PrintOutcomeEntry } from "@/lib/use-settings";
 import { BillTile, shortDuration, StateChip, timeTone, titleOf } from "./bill-bits";
 
 export const duration = (mins: number) => (mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h ${mins % 60} min`);
@@ -60,11 +60,17 @@ function rounds(bill: BillView) {
   });
 }
 
+function removedItemsOf(bill: BillView): Array<{ name: string; detail?: string; qty: number; reason?: string }> {
+  if (bill.removedLines?.length) return bill.removedLines;
+  return (bill.changes ?? []).flatMap((c) => c.removed.map((r) => ({ ...r, reason: c.reason })));
+}
+
 function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
   const t = bill.totals;
   const empty = !bill.lines.length;
   const at = openedAt(bill);
-  const removedNow = (bill.changes ?? []).flatMap((c) => c.removed.map((r) => ({ ...r, reason: c.reason })));
+  const removedNow = removedItemsOf(bill);
+  const showEmptyState = empty && removedNow.length === 0;
 
   return (
     <div
@@ -90,7 +96,7 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
         <span className="pointer-events-none absolute top-24 right-8 rotate-[-12deg] rounded-lg border-2 border-[#dc2626]/60 px-3 py-0.5 text-[20px] font-bold tracking-[0.2em] text-[#dc2626]/70 dark:text-[#f87171]">VOID</span>
       )}
 
-      {empty ? (
+      {showEmptyState ? (
         <div className="py-8 text-center">
           <p className="text-sm font-medium">Nothing ordered yet</p>
           <p className="mt-1 text-xs text-muted-foreground">Add the first items straight to this bill.</p>
@@ -107,6 +113,7 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
       ) : (
         <>
           {rounds(bill).map((r, ri) => (
+            empty ? null : (
             <div key={r.title} className={cn(ri > 0 && "mt-3")}>
               <p className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
                 <span className="inline-flex items-center gap-2">
@@ -116,7 +123,7 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
                 <span className="flex items-center gap-2 font-medium tracking-normal normal-case">
                   {r.meta}
                   {ri === 0 && onEdit && (
-                    <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold text-[#c2410c] transition-colors hover:bg-[#fff1e8] dark:text-[#fdba74] dark:hover:bg-[#f26b2a]/15">
+                    <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold text-[#c2410c] transition-[color,background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#fff1e8] active:scale-[0.97] dark:text-[#fdba74] dark:hover:bg-[#f26b2a]/15">
                       <Pencil className="size-3" /> Edit
                     </button>
                   )}
@@ -135,6 +142,7 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
                 ))}
               </ul>
             </div>
+            )
           ))}
           {removedNow.length > 0 && (
             <div className="mt-3 rounded-[12px] bg-[#fef2f2] px-3 py-2 dark:bg-[#dc2626]/10">
@@ -143,8 +151,9 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
                 <p key={i} className="mt-0.5 flex justify-between gap-3 text-[12.5px] text-[#7f1d1d] dark:text-[#fecaca]">
                   <span className="truncate line-through decoration-1">
                     {r.qty}× {r.name}
+                    {r.detail ? ` (${r.detail})` : ""}
                   </span>
-                  <span className="shrink-0 text-[#b91c1c]/80 dark:text-[#fca5a5]/80">{r.reason}</span>
+                  {r.reason && <span className="shrink-0 text-[#b91c1c]/80 dark:text-[#fca5a5]/80">{r.reason}</span>}
                 </p>
               ))}
             </div>
@@ -196,12 +205,19 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
     if (empty || short || submitting) return;
     setSubmitting(true);
     try {
-      const no = await settle(bill, [{ method, amount: due, tendered: change > 0 ? given : undefined }]);
-      if (no === null) return;
-      toast.success(`${billTitle({ no })} paid`, { description: `${rs(due)} by ${method}${change > 0 ? ` · give back ${rs(change)}` : ""}` });
-      if (drawerOpens(method === "Cash" ? "cash" : method === "Card" ? "card" : method === "Bank" ? "other" : "wallet", s)) toast("Cash drawer opened", { description: "Close it after giving change." });
-      if (s.autoPrint) toast.success("Receipt printed", { description: receiptPrintText(s) });
-      onPaid(no);
+      const settled = await settle(bill, [{ method, amount: due, tendered: change > 0 ? given : undefined }]);
+      if (!settled) return;
+      toast.success(`${billTitle({ no: settled.no })} paid`, {
+        description: `${rs(due)} by ${method}${change > 0 ? ` · give back ${rs(change)}` : ""}`,
+      });
+      if (settled.printResults && settled.printResults.length > 0) {
+        const out = formatPrintOutcome(settled.printResults);
+        if (out.failed.length > 0) toast.error("Receipt print issue", { description: out.summary });
+        else if (out.sentNames.length > 0) toast.success("Receipt sent", { description: out.summary });
+      } else if (settled.printWarnings && settled.printWarnings.length > 0) {
+        toast.error("Receipt print issue", { description: settled.printWarnings[0] });
+      }
+      onPaid(settled.no);
     } finally {
       setSubmitting(false);
     }
@@ -227,7 +243,7 @@ function PayPanel({ bill, onPaid, onSplit, onDiscount }: { bill: BillView; onPai
               disabled={empty}
               onClick={() => setMethod(m)}
               className={cn(
-                "flex h-[62px] flex-col justify-between rounded-[14px] border px-3 py-2.5 text-left text-[13px] font-semibold transition-all disabled:opacity-50",
+                "flex h-[62px] flex-col justify-between rounded-[14px] border px-3 py-2.5 text-left text-[13px] font-semibold transition-[color,background-color,border-color,box-shadow,transform] duration-150 ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50",
                 on ? "border-foreground shadow-[0_0_0_3px_rgba(28,25,23,0.06)] dark:shadow-[0_0_0_3px_rgba(255,255,255,0.08)]" : "hover:bg-muted/60",
               )}
             >
@@ -362,30 +378,67 @@ function PaidPanel({ bill, onRefund, onPrint, actions = true }: { bill: BillView
 
 /* ------------------------------------------------------------ activity */
 
+const AUDIT_COLOR: Record<string, string> = {
+  order_created: "#16a34a",
+  order_round_sent: "#ea580c",
+  order_line_voided: "#dc2626",
+  order_discount: "#16a34a",
+  order_discount_applied: "#16a34a",
+  order_updated: "#2563eb",
+  order_paid: "#16a34a",
+  bill_voided: "#a1a1aa",
+  bill_refunded: "#7c3aed",
+  bill_reprinted: "#2563eb",
+  cancel_order: "#a1a1aa",
+  order_cancelled: "#a1a1aa",
+};
+
+function fmtAuditTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+}
+
 function Activity({ bill }: { bill: BillView }) {
-  const at = openedAt(bill);
   const ev: { color: string; title: string; sub: string }[] = [];
-  ev.push({
-    color: "#16a34a",
-    title: bill.type === "dine-in" ? "Table seated" : "Order placed",
-    sub: [at || "Just now", bill.guests ? `${bill.guests} guests` : bill.customer, bill.server].filter(Boolean).join(" · "),
-  });
-  const first = bill.lines.filter((l) => (l.round ?? 1) === 1).reduce((a, l) => a + l.qty, 0);
-  const firstOut = first + (bill.changes ?? []).flatMap((c) => c.removed).reduce((a, r) => a + r.qty, 0);
-  if (firstOut) ev.push({ color: "#2563eb", title: "Sent to kitchen", sub: `${firstOut} item${firstOut === 1 ? "" : "s"}` });
-  for (const c of bill.changes ?? []) {
-    const n = c.added.reduce((a, x) => a + x.qty, 0);
-    if (n) ev.push({ color: "#ea580c", title: `Round ${c.round} sent to kitchen`, sub: `${c.at} · ${c.added.map((x) => `${x.qty}× ${x.name}`).join(", ")}` });
-    if (c.removed.length) ev.push({ color: "#dc2626", title: `Took off ${c.removed.map((x) => `${x.qty}× ${x.name}`).join(", ")}`, sub: `${c.at} · ${c.by} · ${c.reason}` });
+
+  if (bill.auditChanges && bill.auditChanges.length > 0) {
+    for (const c of bill.auditChanges) {
+      const subParts = [
+        fmtAuditTime(c.createdAt),
+        c.actorName,
+        c.approvedByName ? `approved by ${c.approvedByName}` : null,
+        c.reason,
+        c.amount !== null && c.amount > 0 ? rs(c.amount) : null,
+      ].filter(Boolean);
+      ev.push({
+        color: AUDIT_COLOR[c.kind] ?? "#64748b",
+        title: c.summary,
+        sub: subParts.join(" · "),
+      });
+    }
+  } else {
+    const at = openedAt(bill);
+    ev.push({
+      color: "#16a34a",
+      title: bill.type === "dine-in" ? "Table seated" : "Order placed",
+      sub: [at || "Just now", bill.guests ? `${bill.guests} guests` : bill.customer, bill.server].filter(Boolean).join(" · "),
+    });
+    const first = bill.lines.filter((l) => (l.round ?? 1) === 1).reduce((a, l) => a + l.qty, 0);
+    const firstOut = first + removedItemsOf(bill).reduce((a, r) => a + r.qty, 0);
+    if (firstOut) ev.push({ color: "#2563eb", title: "Sent to kitchen", sub: `${firstOut} item${firstOut === 1 ? "" : "s"}` });
+    for (const c of bill.changes ?? []) {
+      const n = c.added.reduce((a, x) => a + x.qty, 0);
+      if (n) ev.push({ color: "#ea580c", title: `Round ${c.round} sent to kitchen`, sub: `${c.at} · ${c.added.map((x) => `${x.qty}× ${x.name}`).join(", ")}` });
+      if (c.removed.length) ev.push({ color: "#dc2626", title: `Took off ${c.removed.map((x) => `${x.qty}× ${x.name}`).join(", ")}`, sub: [c.at, c.by, c.reason].filter(Boolean).join(" · ") });
+    }
+    if (bill.discountPct) ev.push({ color: "#16a34a", title: `${bill.discountPct}% discount given`, sub: `− ${rs(bill.totals.discount)}` });
+    if (bill.state === "open" && bill.billRequested) ev.push({ color: "#d97706", title: "Guest asked for the bill", sub: "Waiting to pay" });
+    if (bill.voided) ev.push({ color: "#a1a1aa", title: "Bill voided", sub: [bill.closed, bill.voided.by].filter(Boolean).join(" · ") });
+    else if (bill.state !== "open") {
+      const methods = bill.payments.map((p) => p.method).filter((m, i, a) => a.indexOf(m) === i).join(" + ");
+      ev.push({ color: "#16a34a", title: `Paid by ${methods}`, sub: [bill.closed, bill.cashier].filter(Boolean).join(" · ") });
+    }
+    for (const r of bill.refunds) ev.push({ color: "#7c3aed", title: `${rs(r.amount)} refunded`, sub: [r.at, r.by, r.reason].filter(Boolean).join(" · ") });
   }
-  if (bill.discountPct) ev.push({ color: "#16a34a", title: `${bill.discountPct}% discount given`, sub: `− ${rs(bill.totals.discount)}` });
-  if (bill.state === "open" && bill.billRequested) ev.push({ color: "#d97706", title: "Guest asked for the bill", sub: "Waiting to pay" });
-  if (bill.voided) ev.push({ color: "#a1a1aa", title: "Bill voided", sub: `${bill.closed} · ${bill.voided.by}` });
-  else if (bill.state !== "open") {
-    const methods = bill.payments.map((p) => p.method).filter((m, i, a) => a.indexOf(m) === i).join(" + ");
-    ev.push({ color: "#16a34a", title: `Paid by ${methods}`, sub: `${bill.closed}${bill.cashier ? ` · ${bill.cashier}` : ""}` });
-  }
-  for (const r of bill.refunds) ev.push({ color: "#7c3aed", title: `${rs(r.amount)} refunded`, sub: `${r.at} · ${r.by} · ${r.reason}` });
 
   return (
     <div className={cn(CARD, "px-5 py-4")}>
@@ -397,11 +450,84 @@ function Activity({ bill }: { bill: BillView }) {
             <span className="mt-[3px] size-3 shrink-0 rounded-full border-[2.5px] border-white dark:border-card" style={{ background: e.color, boxShadow: `0 0 0 1.5px ${e.color}` }} />
             <span className="min-w-0">
               <span className="block text-[13px] font-medium">{e.title}</span>
-              <span className="block truncate text-[12px] text-muted-foreground tabular-nums">{e.sub}</span>
+              <span className="block text-[12px] text-muted-foreground tabular-nums">{e.sub}</span>
             </span>
           </li>
         ))}
       </ol>
+    </div>
+  );
+}
+
+function PrintablePreBill({ bill }: { bill: BillView }) {
+  const t = bill.totals;
+  return (
+    <div className="receipt hidden font-mono text-[11px] leading-snug text-black print:block">
+      <p className="text-center text-[11px] font-bold tracking-[0.08em]">
+        PRE-BILL · NOT A TAX RECEIPT
+      </p>
+      <p className="mt-1 text-center font-bold">{billTitle(bill)}</p>
+      <p className="text-center text-[10px]">
+        {bill.type === "dine-in" && bill.table ? `Table ${bill.table}` : titleOf(bill)} · {today()}
+      </p>
+      <div className="my-2 border-t border-dashed border-black" />
+      <ul className="space-y-1">
+        {bill.lines.map((l, i) => (
+          <li key={i} className="flex justify-between gap-2">
+            <span>
+              {l.qty}x {l.name}
+              {l.detail ? ` (${l.detail})` : ""}
+            </span>
+            <span className="shrink-0 tabular-nums">{rs(l.unit * l.qty)}</span>
+          </li>
+        ))}
+      </ul>
+      <div className="my-2 border-t border-dashed border-black" />
+      <div className="space-y-0.5 tabular-nums">
+        <div className="flex justify-between">
+          <span>Subtotal</span>
+          <span>{rs(t.subtotal)}</span>
+        </div>
+        {t.discount > 0 && (
+          <div className="flex justify-between">
+            <span>Discount ({bill.discountPct}%)</span>
+            <span>-{rs(t.discount)}</span>
+          </div>
+        )}
+        {t.service > 0 && (
+          <div className="flex justify-between">
+            <span>Service</span>
+            <span>{rs(t.service)}</span>
+          </div>
+        )}
+        {t.packaging > 0 && (
+          <div className="flex justify-between">
+            <span>Packaging</span>
+            <span>{rs(t.packaging)}</span>
+          </div>
+        )}
+        {t.delivery > 0 && (
+          <div className="flex justify-between">
+            <span>Delivery</span>
+            <span>{rs(t.delivery)}</span>
+          </div>
+        )}
+        <div className="flex justify-between">
+          <span>Est. tax ({t.taxPct}%)</span>
+          <span>{rs(t.tax)}</span>
+        </div>
+        {t.roundOff !== 0 && (
+          <div className="flex justify-between">
+            <span>Rounding</span>
+            <span>{rs(t.roundOff)}</span>
+          </div>
+        )}
+        <div className="mt-1 flex justify-between border-t border-black pt-1 text-[13px] font-bold">
+          <span>TOTAL DUE</span>
+          <span>{rs(t.total)}</span>
+        </div>
+      </div>
+      <p className="mt-3 text-center text-[10px]">PRE-BILL · NOT A TAX RECEIPT</p>
     </div>
   );
 }
@@ -447,59 +573,72 @@ export function BillDetail({
   const { serverIdByBillNo } = useBills();
   const serverId = bill.serverId ?? (bill.no ? serverIdByBillNo[bill.no] : undefined);
 
-  // Settings › Billing: reprinting a paid bill can need a manager's PIN, and surfaces explicit print errors with Retry
+  // Settings › Billing: reprinting a paid bill can need a manager's PIN; uses real server print outcomes
+  // and offers a browser pre-bill print fallback when no ESC/POS receipt printer is configured.
   const print = async () => {
     if (!serverId) {
-      if (!(await approveIf(s.reprintNeedsPin && !open, `Approve reprinting ${billTitle(bill)}`, "Reprints are logged against the manager."))) return;
-      toast.success("Receipt sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+      if (open && typeof window !== "undefined") {
+        toast("No ESC/POS printer linked", {
+          description: "Opening browser print for this PRE-BILL · NOT A TAX RECEIPT.",
+          action: {
+            label: "Print pre-bill",
+            onClick: () => window.print(),
+          },
+        });
+        return;
+      }
+      toast.error("Cannot reprint an unsaved bill");
       return;
     }
 
     try {
-      if (!open) {
-        let approvalToken: string | undefined;
-        if (s.reprintNeedsPin && session?.member?.role !== "manager") {
-          const approved = await askManagerToken({
-            title: `Approve reprinting ${billTitle(bill)}`,
-            detail: "Reprints are logged against the manager.",
-            action: "reprint",
-            entityId: serverId,
-          });
-          if (!approved) return;
-          approvalToken = approved.approvalToken;
-        }
-        const res = await apiPost<{
-          printOk?: boolean;
-          printError?: string;
-          printWarnings?: string[];
-        }>(
-          `/api/bills/${encodeURIComponent(serverId)}/reprint`,
-          { reason: "Manual reprint from Bills" },
-          { approvalToken },
-        );
-        if (res.printOk === false || (res.printWarnings?.length ?? 0) > 0) {
-          toast.error("Receipt reprint failed", {
-            description: res.printError ?? res.printWarnings?.[0] ?? "Check the counter printer.",
+      let approvalToken: string | undefined;
+      if (!open && s.reprintNeedsPin && session?.member?.role !== "manager") {
+        const approved = await askManagerToken({
+          title: `Approve reprinting ${billTitle(bill)}`,
+          detail: "Reprints are logged against the manager.",
+          action: "reprint",
+          entityId: serverId,
+        });
+        if (!approved) return;
+        approvalToken = approved.approvalToken;
+      }
+
+      // Never combine `kickDrawer: true` with reprint approval on `/print`
+      const res = await apiPost<{
+        ok: boolean;
+        error?: string;
+        results?: PrintOutcomeEntry[];
+        warnings?: string[];
+      }>(
+        `/api/bills/${encodeURIComponent(serverId)}/print`,
+        open ? {} : { reason: "Manual reprint from Bills" },
+        { approvalToken },
+      );
+
+      const results = res.results ?? [];
+      const outcome = formatPrintOutcome(results);
+
+      if (!res.ok) {
+        const noPrinterConfigured =
+          open &&
+          (results.every((r) => !("printerId" in r) || !(r as { printerId?: string }).printerId) ||
+            /no enabled receipt printer/i.test(res.error ?? res.warnings?.[0] ?? ""));
+        if (noPrinterConfigured && typeof window !== "undefined") {
+          toast("No ESC/POS receipt printer configured", {
+            description: "Print a browser pre-bill marked PRE-BILL · NOT A TAX RECEIPT.",
             action: {
-              label: "Retry",
-              onClick: () => {
-                void print();
-              },
+              label: "Print pre-bill",
+              onClick: () => window.print(),
             },
           });
           return;
         }
-        toast.success("Receipt sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
-        return;
-      }
-
-      const res = await apiPost<{ ok: boolean; error?: string; warnings?: string[] }>(
-        `/api/bills/${encodeURIComponent(serverId)}/print`,
-        {},
-      );
-      if (!res.ok) {
-        toast.error("Bill print failed", {
-          description: res.error ?? res.warnings?.[0] ?? "Check the counter printer.",
+        toast.error(open ? "Pre-bill print failed" : "Receipt reprint failed", {
+          description:
+            results.length > 0
+              ? outcome.summary
+              : (res.error ?? res.warnings?.[0] ?? "Check the counter printer."),
           action: {
             label: "Retry",
             onClick: () => {
@@ -509,7 +648,13 @@ export function BillDetail({
         });
         return;
       }
-      toast.success("Bill sent to the printer", { description: `${billTitle(bill)} · ${receiptPrintText(s)}` });
+
+      toast.success(open ? "Pre-bill sent" : "Receipt reprinted", {
+        description:
+          results.length > 0
+            ? `${billTitle(bill)} · ${outcome.summary}`
+            : `${billCode(bill.no ?? "")} sent`,
+      });
     } catch (err) {
       toast.error("Print failed", {
         description: err instanceof ApiClientError ? err.message : "Check the counter printer.",
@@ -669,6 +814,7 @@ export function BillDetail({
           )}
         </div>
       )}
+      {open && <PrintablePreBill bill={bill} />}
     </div>
   );
 }
