@@ -152,9 +152,11 @@ function Receipt({ bill, onEdit }: { bill: BillView; onEdit?: () => void }) {
           <Rule />
           <Line label={`Subtotal · ${t.items} item${t.items === 1 ? "" : "s"}`} value={rs(t.subtotal)} tone="muted" />
           {t.discount > 0 && <Line label={`Discount ${bill.discountPct}%`} value={`− ${rs(t.discount)}`} tone="save" />}
-          {t.service > 0 && <Line label="Service charge 5%" value={rs(t.service)} tone="muted" />}
+          {t.service > 0 && <Line label={`Service charge ${t.servicePct}%`} value={rs(t.service)} tone="muted" />}
+          {t.packaging > 0 && <Line label="Packaging" value={rs(t.packaging)} tone="muted" />}
           {t.delivery > 0 && <Line label="Delivery" value={rs(t.delivery)} tone="muted" />}
           <Line label={`Sales tax ${t.taxPct}%`} value={rs(t.tax)} tone="muted" />
+          {t.roundOff !== 0 && <Line label="Round off" value={`${t.roundOff > 0 ? "+" : "−"} ${rs(Math.abs(t.roundOff))}`} tone="muted" />}
           <Line label="Total" value={rs(t.total)} strong />
         </>
       )}

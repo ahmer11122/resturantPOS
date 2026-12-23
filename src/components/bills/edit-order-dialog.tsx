@@ -10,10 +10,10 @@ import { PRIMARY } from "@/components/tables/layout-editor";
 import { askManagerToken } from "@/components/manager-approval";
 import { useMenu } from "@/components/menu/menu-store";
 import { useKitchen } from "@/components/dashboard/kitchen-store";
-import { apiPatch, apiPost, ApiClientError } from "@/lib/api-client";
+import { apiPatch, apiPost, ApiClientError, clearStableIdemKey, getStableIdemKey } from "@/lib/api-client";
 import { billTotals, REMOVE_REASONS, type BillChange, type BillLine } from "@/lib/bills-data";
-import { newId } from "@/lib/id";
 import { categories, type MenuItem } from "@/lib/menu-data";
+import { isLikelyNetworkError } from "@/lib/offline/queue";
 import type { KitchenItem, Station } from "@/lib/pos-data";
 import { useSession } from "@/lib/session";
 import { happyHourNow, useSettings } from "@/lib/use-settings";
@@ -329,6 +329,8 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
     const isAuthed = Boolean(session && !session.locked);
     if (isAuthed && serverId) {
       setSubmitting(true);
+      const applied = new Map<string, number>();
+      let roundIdem: { scope: string; payload: unknown } | null = null;
       try {
         const reducedDrafts = drafts.filter((d) => d.was > 0 && d.qty < d.was && d.serverLineId);
         // Phase 1: collect all required manager approval tokens before mutating any line
@@ -360,6 +362,7 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
             { qty: d.qty, reason },
             { approvalToken: tokenByLineId.get(d.serverLineId!) },
           );
+          applied.set(d.id, d.qty);
         }
 
         // Phase 3: apply line increments + new lines in one round
@@ -375,11 +378,17 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
             qty: d.qty,
           }));
         if (lineIncrements.length > 0 || newApiLines.length > 0) {
+          const roundPayload = { lines: newApiLines, lineIncrements };
+          const roundScope = `edit_round:${serverId}`;
+          const roundKey = getStableIdemKey(roundScope, roundPayload);
+          roundIdem = { scope: roundScope, payload: roundPayload };
           await apiPost(
             `/api/orders/${encodeURIComponent(serverId)}/send-round`,
-            { lines: newApiLines, lineIncrements },
-            { idempotencyKey: newId() },
+            roundPayload,
+            { idempotencyKey: roundKey },
           );
+          clearStableIdemKey(roundScope, roundPayload);
+          roundIdem = null;
         }
 
         // Keep change history only; lines and totals come from SQLite
@@ -394,7 +403,24 @@ export function EditOrderDialog({ bill, onClose }: { bill: BillView; onClose: ()
         toast.success(`${billTitle(bill)} updated`, { description: `${parts} · now ${rs(after)}` });
         onClose();
       } catch (err) {
-        toast.error(err instanceof ApiClientError ? err.message : "Could not update bill");
+        if (roundIdem && !isLikelyNetworkError(err)) {
+          clearStableIdemKey(roundIdem.scope, roundIdem.payload);
+        }
+        const msg = err instanceof ApiClientError ? err.message : "Could not update bill";
+        if (applied.size > 0) {
+          setDrafts((list) =>
+            list.map((d) => (applied.has(d.id) ? { ...d, was: applied.get(d.id)! } : d)),
+          );
+          void queryClient.invalidateQueries({ queryKey: ["bills"] });
+          void queryClient.invalidateQueries({ queryKey: ["orders", "open"] });
+          void queryClient.invalidateQueries({ queryKey: ["kitchen", "tickets"] });
+          toast.error(
+            `Partial update: ${applied.size} removal${applied.size === 1 ? "" : "s"} already saved, but the rest failed`,
+            { description: msg },
+          );
+        } else {
+          toast.error(msg);
+        }
       } finally {
         setSubmitting(false);
       }
