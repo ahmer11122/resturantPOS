@@ -39,6 +39,8 @@ export interface MenuItem {
   popular?: boolean;
   soldOut?: boolean;
   station: "Kitchen" | "BBQ" | "Tandoor" | "Bar";
+  /** optional custom search aliases / Roman-Urdu shorthand, comma-separated */
+  aliases?: string;
   /** ingredient cost of one base portion, for margin; estimated per category when not set */
   cost?: number;
   /** set on a deal: the dishes it is made of, sold together at `price` */

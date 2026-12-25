@@ -110,6 +110,7 @@ export const createMenuItemSchema = z.object({
   popular: z.boolean().optional().default(false),
   soldOut: z.boolean().optional().default(false),
   isDeal: z.boolean().optional(),
+  aliases: z.string().trim().max(300).optional().default(""),
   variants: z.array(variantSchema).optional().default([]),
   modifiers: z.array(modifierGroupSchema).optional().default([]),
   dealParts: z.array(dealPartSchema).optional().default([]),

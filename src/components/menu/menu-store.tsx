@@ -71,6 +71,7 @@ interface ServerMenuItem {
   popular: boolean;
   soldOut: boolean;
   isDeal: boolean;
+  aliases?: string;
   variants: Variant[];
   modifiers: ModifierGroup[];
   dealParts: DealPart[];
@@ -95,6 +96,7 @@ function fromServerItem(s: ServerMenuItem): MenuItem {
     price: s.basePrice,
     cost: s.costPrice,
     station: s.station,
+    aliases: s.aliases || undefined,
     popular: s.popular || undefined,
     soldOut: s.soldOut || undefined,
     variants: s.variants.length ? s.variants : undefined,
@@ -128,6 +130,7 @@ function toServerItemPayload(item: MenuItem, explicitImageUrl?: string) {
     popular: Boolean(item.popular),
     soldOut: Boolean(item.soldOut),
     isDeal: Boolean(item.deal?.length),
+    aliases: item.aliases ?? "",
     variants: item.variants ?? [],
     modifiers: item.modifiers ?? [],
     dealParts: item.deal ?? [],

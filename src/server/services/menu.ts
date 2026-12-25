@@ -73,6 +73,7 @@ export interface MenuItemDto {
   popular: boolean;
   soldOut: boolean;
   isDeal: boolean;
+  aliases: string;
   variants: Variant[];
   modifiers: ModifierGroup[];
   dealParts: DealPart[];
@@ -131,6 +132,7 @@ function toItemDto(row: MenuItemRow, recipes: DishRecipeRow[] = []): MenuItemDto
     popular: row.popular === 1,
     soldOut: row.soldOut === 1,
     isDeal: row.isDeal === 1,
+    aliases: row.aliases,
     variants: parseJsonArray<Variant>(row.variantsJson),
     modifiers: parseJsonArray<ModifierGroup>(row.modifiersJson),
     dealParts: parseJsonArray<DealPart>(row.dealPartsJson),
@@ -423,6 +425,7 @@ export function createMenuItem(
           popular: opts.input.popular ? 1 : 0,
           soldOut: opts.input.soldOut ? 1 : 0,
           isDeal: isDeal ? 1 : 0,
+          aliases: opts.input.aliases ?? "",
           variantsJson: JSON.stringify(variants),
           modifiersJson: JSON.stringify(opts.input.modifiers ?? []),
           dealPartsJson: JSON.stringify(dealParts),
@@ -454,6 +457,7 @@ export function createMenuItem(
           popular: opts.input.popular ? 1 : 0,
           soldOut: opts.input.soldOut ? 1 : 0,
           isDeal: isDeal ? 1 : 0,
+          aliases: opts.input.aliases ?? "",
           variantsJson: JSON.stringify(variants),
           modifiersJson: JSON.stringify(opts.input.modifiers ?? []),
           dealPartsJson: JSON.stringify(dealParts),
@@ -530,6 +534,7 @@ export function updateMenuItem(
     if (p.station !== undefined) values.station = p.station;
     if (p.popular !== undefined) values.popular = p.popular ? 1 : 0;
     if (p.soldOut !== undefined) values.soldOut = p.soldOut ? 1 : 0;
+    if (p.aliases !== undefined) values.aliases = p.aliases;
     if (p.modifiers !== undefined) values.modifiersJson = JSON.stringify(p.modifiers);
     if (p.dealParts !== undefined) {
       values.dealPartsJson = JSON.stringify(p.dealParts);

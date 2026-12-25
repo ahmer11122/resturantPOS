@@ -50,6 +50,7 @@ export const menuItems = sqliteTable(
     popular: integer("popular").notNull().default(0),
     soldOut: integer("sold_out").notNull().default(0),
     isDeal: integer("is_deal").notNull().default(0),
+    aliases: text("aliases").notNull().default(""),
     variantsJson: text("variants_json").notNull().default("[]"),
     modifiersJson: text("modifiers_json").notNull().default("[]"),
     dealPartsJson: text("deal_parts_json").notNull().default("[]"),
