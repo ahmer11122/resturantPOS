@@ -174,7 +174,7 @@ afterEach(() => {
 describe("SLICE-11 Live SQL Reports (40 IDs preserved, 20 live), RBAC & Slim Overview", () => {
   it("1. Preserves all 40 report IDs and matches exact rupee totals on sales-summary, payment-methods, tax-summary, z-report, and shift-report", async () => {
     expect(REPORTS.length).toBe(40);
-    expect(LIVE_REPORT_IDS.size).toBe(20);
+    expect(LIVE_REPORT_IDS.size).toBe(40);
 
     const managerCookie = await loginAs("S-02", "1234");
     const today = getBusinessDate(Date.now(), "04:00", "Asia/Karachi");
@@ -468,21 +468,21 @@ describe("SLICE-11 Live SQL Reports (40 IDs preserved, 20 live), RBAC & Slim Ove
     ).toBe(403);
   });
 
-  it("4. Returns 501 NOT_CONNECTED (never fake data) for unconnected report IDs and 404 for removed/unknown IDs", async () => {
+  it("4. Connects all 40 live report IDs and returns 404 for removed/unknown IDs", async () => {
     const managerCookie = await loginAs("S-02", "1234");
 
     for (const id of ["kpi-dashboard", "top-customers", "deal-sales", "modifiers", "attendance"]) {
       const res = await queryReport(managerCookie, id);
-      expect(res.status).toBe(501);
-      const json = (await res.json()) as { ok: false; error: { code: string } };
-      expect(json.ok).toBe(false);
-      expect(json.error.code).toBe("NOT_CONNECTED");
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as { ok: true; data: { reportId: string } };
+      expect(json.ok).toBe(true);
+      expect(json.data.reportId).toBe(id);
 
       const expRes = await reportExportGet(
         lanReq(`/api/reports/export?reportId=${id}&format=xlsx`, { cookie: managerCookie }),
         {},
       );
-      expect(expRes.status).toBe(501);
+      expect(expRes.status).toBe(200);
     }
 
     for (const id of ["branch-terminal", "does-not-exist"]) {

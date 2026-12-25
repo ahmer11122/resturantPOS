@@ -37,9 +37,35 @@ import {
 import { ApiError } from "@/server/http";
 import {
   buildCategorySalesReport,
+  buildDealSalesReport,
+  buildItemMarginReport,
   buildItemSalesReport,
+  buildModifiersReport,
   buildTopSlowReport,
 } from "./reports-menu";
+import {
+  buildDeliveryReport,
+  buildPendingPaymentsReport,
+  buildPurchasesReport,
+  buildStockVarianceReport,
+  buildTableTurnoverReport,
+  buildTicketTimesReport,
+  buildTipsServiceReport,
+  buildWastageReport,
+} from "./reports-ops-extra";
+import {
+  buildAttendanceReport,
+  buildCustomerHistoryReport,
+  buildKotChangesReport,
+  buildLoyaltyCreditReport,
+  buildReprintPriceReport,
+  buildTopCustomersReport,
+  buildUserActivityReport,
+} from "./reports-people-audit";
+import {
+  buildGrossToNetReport,
+  buildKpiDashboardReport,
+} from "./reports-sales-extra";
 import {
   buildConsumptionReport,
   buildDiscountsCompsReport,
@@ -2978,7 +3004,11 @@ export function runLiveReport(
   const todayBusinessDate = getBusinessDate(Date.now(), cfg.dayClosesAt, TIME_ZONE);
   const range = resolveDateRange(opts.query.from, opts.query.to, todayBusinessDate);
   const prevRange = resolvePrevRange(range, opts.query.compare);
-  const allowHour = opts.reportId === "sales-summary" || opts.reportId === "sales-by-hour";
+  const allowHour =
+    opts.reportId === "sales-summary" ||
+    opts.reportId === "sales-by-hour" ||
+    opts.reportId === "kpi-dashboard" ||
+    opts.reportId === "gross-to-net";
   const groupBy = chooseGroupBy(range, opts.query.groupBy, allowHour);
   const buckets = buildBuckets(range, groupBy);
   const prevBuckets = prevRange ? buildBuckets(prevRange, groupBy) : [];
@@ -3061,6 +3091,66 @@ export function runLiveReport(
       break;
     case "top-slow":
       result = buildTopSlowReport(db, ctx);
+      break;
+    case "kpi-dashboard":
+      result = buildKpiDashboardReport(db, ctx);
+      break;
+    case "gross-to-net":
+      result = buildGrossToNetReport(db, ctx);
+      break;
+    case "item-margin":
+      result = buildItemMarginReport(db, ctx);
+      break;
+    case "modifiers":
+      result = buildModifiersReport(db, ctx);
+      break;
+    case "deal-sales":
+      result = buildDealSalesReport(db, ctx);
+      break;
+    case "pending-payments":
+      result = buildPendingPaymentsReport(db, ctx);
+      break;
+    case "purchases":
+      result = buildPurchasesReport(db, ctx);
+      break;
+    case "wastage":
+      result = buildWastageReport(db, ctx);
+      break;
+    case "stock-variance":
+      result = buildStockVarianceReport(db, ctx);
+      break;
+    case "table-turnover":
+      result = buildTableTurnoverReport(db, ctx);
+      break;
+    case "ticket-times":
+      result = buildTicketTimesReport(db, ctx);
+      break;
+    case "delivery":
+      result = buildDeliveryReport(db, ctx);
+      break;
+    case "tips-service":
+      result = buildTipsServiceReport(db, ctx);
+      break;
+    case "attendance":
+      result = buildAttendanceReport(db, ctx);
+      break;
+    case "reprint-price":
+      result = buildReprintPriceReport(db, ctx);
+      break;
+    case "kot-changes":
+      result = buildKotChangesReport(db, ctx);
+      break;
+    case "user-activity":
+      result = buildUserActivityReport(db, ctx);
+      break;
+    case "top-customers":
+      result = buildTopCustomersReport(db, ctx);
+      break;
+    case "customer-history":
+      result = buildCustomerHistoryReport(db, ctx);
+      break;
+    case "loyalty-credit":
+      result = buildLoyaltyCreditReport(db, ctx);
       break;
     default:
       throw new ApiError(501, "NOT_CONNECTED", `Report "${opts.reportId}" is not yet connected to live data`);
