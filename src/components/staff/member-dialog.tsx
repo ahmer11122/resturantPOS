@@ -272,7 +272,7 @@ export function MemberDialog({ member, onClose, onSaved }: { member?: Member; on
               <div className="min-w-0">
                 <DialogTitle className="text-[21px] font-bold tracking-[-0.025em]">{member ? "Edit employee" : "Add a team member"}</DialogTitle>
                 <DialogDescription className="mt-1.5 text-[13.5px]">
-                  {member ? "Changes show on the card as you go." : "They get an employee ID and a 4-digit PIN straight away."}
+                  {member ? "Changes show on the card as you go." : "They get an employee ID and a PIN straight away (use 6 digits for managers)."}
                 </DialogDescription>
               </div>
               <button type="button" aria-label="Close" onClick={onClose} className="ml-auto grid size-9 shrink-0 place-items-center rounded-full bg-[#faf8f5] text-muted-foreground hover:bg-muted hover:text-foreground md:hidden dark:bg-white/[0.05]">

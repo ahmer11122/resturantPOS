@@ -31,7 +31,7 @@ export const shiftWindowSchema = z
 export const pinDigitsSchema = z
   .string()
   .trim()
-  .regex(/^\d{4,6}$/, "PIN must be 4 to 6 digits");
+  .regex(/^\d{4,8}$/, "PIN must be 4 to 8 digits");
 
 const roleEnum = z.enum(ALL_ROLES as [RoleId, ...RoleId[]]);
 const permEnum = z.enum(ALL_PERMS as [Perm, ...Perm[]]);

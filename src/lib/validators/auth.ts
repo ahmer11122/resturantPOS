@@ -4,7 +4,7 @@ import { APPROVAL_ACTIONS } from "@/lib/permissions";
 export const pinSchema = z
   .string()
   .trim()
-  .regex(/^\d{4,6}$/, "PIN must be 4 to 6 digits");
+  .regex(/^\d{4,8}$/, "PIN must be 4 to 8 digits");
 
 export const loginBodySchema = z.object({
   pin: pinSchema,
