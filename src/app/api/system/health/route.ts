@@ -1,9 +1,10 @@
-import { sql } from "drizzle-orm";
+import { and, eq, isNull, lt, sql } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { readSessionToken, resolveSession } from "@/server/auth/session";
 import { getDb, getSqlite } from "@/server/db";
-import { getBackupHealth } from "@/server/db/backup";
-import { branches } from "@/server/db/schema";
+import { getBackupHealth, getDefaultBackupDir } from "@/server/db/backup";
+import { readRetentionStatus } from "@/server/db/retention";
+import { branches, staffMembers } from "@/server/db/schema";
 import { ok, withHandler } from "@/server/http";
 import { getLanBaseUrl } from "@/server/network/lan-ip";
 
@@ -45,7 +46,23 @@ export const GET = withHandler(async (req: NextRequest) => {
   const isAuthed = Boolean(auth && !auth.locked);
   const lanUrl = isAuthed ? await getLanBaseUrl(hostPort) : undefined;
   const backup = getBackupHealth();
+  const retentionLastRun = readRetentionStatus(getDefaultBackupDir());
   const sanitizedError = sanitizeHealthError(backup.lastRun?.error ?? backup.lastRun?.offsite?.error);
+
+  const [{ weakManagerPinCount } = { weakManagerPinCount: 0 }] = isAuthed
+    ? db
+        .select({ weakManagerPinCount: sql<number>`count(*)` })
+        .from(staffMembers)
+        .where(
+          and(
+            eq(staffMembers.role, "manager"),
+            eq(staffMembers.active, 1),
+            isNull(staffMembers.deletedAt),
+            lt(staffMembers.pinLength, 6),
+          ),
+        )
+        .all()
+    : [{ weakManagerPinCount: 0 }];
 
   let backupWarning: string | null = null;
   if (backup.lastRun && !backup.lastRun.ok) {
@@ -90,6 +107,19 @@ export const GET = withHandler(async (req: NextRequest) => {
             }
           : null,
       },
+      retention: {
+        lastRun: retentionLastRun
+          ? {
+              ok: retentionLastRun.ok,
+              ranAt: retentionLastRun.ranAt,
+              durationMs: retentionLastRun.durationMs,
+              totalDeleted: retentionLastRun.totalDeleted,
+              deleted: retentionLastRun.deleted,
+              ...(retentionLastRun.error ? { error: sanitizeHealthError(retentionLastRun.error) } : {}),
+            }
+          : null,
+      },
+      ...(isAuthed ? { security: { weakManagerPinCount } } : {}),
       ...(isAuthed ? { lanUrl } : {}),
       timestamp: Date.now(),
     },

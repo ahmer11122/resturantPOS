@@ -6,6 +6,12 @@ import {
   type BackupRunStatus,
 } from "./backup";
 import { getDb, getSqlite } from "./index";
+import {
+  readRetentionStatus,
+  runRetentionCleanup,
+  writeRetentionStatus,
+  type RetentionRunResult,
+} from "./retention";
 import { settings } from "./schema";
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -69,7 +75,63 @@ declare global {
 }
 
 let running = false;
+let cleanupRunning = false;
 let lastFailedAttemptMs = 0;
+
+/**
+ * Pure check for whether daily retention cleanup should run now (once every 24h,
+ * retrying after 15m backoff if a previous run failed).
+ */
+export function shouldRunDailyCleanup(
+  lastRun: RetentionRunResult | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!lastRun) return true;
+  if (!lastRun.ok) return nowMs - lastRun.ranAt >= FAILURE_BACKOFF_MS;
+  return nowMs - lastRun.ranAt >= 24 * 3_600_000;
+}
+
+export function runRetentionCheckIfDue(nowMs = Date.now()): RetentionRunResult | null {
+  if (cleanupRunning) return null;
+  cleanupRunning = true;
+  const backupDir = getDefaultBackupDir();
+  try {
+    const lastRun = readRetentionStatus(backupDir);
+    if (!shouldRunDailyCleanup(lastRun, nowMs)) return null;
+    const result = runRetentionCleanup(getDb(), getSqlite(), { nowMs });
+    writeRetentionStatus(backupDir, result);
+    if (result.totalDeleted > 0) {
+      console.info(
+        `[pos-retention] Pruned ${result.totalDeleted} expired row(s) (${JSON.stringify(result.deleted)})`,
+      );
+    }
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
+    console.error("[pos-retention] Cleanup failed:", message);
+    try {
+      writeRetentionStatus(backupDir, {
+        ok: false,
+        ranAt: nowMs,
+        durationMs: 0,
+        deleted: {
+          sessions: 0,
+          approvalTokens: 0,
+          idempotencyKeys: 0,
+          notifications: 0,
+          routineAuditLogs: 0,
+        },
+        totalDeleted: 0,
+        error: message,
+      });
+    } catch {
+      // Preserve error logging without crashing the server
+    }
+    return null;
+  } finally {
+    cleanupRunning = false;
+  }
+}
 
 export async function runAutoBackupCheckIfDue(nowMs = Date.now()): Promise<boolean> {
   if (running) return false;
@@ -144,6 +206,7 @@ export function startAutoBackupScheduler(): void {
   globalThis.__posAutoBackupStarted = true;
   const timer = setInterval(() => {
     void runAutoBackupCheckIfDue();
+    runRetentionCheckIfDue();
   }, 60_000);
   timer.unref?.();
 }
