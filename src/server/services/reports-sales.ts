@@ -1091,7 +1091,7 @@ function buildShiftHistoryReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       },
       tones: { over: totalOver < 0 ? "bad" : "good" },
     },
-    note: "Expected = float + cash payments + cash credit collections + cash in − cash out − cash refunds.",
+    note: "Expected = float + cash payments + cash credit collections + cash deposits + cash in − cash out − cash refunds.",
   };
 }
 
@@ -1145,10 +1145,11 @@ function buildXReport(db: PosDb, ctx: LiveReportCtx, branchName: string): Report
     })),
     { id: "float", label: "Opening float", sub: "drawer", cells: { amount: rep.openingFloat } },
     { id: "credit-cash", label: "Credit cash collected", sub: "drawer", cells: { amount: rep.creditCollectionsByMethod.Cash.total } },
+    { id: "cash-deposits", label: "Cash deposits", sub: "drawer", cells: { amount: rep.cashDeposits } },
     { id: "cash-in", label: "Cash in", sub: "drawer", cells: { amount: rep.drawerMoves.cashIn } },
     { id: "cash-out", label: "Cash out", sub: "drawer", cells: { amount: -rep.drawerMoves.cashOut } },
     { id: "cash-refunds", label: "Cash refunds", sub: "drawer", cells: { amount: -rep.refundsByMethod.Cash.total } },
-    { id: "expected", label: "Expected in drawer", sub: "float + cash + in − out − refunds", best: true, cells: { amount: rep.expectedCash } },
+    { id: "expected", label: "Expected in drawer", sub: "float + cash + deposits + in − out − refunds", best: true, cells: { amount: rep.expectedCash } },
   ];
 
   const isOpen = rep.shift.status === "open";
@@ -1303,11 +1304,13 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       let expected = 0;
       let counted = 0;
       let over = 0;
+      let noSale = 0;
       let hasOpen = false;
       for (const sr of shiftReports) {
         if (sr.businessDate < b.from || sr.businessDate > b.to) continue;
         if (sr.status === "open") hasOpen = true;
         expected += sr.report.expectedCash;
+        noSale += sr.report.drawerMoves.noSaleCount;
         const c = sr.report.countedCash ?? sr.report.expectedCash;
         counted += c;
         if (sr.report.countedCash !== null) {
@@ -1324,6 +1327,7 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         expected,
         counted,
         over,
+        noSale,
         hasOpen,
       };
     });
@@ -1338,8 +1342,9 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         expected: acc.expected + x.expected,
         counted: acc.counted + x.counted,
         over: acc.over + x.over,
+        noSale: acc.noSale + x.noSale,
       }),
-      { net: 0, tax: 0, service: 0, tips: 0, collected: 0, expected: 0, counted: 0, over: 0 },
+      { net: 0, tax: 0, service: 0, tips: 0, collected: 0, expected: 0, counted: 0, over: 0, noSale: 0 },
     );
 
     return { perBucket, totals };
@@ -1370,6 +1375,14 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         good: "none",
         sub: ctx.groupBy === "day" ? `of ${ctx.buckets.length} days` : "group by day to count",
       },
+      {
+        id: "nosale",
+        label: "No-sale openings",
+        value: cur.totals.noSale,
+        fmt: "count",
+        good: "down",
+        sub: "drawer opened without a bill",
+      },
     ],
     chart: {
       labels: ctx.buckets.map((b) => b.label),
@@ -1399,6 +1412,7 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       { key: "expected", label: "Cash expected", fmt: "money", muted: true, optional: true },
       { key: "counted", label: "Cash counted", fmt: "money", optional: true },
       { key: "over", label: "Over / short", fmt: "money" },
+      { key: "noSale", label: "No-sale", fmt: "count", optional: true },
     ],
     rows: ctx.buckets.map((b, i) => {
       const x = cur.perBucket[i];
@@ -1415,6 +1429,7 @@ function buildZReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
           expected: x.expected,
           counted: x.counted,
           over: x.over,
+          noSale: x.noSale,
         },
         prev: prev ? { collected: prev.perBucket[i].collected, net: prev.perBucket[i].net } : null,
         tones: { over: (x.hasOpen ? "info" : x.over < 0 ? "bad" : x.over > 0 ? "warn" : "good") as Tone },
@@ -2015,6 +2030,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
   let totalFloat = 0;
   let totalCashSales = 0;
   let totalCreditCash = 0;
+  let totalCashDeposits = 0;
   let totalCashIn = 0;
   let totalCashOut = 0;
   let totalCashRefunds = 0;
@@ -2063,6 +2079,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
     totalFloat += rep.openingFloat;
     totalCashSales += rep.paymentsByMethod.Cash.total;
     totalCreditCash += rep.creditCollectionsByMethod.Cash.total;
+    totalCashDeposits += rep.cashDeposits;
     totalCashIn += rep.drawerMoves.cashIn;
     totalCashOut += rep.drawerMoves.cashOut;
     totalCashRefunds += rep.refundsByMethod.Cash.total;
@@ -2085,6 +2102,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
         float: rep.openingFloat,
         cashSales: rep.paymentsByMethod.Cash.total,
         creditCash: rep.creditCollectionsByMethod.Cash.total,
+        cashDeposits: rep.cashDeposits,
         cashIn: rep.drawerMoves.cashIn,
         cashOut: rep.drawerMoves.cashOut,
         cashRefunds: rep.refundsByMethod.Cash.total,
@@ -2116,6 +2134,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
           float: "",
           cashSales: "",
           creditCash: "",
+          cashDeposits: "",
           cashIn: m.kind === "cash_in" ? m.amount : "",
           cashOut: m.kind === "cash_out" ? m.amount : "",
           cashRefunds: "",
@@ -2223,6 +2242,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
       { key: "float", label: "Float", fmt: "money", muted: true, optional: true },
       { key: "cashSales", label: "Cash sales", fmt: "money", optional: true },
       { key: "creditCash", label: "Credit cash", fmt: "money", optional: true },
+      { key: "cashDeposits", label: "Cash deposits", fmt: "money", optional: true },
       { key: "cashIn", label: "Cash in", fmt: "money", optional: true },
       { key: "cashOut", label: "Cash out", fmt: "money", minus: true, optional: true },
       { key: "cashRefunds", label: "Cash refunds", fmt: "money", minus: true, optional: true },
@@ -2243,6 +2263,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
             float: totalFloat,
             cashSales: totalCashSales,
             creditCash: totalCreditCash,
+            cashDeposits: totalCashDeposits,
             cashIn: totalCashIn,
             cashOut: totalCashOut,
             cashRefunds: totalCashRefunds,
@@ -2255,7 +2276,7 @@ function buildCashDrawerReport(db: PosDb, ctx: LiveReportCtx): ReportResult {
           tones: closedCount ? { over: totalOver < 0 ? "bad" : totalOver > 0 ? "warn" : "good" } : undefined,
         }
       : undefined,
-    note: `Expected = float + cash sales + cash credit collections + cash in − cash out − cash refunds. Drawer-move detail rows are listed under shifts and excluded from the shift total to prevent double-counting. Open shifts show blank counted cash until closed.${filterNoteSuffix(ctx, { shiftWhole: true })}`,
+    note: `Expected = float + cash sales + cash credit collections + cash deposits + cash in − cash out − cash refunds. Drawer-move detail rows are listed under shifts and excluded from the shift total to prevent double-counting. Open shifts show blank counted cash until closed.${filterNoteSuffix(ctx, { shiftWhole: true })}`,
   };
 }
 
