@@ -1143,3 +1143,767 @@ export function buildTopSlowReport(db: PosDb, ctx: MenuReportCtx): ReportResult 
     note,
   };
 }
+
+/* ------------------------------------------------------------ item-margin */
+
+type MenuEngineeringBox = "Protect" | "Promote" | "Reprice" | "Remove";
+
+const MENU_BOX_META: Record<
+  MenuEngineeringBox,
+  { classic: "Star" | "Puzzle" | "Plowhorse" | "Dog"; tone: Tone }
+> = {
+  Protect: { classic: "Star", tone: "good" },
+  Promote: { classic: "Puzzle", tone: "info" },
+  Reprice: { classic: "Plowhorse", tone: "warn" },
+  Remove: { classic: "Dog", tone: "bad" },
+};
+
+function recipeEstimateNote(itemsWithoutRecipe: number): string {
+  if (itemsWithoutRecipe <= 0) {
+    return "Recipe-based estimate · every sold dish has a recipe in dish_recipes.";
+  }
+  return `Recipe-based estimate · ${itemsWithoutRecipe} sold dish${itemsWithoutRecipe === 1 ? " has" : "es have"} no recipe (cost falls back to recorded unitCost / menu costPrice).`;
+}
+
+export function buildItemMarginReport(db: PosDb, ctx: MenuReportCtx): ReportResult {
+  const cur = loadItemSalesAgg(db, ctx, ctx.range);
+  const prev = ctx.prevRange ? loadItemSalesAgg(db, ctx, ctx.prevRange) : null;
+
+  const sold = cur.items.filter((item) => item.qty > 0);
+  const totalQty = cur.totals.qty;
+  const totalNet = cur.totals.net;
+  const totalCost = cur.totals.cost;
+  const totalProfit = totalNet - totalCost;
+  const avgCm = div(totalProfit, totalQty);
+  const popLine = (1 / Math.max(1, sold.length)) * 0.7;
+
+  const boxCounts: Record<MenuEngineeringBox, number> = {
+    Protect: 0,
+    Promote: 0,
+    Reprice: 0,
+    Remove: 0,
+  };
+
+  interface MarginMeta {
+    item: ItemSalesAggRow;
+    cmRaw: number;
+    margin: number;
+    box: MenuEngineeringBox;
+  }
+
+  const enriched: MarginMeta[] = sold.map((item) => {
+    const cmRaw = div(item.net - item.cost, item.qty);
+    const popShare = div(item.qty, totalQty);
+    const highProfit = cmRaw >= avgCm;
+    const highPop = popShare >= popLine;
+    const box: MenuEngineeringBox = highProfit
+      ? highPop
+        ? "Protect"
+        : "Promote"
+      : highPop
+        ? "Reprice"
+        : "Remove";
+    boxCounts[box] += 1;
+    const margin = item.net > 0 ? div(item.net - item.cost, item.net) * 100 : 0;
+    return { item, cmRaw, margin, box };
+  });
+
+  enriched.sort(
+    (a, b) =>
+      b.item.net - b.item.cost - (a.item.net - a.item.cost) ||
+      b.item.net - a.item.net ||
+      a.item.name.localeCompare(b.item.name),
+  );
+
+  const rows: Row[] = enriched.map(({ item, margin, box, cmRaw }, idx) => {
+    const p = prev?.byKey.get(item.key);
+    const profit = item.net - item.cost;
+    const prevProfit = (p?.net ?? 0) - (p?.cost ?? 0);
+    const meta = MENU_BOX_META[box];
+    const tones: Record<string, Tone> = { cls: meta.tone };
+    if (item.net > 0) tones.margin = marginTone(margin);
+    return {
+      id: item.key,
+      label: item.name,
+      sub: item.hasRecipe ? item.sectionLabel : `${item.sectionLabel} · no recipe`,
+      best: idx === 0 && profit > 0,
+      cells: {
+        qty: item.qty,
+        price: Math.round(div(item.net, item.qty)),
+        unitCost: Math.round(div(item.cost, item.qty)),
+        cm: Math.round(cmRaw),
+        cost: item.cost,
+        profit,
+        margin,
+        cls: box,
+        bucket: meta.classic,
+      },
+      prev: prev
+        ? {
+            qty: p?.qty ?? 0,
+            net: p?.net ?? 0,
+            cost: p?.cost ?? 0,
+            profit: prevProfit,
+          }
+        : null,
+      tones,
+    };
+  });
+
+  const withSales = enriched.filter((e) => e.item.net > 0);
+  const bestMargin = [...withSales].sort((a, b) => b.margin - a.margin || b.item.net - a.item.net)[0];
+  const worstMargin = [...withSales].sort((a, b) => a.margin - b.margin || b.item.net - a.item.net)[0];
+
+  const top12 = enriched.slice(0, 12);
+  const chart: ChartSpec | undefined =
+    top12.length > 0
+      ? {
+          labels: buildShortLabels(top12.map((e) => e.item.name)),
+          metrics: [
+            { key: "profit", label: "Gross profit", fmt: "money" },
+            { key: "margin", label: "Margin %", fmt: "pct" },
+          ],
+          cur: {
+            profit: top12.map((e) => e.item.net - e.item.cost),
+            margin: top12.map((e) => e.margin),
+          },
+          prev: prev
+            ? {
+                profit: top12.map((e) => {
+                  const p = prev.byKey.get(e.item.key);
+                  return (p?.net ?? 0) - (p?.cost ?? 0);
+                }),
+                margin: top12.map((e) => {
+                  const p = prev.byKey.get(e.item.key);
+                  return p && p.net > 0 ? div(p.net - p.cost, p.net) * 100 : 0;
+                }),
+              }
+            : null,
+          best: top12[0].item.net - top12[0].item.cost > 0 ? 0 : undefined,
+        }
+      : undefined;
+
+  const foodCostPct = totalNet > 0 ? div(totalCost, totalNet) * 100 : 0;
+  const prevTotalProfit = prev ? prev.totals.net - prev.totals.cost : null;
+  const prevFoodCostPct =
+    prev && prev.totals.net > 0 ? div(prev.totals.cost, prev.totals.net) * 100 : null;
+  const missingRecipes = cur.totals.itemsWithoutRecipe;
+
+  return {
+    live: true,
+    kpis: [
+      {
+        id: "profit",
+        label: "Gross profit on items",
+        value: totalProfit,
+        prev: prevTotalProfit,
+        fmt: "money",
+        metric: "profit",
+        sub:
+          totalNet > 0
+            ? `${cur.totals.marginPct.toFixed(1)}% margin · avg ${fmtSignedMoney(avgCm)}/plate`
+            : "No sales in this period",
+      },
+      {
+        id: "food",
+        label: "Food cost",
+        value: foodCostPct,
+        prev: prevFoodCostPct,
+        fmt: "pct",
+        good: "down",
+        sub:
+          missingRecipes > 0
+            ? `Rs ${totalCost.toLocaleString("en-PK")} · ${missingRecipes} no recipe`
+            : `Rs ${totalCost.toLocaleString("en-PK")} · recipe-based`,
+      },
+      {
+        id: "best",
+        label: "Best margin",
+        value: bestMargin?.margin ?? 0,
+        fmt: "pct",
+        good: "none",
+        sub: bestMargin ? `${bestMargin.item.name} · ${bestMargin.box}` : "No sales in this period",
+      },
+      {
+        id: "worst",
+        label: "Thinnest margin",
+        value: worstMargin?.margin ?? 0,
+        fmt: "pct",
+        good: "none",
+        sub: worstMargin ? `${worstMargin.item.name} · ${worstMargin.box}` : "No sales in this period",
+      },
+    ],
+    chart,
+    firstCol: "Item",
+    columns: [
+      { key: "qty", label: "Sold", fmt: "count", optional: true },
+      { key: "price", label: "Avg price", fmt: "money" },
+      { key: "unitCost", label: "Cost / plate", fmt: "money", muted: true },
+      { key: "cm", label: "Profit / plate", fmt: "money", optional: true },
+      { key: "cost", label: "Total cost", fmt: "money", muted: true, optional: true },
+      { key: "profit", label: "Total profit", fmt: "money", strong: true },
+      { key: "margin", label: "Margin", fmt: "pct" },
+      { key: "cls", label: "Action", fmt: "text" },
+      { key: "bucket", label: "Matrix", fmt: "text", optional: true },
+      { key: "dProfit", label: "vs before", fmt: "pct", delta: "profit" },
+    ],
+    rows,
+    total:
+      rows.length > 0
+        ? {
+            id: "total",
+            label: "Total",
+            cells: {
+              qty: totalQty,
+              price: Math.round(div(totalNet, totalQty)),
+              unitCost: Math.round(div(totalCost, totalQty)),
+              cm: Math.round(avgCm),
+              cost: totalCost,
+              profit: totalProfit,
+              margin: cur.totals.marginPct,
+              cls: "",
+              bucket: "",
+            },
+            prev: prev
+              ? {
+                  qty: prev.totals.qty,
+                  net: prev.totals.net,
+                  cost: prev.totals.cost,
+                  profit: prev.totals.net - prev.totals.cost,
+                }
+              : null,
+          }
+        : undefined,
+    note:
+      rows.length === 0
+        ? "No closed-order item sales recorded for these dates and filters."
+        : `${recipeEstimateNote(missingRecipes)} Menu matrix (popularity line ${(popLine * 100).toFixed(1)}% of plates, avg profit ${fmtSignedMoney(avgCm)}/plate): ${boxCounts.Protect} Protect (Star), ${boxCounts.Reprice} Reprice (Plowhorse), ${boxCounts.Promote} Promote (Puzzle), ${boxCounts.Remove} Remove (Dog).`,
+  };
+}
+
+/* ------------------------------------------------------------ modifiers */
+
+export function buildModifiersReport(db: PosDb, ctx: MenuReportCtx): ReportResult {
+  const cur = loadItemSalesAgg(db, ctx, ctx.range);
+  const prev = ctx.prevRange ? loadItemSalesAgg(db, ctx, ctx.prevRange) : null;
+  const categorySet = ctx.categories && ctx.categories.length > 0 ? new Set(ctx.categories) : null;
+
+  const sectionRows = db
+    .select({
+      id: menuSections.id,
+      addOnsJson: menuSections.addOnsJson,
+      deletedAt: menuSections.deletedAt,
+    })
+    .from(menuSections)
+    .all();
+
+  const offeringSectionIds = new Set<string>();
+  const offeredAddOnIdsBySection = new Map<string, Set<string>>();
+  for (const s of sectionRows) {
+    if (s.deletedAt !== null) continue;
+    if (categorySet && !categorySet.has(s.id)) continue;
+    const parsed = parseAddOns(s.addOnsJson);
+    if (parsed.length > 0) {
+      offeringSectionIds.add(s.id);
+      offeredAddOnIdsBySection.set(s.id, new Set(parsed.map((a) => a.id)));
+    }
+  }
+  for (const addOn of cur.addOns) {
+    offeringSectionIds.add(addOn.sectionId);
+  }
+
+  const catQtyBySection = new Map(cur.categories.map((c) => [c.sectionId, c.qty]));
+  let offeringDishQty = 0;
+  for (const secId of offeringSectionIds) {
+    offeringDishQty += catQtyBySection.get(secId) ?? 0;
+  }
+  if (offeringDishQty === 0) offeringDishQty = cur.totals.qty;
+
+  const prevByKey = new Map((prev?.addOns ?? []).map((a) => [a.key, a]));
+
+  const rows: Row[] = cur.addOns.map((addOn, idx) => {
+    const p = prevByKey.get(addOn.key);
+    const sectionQty = catQtyBySection.get(addOn.sectionId) ?? 0;
+    const offeredInSection = offeredAddOnIdsBySection.get(addOn.sectionId)?.has(addOn.id) ?? false;
+    const denom = sectionQty > 0 ? sectionQty : offeredInSection ? 0 : cur.totals.qty;
+    const attach = denom > 0 ? div(addOn.qty, denom) * 100 : 0;
+    const avgPrice = Math.round(div(addOn.gross, addOn.qty));
+    return {
+      id: addOn.key,
+      label: addOn.label,
+      sub: addOn.sectionLabel,
+      best: idx === 0 && addOn.qty > 0,
+      cells: {
+        qty: addOn.qty,
+        attach,
+        price: avgPrice,
+        net: addOn.gross,
+      },
+      prev: prev ? { qty: p?.qty ?? 0, net: p?.gross ?? 0 } : null,
+    };
+  });
+
+  const totalQty = cur.addOns.reduce((s, a) => s + a.qty, 0);
+  const totalNet = cur.addOns.reduce((s, a) => s + a.gross, 0);
+  const prevTotalQty = prev ? prev.addOns.reduce((s, a) => s + a.qty, 0) : null;
+  const prevTotalNet = prev ? prev.addOns.reduce((s, a) => s + a.gross, 0) : null;
+  const overallAttach = offeringDishQty > 0 ? div(totalQty, offeringDishQty) * 100 : 0;
+  const topByNet = [...cur.addOns].sort(
+    (a, b) => b.gross - a.gross || b.qty - a.qty || a.label.localeCompare(b.label),
+  )[0];
+
+  const top12 = cur.addOns.slice(0, 12);
+  const chart: ChartSpec | undefined =
+    top12.length > 0
+      ? {
+          labels: top12.map((a) => a.label),
+          subs: top12.map((a) => a.sectionLabel),
+          metrics: [
+            { key: "qty", label: "Times added", fmt: "count" },
+            { key: "net", label: "Add-on sales", fmt: "money" },
+          ],
+          cur: {
+            qty: top12.map((a) => a.qty),
+            net: top12.map((a) => a.gross),
+          },
+          prev: prev
+            ? {
+                qty: top12.map((a) => prevByKey.get(a.key)?.qty ?? 0),
+                net: top12.map((a) => prevByKey.get(a.key)?.gross ?? 0),
+              }
+            : null,
+          best: top12[0].qty > 0 ? 0 : undefined,
+        }
+      : undefined;
+
+  return {
+    live: true,
+    kpis: [
+      {
+        id: "qty",
+        label: "Add-ons sold",
+        value: totalQty,
+        prev: prevTotalQty,
+        fmt: "count",
+        metric: "qty",
+        sub:
+          totalQty > 0
+            ? `${cur.addOns.length} distinct modifier${cur.addOns.length === 1 ? "" : "s"}`
+            : "No add-ons sold",
+      },
+      {
+        id: "net",
+        label: "Add-on sales",
+        value: totalNet,
+        prev: prevTotalNet,
+        fmt: "money",
+        metric: "net",
+        sub: totalNet > 0 ? "included in item net sales" : "No paid add-ons sold",
+      },
+      {
+        id: "attach",
+        label: "Attach rate",
+        value: overallAttach,
+        fmt: "pct",
+        good: "none",
+        sub:
+          offeringDishQty > 0
+            ? `per 100 dishes across ${offeringDishQty.toLocaleString("en-PK")} plates`
+            : "No dishes sold in this period",
+      },
+      {
+        id: "top",
+        label: "Earns the most",
+        value: topByNet?.gross ?? 0,
+        fmt: "money",
+        good: "none",
+        sub: topByNet ? `${topByNet.label} · ${topByNet.sectionLabel}` : "No add-ons sold",
+      },
+    ],
+    chart,
+    firstCol: "Add-on",
+    columns: [
+      { key: "qty", label: "Times added", fmt: "count", strong: true },
+      { key: "attach", label: "Attach rate", fmt: "pct" },
+      { key: "price", label: "Avg price", fmt: "money", optional: true },
+      { key: "net", label: "Add-on sales", fmt: "money" },
+      { key: "dQty", label: "vs before", fmt: "pct", delta: "qty" },
+      { key: "share", label: "Share", fmt: "pct", share: "qty" },
+    ],
+    rows,
+    total:
+      rows.length > 0
+        ? {
+            id: "total",
+            label: "Total",
+            cells: {
+              qty: totalQty,
+              attach: overallAttach,
+              price: Math.round(div(totalNet, totalQty)),
+              net: totalNet,
+            },
+            prev: prev ? { qty: prevTotalQty ?? 0, net: prevTotalNet ?? 0 } : null,
+          }
+        : undefined,
+    note:
+      rows.length === 0
+        ? "No add-ons or modifiers were recorded on closed-order lines for these dates and filters."
+        : "Live modifiers read from order_lines.add_ons_json on kept (non-voided) closed-order lines. Attach rate = times added per 100 sold dishes in that section. Add-on revenue is already included inside order line unit prices (not added on top). Free add-ons (Rs 0) are counted.",
+  };
+}
+
+/* ------------------------------------------------------------ deal-sales */
+
+interface RawDealPart {
+  itemId: string;
+  variantId?: string;
+  qty: number;
+}
+
+interface RawVariant {
+  id: string;
+  label: string;
+  price: number;
+}
+
+function parseDealParts(raw: string | null | undefined): RawDealPart[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is RawDealPart =>
+        x !== null &&
+        typeof x === "object" &&
+        typeof (x as RawDealPart).itemId === "string" &&
+        typeof (x as RawDealPart).qty === "number" &&
+        Number.isFinite((x as RawDealPart).qty) &&
+        (x as RawDealPart).qty > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseVariants(raw: string | null | undefined): RawVariant[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is RawVariant =>
+        x !== null &&
+        typeof x === "object" &&
+        typeof (x as RawVariant).id === "string" &&
+        typeof (x as RawVariant).price === "number" &&
+        Number.isFinite((x as RawVariant).price),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function buildDealSalesReport(db: PosDb, ctx: MenuReportCtx): ReportResult {
+  const cur = loadItemSalesAgg(db, ctx, ctx.range);
+  const prev = ctx.prevRange ? loadItemSalesAgg(db, ctx, ctx.prevRange) : null;
+  const categorySet = ctx.categories && ctx.categories.length > 0 ? new Set(ctx.categories) : null;
+
+  const dealMenuRows = db
+    .select({
+      id: menuItems.id,
+      name: menuItems.name,
+      basePrice: menuItems.basePrice,
+      dealPartsJson: menuItems.dealPartsJson,
+      deletedAt: menuItems.deletedAt,
+      sectionId: menuSections.id,
+      sectionLabel: menuSections.label,
+      sectionDeletedAt: menuSections.deletedAt,
+    })
+    .from(menuItems)
+    .leftJoin(menuSections, eq(menuItems.sectionId, menuSections.id))
+    .where(eq(menuItems.isDeal, 1))
+    .all();
+
+  const partIds = new Set<string>();
+  const parsedPartsByDeal = new Map<string, RawDealPart[]>();
+  for (const d of dealMenuRows) {
+    const parts = parseDealParts(d.dealPartsJson);
+    parsedPartsByDeal.set(d.id, parts);
+    for (const part of parts) {
+      partIds.add(part.itemId);
+    }
+  }
+
+  const partItemMap = new Map<
+    string,
+    { name: string; basePrice: number; variants: RawVariant[] }
+  >();
+  for (const idChunk of chunkIds([...partIds])) {
+    const rows = db
+      .select({
+        id: menuItems.id,
+        name: menuItems.name,
+        basePrice: menuItems.basePrice,
+        variantsJson: menuItems.variantsJson,
+      })
+      .from(menuItems)
+      .where(inArray(menuItems.id, idChunk))
+      .all();
+    for (const row of rows) {
+      partItemMap.set(row.id, {
+        name: row.name,
+        basePrice: Math.max(0, row.basePrice),
+        variants: parseVariants(row.variantsJson),
+      });
+    }
+  }
+
+  interface DealEntry {
+    id: string;
+    name: string;
+    sectionLabel: string;
+    partsSummary: string;
+    qty: number;
+    avgUnitPrice: number;
+    gross: number;
+    net: number;
+    worthPerUnit: number;
+    worthTotal: number;
+    saved: number;
+    offPct: number;
+    pctOfNetSales: number;
+    hasComponents: boolean;
+  }
+
+  const deals: DealEntry[] = [];
+  const seenIds = new Set<string>();
+  let dealsWithoutParts = 0;
+
+  for (const d of dealMenuRows) {
+    const sectionActive = d.sectionId !== null && d.sectionDeletedAt === null;
+    const secId = sectionActive ? d.sectionId! : CUSTOM_SECTION_ID;
+    const secLabel = sectionActive
+      ? (d.sectionLabel?.trim() || CUSTOM_SECTION_LABEL)
+      : CUSTOM_SECTION_LABEL;
+    if (categorySet && !categorySet.has(secId)) continue;
+
+    const sold = cur.byKey.get(d.id);
+    const qty = sold?.qty ?? 0;
+    // Include active deals even with 0 sold, and deleted deals only if they had closed sales in range.
+    if (d.deletedAt !== null && qty <= 0) continue;
+
+    seenIds.add(d.id);
+    const parts = parsedPartsByDeal.get(d.id) ?? [];
+    let worthPerUnit = 0;
+    const partLabels: string[] = [];
+    for (const part of parts) {
+      const comp = partItemMap.get(part.itemId);
+      if (!comp) continue;
+      const variant = part.variantId
+        ? comp.variants.find((v) => v.id === part.variantId)
+        : undefined;
+      const unitWorth = Math.max(0, Math.round(variant ? variant.price : comp.basePrice));
+      const pQty = Math.max(1, Math.round(part.qty));
+      worthPerUnit += unitWorth * pQty;
+      partLabels.push(
+        `${pQty}× ${comp.name}${variant?.label ? ` (${variant.label})` : ""}`,
+      );
+    }
+
+    const hasComponents = worthPerUnit > 0;
+    if (!hasComponents && qty > 0) dealsWithoutParts += 1;
+
+    const gross = sold?.gross ?? 0;
+    const net = sold?.net ?? 0;
+    const avgUnitPrice = qty > 0 ? Math.round(div(gross, qty)) : Math.max(0, d.basePrice);
+    const worthTotal = hasComponents ? qty * worthPerUnit : 0;
+    // Exact integer PKR discount given vs à-la-carte value (worth - unitPrice across all redemptions).
+    const saved = hasComponents ? worthTotal - gross : 0;
+    const offPct = worthTotal > 0 ? div(saved, worthTotal) * 100 : 0;
+    const pctOfNetSales = cur.totals.net > 0 ? div(net, cur.totals.net) * 100 : 0;
+
+    deals.push({
+      id: d.id,
+      name: d.name,
+      sectionLabel: secLabel,
+      partsSummary: partLabels.length > 0 ? partLabels.join(" + ") : secLabel,
+      qty,
+      avgUnitPrice,
+      gross,
+      net,
+      worthPerUnit,
+      worthTotal,
+      saved,
+      offPct,
+      pctOfNetSales,
+      hasComponents,
+    });
+  }
+
+  for (const item of cur.items) {
+    if (!item.isDeal || seenIds.has(item.key)) continue;
+    dealsWithoutParts += 1;
+    deals.push({
+      id: item.key,
+      name: item.name,
+      sectionLabel: item.sectionLabel,
+      partsSummary: item.sectionLabel,
+      qty: item.qty,
+      avgUnitPrice: item.qty > 0 ? Math.round(div(item.gross, item.qty)) : 0,
+      gross: item.gross,
+      net: item.net,
+      worthPerUnit: 0,
+      worthTotal: 0,
+      saved: 0,
+      offPct: 0,
+      pctOfNetSales: cur.totals.net > 0 ? div(item.net, cur.totals.net) * 100 : 0,
+      hasComponents: false,
+    });
+  }
+
+  deals.sort((a, b) => b.net - a.net || b.qty - a.qty || a.name.localeCompare(b.name));
+
+  const rows: Row[] = deals.map((d, idx) => {
+    const p = prev?.byKey.get(d.id);
+    return {
+      id: d.id,
+      label: d.name,
+      sub: d.partsSummary,
+      best: idx === 0 && d.net > 0,
+      cells: {
+        qty: d.qty,
+        price: d.avgUnitPrice,
+        worth: d.hasComponents ? d.worthPerUnit : "—",
+        net: d.net,
+        saved: d.hasComponents ? d.saved : 0,
+        off: d.hasComponents && d.qty > 0 ? d.offPct : 0,
+        pctSales: d.pctOfNetSales,
+      },
+      prev: prev ? { qty: p?.qty ?? 0, net: p?.net ?? 0 } : null,
+      tones:
+        d.hasComponents && d.qty > 0 && d.saved < 0
+          ? { saved: "warn" as Tone, off: "warn" as Tone }
+          : undefined,
+    };
+  });
+
+  const totalQty = deals.reduce((s, d) => s + d.qty, 0);
+  const totalGross = deals.reduce((s, d) => s + d.gross, 0);
+  const totalNet = deals.reduce((s, d) => s + d.net, 0);
+  const totalWorth = deals.reduce((s, d) => s + d.worthTotal, 0);
+  const totalSaved = deals.reduce((s, d) => s + d.saved, 0);
+  const totalOffPct = totalWorth > 0 ? div(totalSaved, totalWorth) * 100 : 0;
+  const totalPctOfNetSales = cur.totals.net > 0 ? div(totalNet, cur.totals.net) * 100 : 0;
+  const prevTotalQty = prev ? prev.deals.qty : null;
+  const prevTotalNet = prev ? prev.deals.net : null;
+  const prevPctOfNetSales =
+    prev && prev.totals.net > 0 ? div(prev.deals.net, prev.totals.net) * 100 : null;
+
+  const hasChartData = deals.some((d) => d.net > 0 || d.qty > 0);
+  const chartDeals = deals.slice(0, 12);
+  const chart: ChartSpec | undefined = hasChartData
+    ? {
+        labels: buildShortLabels(chartDeals.map((d) => d.name)),
+        metrics: [
+          { key: "net", label: "Deal net sales", fmt: "money" },
+          { key: "qty", label: "Deals sold", fmt: "count" },
+        ],
+        cur: {
+          net: chartDeals.map((d) => d.net),
+          qty: chartDeals.map((d) => d.qty),
+        },
+        prev: prev
+          ? {
+              net: chartDeals.map((d) => prev.byKey.get(d.id)?.net ?? 0),
+              qty: chartDeals.map((d) => prev.byKey.get(d.id)?.qty ?? 0),
+            }
+          : null,
+        best: chartDeals[0].net > 0 ? 0 : undefined,
+      }
+    : undefined;
+
+  return {
+    live: true,
+    kpis: [
+      {
+        id: "net",
+        label: "Deal net sales",
+        value: totalNet,
+        prev: prevTotalNet,
+        fmt: "money",
+        metric: "net",
+        sub: totalQty > 0 ? `${totalQty.toLocaleString("en-PK")} redeemed` : "No deals sold",
+      },
+      {
+        id: "qty",
+        label: "Deals sold",
+        value: totalQty,
+        prev: prevTotalQty,
+        fmt: "count",
+        metric: "qty",
+        sub: `${deals.length} deal${deals.length === 1 ? "" : "s"} tracked`,
+      },
+      {
+        id: "share",
+        label: "Of net sales",
+        value: totalPctOfNetSales,
+        prev: prevPctOfNetSales,
+        fmt: "pct",
+        good: "none",
+        sub:
+          cur.totals.net > 0
+            ? `of Rs ${cur.totals.net.toLocaleString("en-PK")} item net sales`
+            : "No closed sales in this period",
+      },
+      {
+        id: "saved",
+        label: "Discount vs à la carte",
+        value: totalSaved,
+        fmt: "money",
+        good: "none",
+        sub:
+          totalWorth > 0
+            ? `${totalOffPct.toFixed(1)}% off à-la-carte value`
+            : "No deal components configured",
+      },
+    ],
+    chart,
+    firstCol: "Deal",
+    columns: [
+      { key: "qty", label: "Sold", fmt: "count" },
+      { key: "price", label: "Deal price", fmt: "money", optional: true },
+      { key: "worth", label: "À la carte", fmt: "money", muted: true, optional: true },
+      { key: "net", label: "Deal net sales", fmt: "money", strong: true },
+      { key: "saved", label: "Discount vs menu", fmt: "money", muted: true, optional: true },
+      { key: "off", label: "Off à la carte", fmt: "pct", optional: true },
+      { key: "pctSales", label: "% of net sales", fmt: "pct" },
+      { key: "dNet", label: "vs before", fmt: "pct", delta: "net" },
+    ],
+    rows,
+    total:
+      rows.length > 0 && totalQty > 0
+        ? {
+            id: "total",
+            label: "Total",
+            cells: {
+              qty: totalQty,
+              price: Math.round(div(totalGross, totalQty)),
+              worth: totalWorth > 0 ? Math.round(div(totalWorth, totalQty)) : "—",
+              net: totalNet,
+              saved: totalSaved,
+              off: totalOffPct,
+              pctSales: totalPctOfNetSales,
+            },
+            prev: prev ? { qty: prevTotalQty ?? 0, net: prevTotalNet ?? 0 } : null,
+          }
+        : undefined,
+    note:
+      deals.length === 0
+        ? "No deal items (is_deal = 1) matched these dates and filters."
+        : `Live deal redemptions from closed orders (menu_items.is_deal = 1). À-la-carte worth is computed from deal_parts_json component prices; discount vs menu = worth − recorded unit price. Share is % of closed-order item net sales.${
+            dealsWithoutParts > 0
+              ? ` ${dealsWithoutParts} sold deal${dealsWithoutParts === 1 ? " has" : "s have"} no valid deal_parts_json components (à-la-carte discount shown as Rs 0).`
+              : ""
+          }`,
+  };
+}
