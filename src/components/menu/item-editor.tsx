@@ -328,6 +328,17 @@ export function ItemEditor({ item, onDone, onClose }: { item: MenuItem; onDone: 
           <Label htmlFor="it-desc">Description</Label>
           <Textarea id="it-desc" value={d.description ?? ""} onChange={(e) => set("description", e.target.value)} placeholder="Short line shown on the POS" className="min-h-14 resize-none rounded-xl" />
         </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="it-aliases">Search aliases <span className="font-normal text-muted-foreground">(optional)</span></Label>
+          <Input
+            id="it-aliases"
+            value={d.aliases ?? ""}
+            onChange={(e) => set("aliases", e.target.value)}
+            placeholder="e.g. chai, patti, green tea"
+            className="h-10 rounded-xl"
+          />
+          <p className="text-[11.5px] text-muted-foreground">Extra Roman-Urdu or shorthand names so cashiers find it faster.</p>
+        </div>
 
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1.5">

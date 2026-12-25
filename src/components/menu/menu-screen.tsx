@@ -11,8 +11,11 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useMediaQuery } from "@/hooks/use-mobile";
 import { useMenu, costOf, marginOf } from "./menu-store";
 import { ItemEditor, blankItem } from "./item-editor";
+import { MenuSuggestionsPanel } from "./menu-suggestions";
 import { PriceDialog } from "./price-dialog";
 import { DealScreen } from "@/components/items/deal-screen";
+import { useMenuSuggestions } from "@/hooks/use-insights";
+import { matchesDishQuery } from "@/lib/dish-search";
 import { type CategoryId, type MenuItem } from "@/lib/menu-data";
 import { useSections } from "@/lib/menu-sections";
 import { fmt } from "@/lib/format";
@@ -56,6 +59,8 @@ function MarginBadge({ item }: { item: MenuItem }) {
 export function MenuScreen() {
   const { items, isLoading, isError, error, refetch, toggleSoldOut, togglePopular } = useMenu();
   const sections = useSections();
+  const suggestionsQuery = useMenuSuggestions();
+  const starIdSet = new Set(suggestionsQuery.data?.starIds ?? []);
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [cat, setCat] = useState<CategoryId | "all">("all");
   const [filter, setFilter] = useState<Filter>("all");
@@ -64,10 +69,9 @@ export function MenuScreen() {
   const [editing, setEditing] = useState<{ id: string } | { draft: MenuItem; key: number } | null>(null);
   const [editingDeal, setEditingDeal] = useState<MenuItem | null>(null);
 
-  const q = query.trim().toLowerCase();
   const shown = items.filter((i) => {
     if (cat !== "all" && i.category !== cat) return false;
-    if (q && !i.name.toLowerCase().includes(q)) return false;
+    if (query.trim() && !matchesDishQuery(i, query)) return false;
     if (filter === "available") return !i.soldOut;
     if (filter === "soldout") return !!i.soldOut;
     if (filter === "popular") return !!i.popular;
@@ -114,7 +118,7 @@ export function MenuScreen() {
 
   if (editingDeal) {
     return (
-      <div className="flex h-[calc(100svh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
+      <div className="flex h-[calc(100dvh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100dvh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
         <DealScreen
           key={editingDeal.id}
           editing={editingDeal}
@@ -126,8 +130,8 @@ export function MenuScreen() {
   }
 
   return (
-    <div className="flex h-[calc(100svh-4rem)] min-h-0 md:h-[calc(100svh-1.25rem)]">
-      <div className="flex min-w-0 flex-1 flex-col overflow-y-auto md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
+    <div className="flex h-[calc(100dvh-4rem)] min-h-0 md:h-[calc(100dvh-1.25rem)]">
+      <div className="flex min-w-0 flex-1 flex-col overflow-y-auto pb-[max(1.5rem,env(safe-area-inset-bottom))] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
         <div className="space-y-5 p-4 sm:p-6 md:px-px md:pt-px">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <ScreenHeading trail={[{ label: "Restaurant" }, { label: "Menu pricing" }]} title="Menu pricing" description="All branches · one menu" />
@@ -191,6 +195,8 @@ export function MenuScreen() {
             ))}
           </div>
 
+          <MenuSuggestionsPanel />
+
           {/* categories; pulled out on the left only, so the row ends with the page instead of pushing it sideways */}
           <div className="-ml-1 flex gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none]">
             {[{ id: "all" as const, label: "All dishes", emoji: "🍽️" }, ...sections].map((c) => {
@@ -217,14 +223,14 @@ export function MenuScreen() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="relative w-full max-w-xs">
               <Search className={`${SEARCH_FIELD_ICON}`} />
-              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search dishes" className={`${SEARCH_FIELD} h-10 pr-4`} />
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search dishes (e.g. chai, roti)" className={`${SEARCH_FIELD} h-10 pr-4`} />
             </label>
-            <div className="flex gap-1 rounded-full bg-muted p-1">
+            <div className="flex max-w-full gap-1 overflow-x-auto rounded-full bg-muted p-1 [scrollbar-width:none]">
               {FILTERS.map((f) => (
                 <button
                   key={f.id}
                   onClick={() => setFilter(f.id)}
-                  className={cn("relative h-8 rounded-full px-3 text-xs font-medium text-muted-foreground", filter === f.id && "text-foreground")}
+                  className={cn("relative h-8 shrink-0 rounded-full px-3 text-xs font-medium whitespace-nowrap text-muted-foreground", filter === f.id && "text-foreground")}
                 >
                   {filter === f.id && <motion.span layoutId="menu-filter" className="absolute inset-0 rounded-full bg-background shadow-sm" transition={{ type: "spring", stiffness: 500, damping: 38 }} />}
                   <span className="relative">{f.label}</span>
@@ -267,7 +273,14 @@ export function MenuScreen() {
                               {i.emoji}
                             </span>
                             <div className="min-w-0">
-                              <p className={cn("truncate font-medium", !i.soldOut && "text-foreground")}>{i.name}</p>
+                              <p className={cn("flex items-center gap-1.5 truncate font-medium", !i.soldOut && "text-foreground")}>
+                                <span className="truncate">{i.name}</span>
+                                {starIdSet.has(i.id) && (
+                                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#ecfdf3] px-1.5 py-0.5 text-[10px] font-semibold text-[#15803d] dark:bg-green-500/15 dark:text-[#4ade80]">
+                                    <Star className="size-2.5 fill-current" /> Star
+                                  </span>
+                                )}
+                              </p>
                               <p className="truncate text-xs text-muted-foreground">
                                 {sections.find((c) => c.id === i.category)?.label ?? i.category}
                                 {i.deal?.length ? " · Deal" : ""}
@@ -378,7 +391,7 @@ export function MenuScreen() {
       </aside>
 
       <Sheet open={!!editor && !isDesktop} onOpenChange={(o) => !o && setEditing(null)}>
-        <SheetContent side="bottom" className="max-h-[92svh] gap-0 rounded-t-3xl p-0 lg:hidden">
+        <SheetContent side="bottom" className="max-h-[92dvh] gap-0 overflow-y-auto overscroll-contain rounded-t-3xl p-0 lg:hidden">
           <SheetTitle className="sr-only">Edit dish</SheetTitle>
           {editor}
         </SheetContent>

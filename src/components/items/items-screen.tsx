@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { AlertCircle, Check, Flame, Gift, LayoutGrid, List, Minus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Trash2, Undo2, X } from "lucide-react";
+import { AlertCircle, Check, Flame, Gift, LayoutGrid, List, Minus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Star, Trash2, Undo2, X } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -10,7 +10,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Pager } from "@/components/pager";
 import { useMenu } from "@/components/menu/menu-store";
+import { MenuSuggestionsPanel } from "@/components/menu/menu-suggestions";
 import { DishImage } from "@/components/terminal/dish-image";
+import { useMenuSuggestions } from "@/hooks/use-insights";
+import { matchesDishQuery } from "@/lib/dish-search";
 import { type CategoryId, type MenuItem } from "@/lib/menu-data";
 import { sectionLabel, useSections, swapSections } from "@/lib/menu-sections";
 import { fmt } from "@/lib/format";
@@ -31,7 +34,7 @@ type View = "grid" | "list";
  * Catalogue card: the dish photo fills the card; name, description, price and the on-sale switch sit
  * on a dark fade at the foot. Hovering shows a three-dot button for edit and delete.
  */
-function ItemCard({ item, onToggleSold, onEdit, onDelete }: { item: MenuItem; onToggleSold: () => void; onEdit: () => void; onDelete: () => void }) {
+function ItemCard({ item, isStar, onToggleSold, onEdit, onDelete }: { item: MenuItem; isStar?: boolean; onToggleSold: () => void; onEdit: () => void; onDelete: () => void }) {
   return (
     <motion.article
       layout
@@ -50,9 +53,14 @@ function ItemCard({ item, onToggleSold, onEdit, onDelete }: { item: MenuItem; on
       />
       <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 -z-10 h-[62%] bg-gradient-to-t from-black/90 via-black/55 to-transparent" />
 
-      {/* top: sold out, and the actions button on hover */}
+      {/* top: sold out, star, deal, and the actions button on hover */}
       <div className="absolute inset-x-3 top-3 flex items-start gap-1.5">
         {item.soldOut && <span className="flex h-7 items-center rounded-full bg-[#dc2626]/90 px-2.5 text-[12px] font-semibold text-white backdrop-blur-md">Sold out</span>}
+        {!item.soldOut && isStar && (
+          <span className="flex h-7 items-center gap-1 rounded-full bg-[#15803d]/90 px-2.5 text-[11.5px] font-semibold text-white backdrop-blur-md">
+            <Star className="size-3 fill-current" /> Star
+          </span>
+        )}
         {item.deal && !item.soldOut && (
           <span className="flex h-7 items-center gap-1 rounded-full bg-[#ea580c] px-2.5 text-[12px] font-semibold text-white">
             <Gift className="size-3.5" /> Deal
@@ -122,12 +130,14 @@ function Tick({ state, label, onClick, className }: { state: boolean | "mixed"; 
 
 function ItemRow({
   item,
+  isStar,
   onToggleSold,
   picked,
   picking,
   onPick,
 }: {
   item: MenuItem;
+  isStar?: boolean;
   onToggleSold: () => void;
   picked: boolean;
   /** some row is picked, so every checkbox stays visible */
@@ -161,7 +171,12 @@ function ItemRow({
           <DishImage id={item.id} emoji={item.emoji} alt={item.name} className={cn("size-11 shrink-0 rounded-xl", item.soldOut && "grayscale")} emojiClass="text-xl" />
           <div className="min-w-0 leading-tight">
             <p className="flex items-center gap-1.5 truncate text-[13.5px] font-semibold">
-              {item.name}
+              <span className="truncate">{item.name}</span>
+              {isStar && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[#ecfdf3] px-1.5 py-0.5 text-[10px] font-semibold text-[#15803d] dark:bg-green-500/15 dark:text-[#4ade80]">
+                  <Star className="size-2.5 fill-current" /> Star
+                </span>
+              )}
             </p>
             <p className="truncate text-[12px] text-[#a1a1aa]">{item.description ?? "—"}</p>
           </div>
@@ -248,6 +263,8 @@ export function ItemsScreen() {
   // the item waiting on the delete confirmation
   const [confirming, setConfirming] = useState<string[]>([]);
   const sections = useSections();
+  const suggestionsQuery = useMenuSuggestions();
+  const starIdSet = useMemo(() => new Set(suggestionsQuery.data?.starIds ?? []), [suggestionsQuery.data?.starIds]);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<MenuItem | null>(null);
   const [dealing, setDealing] = useState(false);
@@ -260,8 +277,11 @@ export function ItemsScreen() {
   const listRef = useRef<HTMLDivElement>(null);
 
   const matches = useMemo(() => {
-    const t = query.trim().toLowerCase();
-    return items.filter((i) => (cat === "all" || i.category === cat) && (!t || `${i.name} ${i.description ?? ""} ${i.station}`.toLowerCase().includes(t)));
+    return items.filter(
+      (i) =>
+        (cat === "all" || i.category === cat) &&
+        (!query.trim() || matchesDishQuery({ ...i, category: `${i.category} ${i.station}` }, query)),
+    );
   }, [items, cat, query]);
 
   // pagination, shared by Grid and List: back to page 1 whenever the filter changes
@@ -405,7 +425,7 @@ export function ItemsScreen() {
 
   if (dealing || editing?.deal) {
     return (
-      <div className="flex h-[calc(100svh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
+      <div className="flex h-[calc(100dvh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100dvh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
         <DealScreen
           key={editing?.id ?? "new-deal"}
           editing={editing ?? undefined}
@@ -430,7 +450,7 @@ export function ItemsScreen() {
 
   if (adding || editing) {
     return (
-      <div className="flex h-[calc(100svh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
+      <div className="flex h-[calc(100dvh-4rem)] min-h-0 flex-col overflow-hidden md:h-[calc(100dvh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] md:[clip-path:inset(5.5rem_0_0_0_round_22px)]">
         <AddItemScreen
           // a fresh form for each dish
           key={editing?.id ?? "new"}
@@ -456,8 +476,8 @@ export function ItemsScreen() {
   }
 
   return (
-    <div className="flex h-[calc(100svh-4rem)] min-h-0 flex-col md:h-[calc(100svh-1.25rem)]">
-      <div className="min-h-0 flex-1 overflow-y-auto md:pt-[5.5rem] md:scroll-pt-[5.5rem] [scrollbar-width:thin]">
+    <div className="flex h-[calc(100dvh-4rem)] min-h-0 flex-col md:h-[calc(100dvh-1.25rem)]">
+      <div className="min-h-0 flex-1 overflow-y-auto pb-[max(1.5rem,env(safe-area-inset-bottom))] md:pt-[5.5rem] md:scroll-pt-[5.5rem] [scrollbar-width:thin]">
         <div className="space-y-5 p-4 sm:p-6 md:px-px md:pt-px">
           {/* heading */}
           <div className="flex flex-wrap items-end justify-between gap-4">
@@ -519,6 +539,8 @@ export function ItemsScreen() {
 
           <CategorySlider options={sliderOptions} value={cat} onChange={(id) => setCat(id as CategoryId | "all")} onSwap={(a, b) => swapSections(a as CategoryId, b as CategoryId)} />
 
+          <MenuSuggestionsPanel compact />
+
           {/* items: an @container for the grid's column count, shared by Grid and List */}
           <div ref={listRef} className="@container scroll-mt-5">
           {isLoading ? (
@@ -571,7 +593,7 @@ export function ItemsScreen() {
               <div key={cur} className="grid grid-cols-2 gap-4 @[600px]:grid-cols-3 @[780px]:grid-cols-4 @[1100px]:grid-cols-5 @[1600px]:grid-cols-6 @[1950px]:grid-cols-7">
                 <AnimatePresence mode="popLayout">
                   {shown.map((i) => (
-                    <ItemCard key={i.id} item={i} onToggleSold={() => toggleSoldOut(i.id)} onEdit={() => setEditing(i)} onDelete={() => setConfirming([i.id])} />
+                    <ItemCard key={i.id} item={i} isStar={starIdSet.has(i.id)} onToggleSold={() => toggleSoldOut(i.id)} onEdit={() => setEditing(i)} onDelete={() => setConfirming([i.id])} />
                   ))}
                 </AnimatePresence>
               </div>
@@ -640,6 +662,7 @@ export function ItemsScreen() {
                     <ItemRow
                       key={i.id}
                       item={i}
+                      isStar={starIdSet.has(i.id)}
                       onToggleSold={() => toggleSoldOut(i.id)}
                       picked={picked.has(i.id)}
                       picking={pickedShown.length > 0}

@@ -48,6 +48,7 @@ import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { ParBar, StatusChip } from "./stock-bits";
 import { StockStatCards } from "./stock-stat-cards";
+import { SmartReorderStrip } from "./smart-reorder-strip";
 import { AddStockDialog, FIELD, Suffix, type CustomUnit } from "./add-stock-dialog";
 import { EditStockDialog } from "./edit-stock-dialog";
 import { ItemDetailSheet } from "./item-detail-sheet";
@@ -378,7 +379,7 @@ function StockBody() {
 
   if (!stockApi.isLive) {
     return (
-      <div data-stock-scroll className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
+      <div data-stock-scroll className="h-[calc(100dvh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100dvh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
         <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <ScreenHeading
@@ -441,7 +442,7 @@ function StockBody() {
   }
 
   return (
-    <div data-stock-scroll className="h-[calc(100svh-4rem)] min-h-0 overflow-y-auto md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
+    <div data-stock-scroll className="h-[calc(100dvh-4rem)] min-h-0 overflow-y-auto pb-[max(1.5rem,env(safe-area-inset-bottom))] md:h-[calc(100dvh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem]">
       <div className="@container p-4 sm:p-6 md:px-px md:pt-px">
         {/* header */}
         <div className="flex flex-wrap items-end justify-between gap-4">
@@ -477,6 +478,9 @@ function StockBody() {
 
         {/* summary cards */}
         <StockStatCards stock={stock} lowStockPct={stockApi.lowStockPct} className="mt-4" />
+
+        {/* smart reorder & 1-tap draft PO approval */}
+        <SmartReorderStrip canWrite={stockApi.canWrite} className="mt-4" />
 
         {/* search and filters */}
         <div className="mt-6 flex flex-wrap items-center gap-2.5">
@@ -598,22 +602,27 @@ function StockBody() {
                   ))}
                   {!rows.length && (
                     <tr>
-                      <td colSpan={9} className="py-16 text-center text-[13.5px] text-muted-foreground">
-                        {stock.length === 0 ? (
-                          <>
-                            No stock items yet.{" "}
-                            <button type="button" className="font-medium text-[#c2410c] hover:underline dark:text-[#fdba74]" onClick={() => (setReceiveId(undefined), setAdding(true))}>
-                              Add your first item
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            Nothing matches.{" "}
-                            <button type="button" className="font-medium text-[#c2410c] hover:underline dark:text-[#fdba74]" onClick={clearFilters}>
-                              Show all stock
-                            </button>
-                          </>
-                        )}
+                      <td colSpan={9} className="py-16 text-center">
+                        <div className="mx-auto flex max-w-xs flex-col items-center gap-2.5">
+                          <span className="grid size-11 place-items-center rounded-2xl bg-[#f5f3f0] text-[#78716c] dark:bg-white/[0.06] dark:text-white/60">
+                            {stock.length === 0 ? <PackagePlus className="size-5" /> : <Search className="size-5" />}
+                          </span>
+                          <p className="text-[14px] font-semibold text-foreground">
+                            {stock.length === 0 ? "No stock items yet" : "Nothing matches your filters"}
+                          </p>
+                          <p className="text-[12.5px] text-muted-foreground">
+                            {stock.length === 0
+                              ? "Add your first ingredient to start tracking levels and smart reorders."
+                              : "Try clearing the search or picking a different status or supplier."}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => (stock.length === 0 ? (setReceiveId(undefined), setAdding(true)) : clearFilters())}
+                            className="mt-1 inline-flex h-9 items-center rounded-full border border-[#e7e1da] bg-white px-4 text-[12.5px] font-semibold text-foreground transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f3efeb] active:scale-[0.97] dark:border-white/10 dark:bg-white/[0.06]"
+                          >
+                            {stock.length === 0 ? "Add your first item" : "Show all stock"}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   )}
@@ -1105,6 +1114,23 @@ function PurchaseOrdersDialog({
     }
   };
 
+  const approveDraftPo = async (po: PurchaseOrderView) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiPost<{ purchaseOrder: PurchaseOrderView }>(
+        `/api/purchase-orders/${encodeURIComponent(po.id)}/approve`,
+        {},
+      );
+      toast.success(`${res.purchaseOrder.poNo} approved & marked ordered`);
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof ApiClientError ? err.message : "Could not approve purchase order");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <>
       <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -1246,7 +1272,7 @@ function PurchaseOrdersDialog({
             )
           )}
 
-          <div className="mt-4 min-h-0 flex-1 space-y-2.5 overflow-y-auto">
+          <div className="mt-4 min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain">
             {purchaseOrders.length === 0 ? (
               <p className="rounded-2xl border border-dashed py-8 text-center text-[13.5px] text-muted-foreground">
                 No purchase orders yet.
@@ -1281,7 +1307,17 @@ function PurchaseOrdersDialog({
                           · <b className="font-semibold text-foreground">{rs(po.totalAmount)}</b>
                         </p>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {canWrite && po.status === "draft" && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void approveDraftPo(po)}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#15803d] px-3.5 text-[12.5px] font-semibold text-white transition-[transform,background-color,opacity] duration-150 ease-[var(--ease-out)] hover:bg-[#166534] active:scale-[0.97] disabled:opacity-50"
+                          >
+                            <Check className="size-3.5" strokeWidth={2.5} /> Approve &amp; order
+                          </button>
+                        )}
                         {canWrite && canCancel && (
                           <button
                             type="button"
