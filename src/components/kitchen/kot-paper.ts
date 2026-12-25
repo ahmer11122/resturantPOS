@@ -14,6 +14,24 @@ export const PAPER: CSSProperties = {
   mask: "conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) bottom/10px 6px repeat-x, linear-gradient(#000 0 0) top/100% calc(100% - 6px) no-repeat",
 };
 
+export type TicketTone = "ok" | "warn" | "late" | "ready" | "void";
+
+const PAPER_BG: Record<TicketTone, string> = {
+  ok: "var(--kot-paper)",
+  warn: "var(--kot-paper-warn)",
+  late: "var(--kot-paper-late)",
+  void: "var(--kot-paper-late)",
+  ready: "var(--kot-paper-ready)",
+};
+
+/** Returns thermal paper style with a clear color shift when a ticket runs late or enters warning time. */
+export function paperStyleFor(tone: TicketTone): CSSProperties {
+  return {
+    ...PAPER,
+    backgroundColor: PAPER_BG[tone],
+  };
+}
+
 /** Soft two-layer shadow for thermal tickets so they float cleanly without a muddy black edge. */
 export const PAPER_SHADOW =
   "drop-shadow-[0_1px_2px_rgba(43,29,22,0.06)] drop-shadow-[0_8px_16px_rgba(43,29,22,0.06)] dark:drop-shadow-[0_2px_4px_rgba(0,0,0,0.3)] dark:drop-shadow-[0_10px_18px_rgba(0,0,0,0.32)]";

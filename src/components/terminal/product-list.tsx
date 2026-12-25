@@ -2,9 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Minus, PenLine, Plus, Search } from "lucide-react";
+import { Minus, PenLine, Plus, Search, Sparkles } from "lucide-react";
 import { usePos } from "@/components/pos/pos-store";
 import { useMenu } from "@/components/menu/menu-store";
+import { usePosFavourites } from "@/hooks/use-insights";
+import { matchesDishQuery } from "@/lib/dish-search";
 import { categories, type CategoryId, type MenuItem } from "@/lib/menu-data";
 import { swapSections, useSections } from "@/lib/menu-sections";
 import { useContainerColumns, visibleDishes } from "@/lib/use-grid-columns";
@@ -22,9 +24,9 @@ import type { SortId } from "./terminal-header";
 import { SEARCH_FIELD, SEARCH_FIELD_ICON } from "@/lib/search-style";
 import { ScreenHeading } from "@/components/screen-heading";
 
-type TabId = CategoryId | "all";
+type TabId = CategoryId | "all" | "popular";
 
-const TAB_LABEL: Partial<Record<TabId, string>> = { all: "All menu" };
+const TAB_LABEL: Partial<Record<TabId, string>> = { all: "All menu", popular: "Favourites" };
 
 export { withDeal, defaultMods } from "@/lib/cart-helpers";
 
@@ -143,12 +145,21 @@ export function ProductCard({
 export function ProductList({ globalQuery, sort, headerAction, onAdded }: { globalQuery: string; sort: SortId; headerAction?: React.ReactNode; onAdded?: () => void }) {
   const { items } = useMenu();
   const { state, dispatch } = usePos();
+  const favQuery = usePosFavourites();
   const s = useSettings();
   const [manual, setManual] = useState(false);
-  const [tab, setTab] = useState<TabId>("all");
+  const [tab, setTab] = useState<TabId>("popular");
   const [query, setQuery] = useState("");
   const [picking, setPicking] = useState<MenuItem | null>(null);
   const search = useRef<HTMLInputElement>(null);
+
+  const favIds = useMemo(() => {
+    const serverIds = favQuery.data?.itemIds ?? [];
+    if (serverIds.length > 0) return serverIds;
+    return items.filter((i) => i.popular && !i.soldOut).map((i) => i.id);
+  }, [favQuery.data?.itemIds, items]);
+  const favRank = useMemo(() => new Map(favIds.map((id, idx) => [id, idx])), [favIds]);
+  const favSource = favQuery.data?.source ?? "manual";
 
   /** A deal is fixed by the restaurant, so it goes straight into the cart; other dishes open the form. */
   const pickDish = (item: MenuItem) => {
@@ -180,13 +191,24 @@ export function ProductList({ globalQuery, sort, headerAction, onAdded }: { glob
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         search.current?.focus();
+        return;
+      }
+      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const el = document.activeElement;
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement || el?.closest("[role=dialog]")) return;
+        e.preventDefault();
+        search.current?.focus();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const countFor = (id: TabId) => (id === "all" ? items.length : items.filter((i) => i.category === id).length);
+  const countFor = (id: TabId) => {
+    if (id === "all") return items.length;
+    if (id === "popular") return favIds.length;
+    return items.filter((i) => i.category === id).length;
+  };
 
   const inCart = useMemo(() => {
     const m = new Map<string, number>();
@@ -195,33 +217,41 @@ export function ProductList({ globalQuery, sort, headerAction, onAdded }: { glob
   }, [state.order.lines]);
 
   const matches = useMemo(() => {
-    const terms = [globalQuery, query].map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const terms = [globalQuery, query].map((x) => x.trim()).filter(Boolean);
+    const isSearching = terms.length > 0;
     const list = items.filter(
       (i) =>
         // Settings › Menu › sold-out dishes: hide them, or keep them greyed out
         !(s.soldOut === "hide" && i.soldOut) &&
-        (tab === "all" || i.category === tab) &&
-        terms.every((t) => `${i.name} ${i.description ?? ""} ${i.category}`.toLowerCase().includes(t)),
+        (isSearching || tab === "all" ? true : tab === "popular" ? favRank.has(i.id) : i.category === tab) &&
+        terms.every((t) => matchesDishQuery(i, t)),
     );
+    if (!isSearching && tab === "popular") {
+      return [...list].sort((a, b) => (favRank.get(a.id) ?? 999) - (favRank.get(b.id) ?? 999));
+    }
     const price = (i: MenuItem) => dealPrice(i.variants?.[0]?.price ?? i.price, DISH_DEAL[i.id]);
     const by: Record<SortId, (a: MenuItem, b: MenuItem) => number> = {
       // same order as the Items page (newest dishes first)
       menu: () => 0,
-      popular: (a, b) => Number(!!a.soldOut) - Number(!!b.soldOut) || Number(!!b.popular) - Number(!!a.popular) || Number(!!DISH_DEAL[b.id]) - Number(!!DISH_DEAL[a.id]),
+      popular: (a, b) =>
+        Number(!!a.soldOut) - Number(!!b.soldOut) ||
+        (favRank.get(a.id) ?? 999) - (favRank.get(b.id) ?? 999) ||
+        Number(!!b.popular) - Number(!!a.popular) ||
+        Number(!!DISH_DEAL[b.id]) - Number(!!DISH_DEAL[a.id]),
       "price-asc": (a, b) => price(a) - price(b),
       "price-desc": (a, b) => price(b) - price(a),
       name: (a, b) => a.name.localeCompare(b.name),
     };
     return [...list].sort(by[sort]);
-  }, [items, tab, query, globalQuery, sort, s.soldOut]);
+  }, [items, tab, query, globalQuery, sort, s.soldOut, favRank]);
 
   // like the Items page: the first two rows of the grid, so both screens show the same dishes
   const [gridRef, columns] = useContainerColumns();
   const shown = useMemo(() => visibleDishes(matches, columns), [matches, columns]);
 
   const sections = useSections();
-  // All, then every section (built-in and staff-added)
-  const tabs = [...(["all"] as TabId[]), ...sections.map((c) => c.id)];
+  // Favourites first, then All menu, then every section
+  const tabs: TabId[] = ["popular", "all", ...sections.map((c) => c.id)];
 
   return (
     <section aria-labelledby="products-title">
@@ -249,9 +279,18 @@ export function ProductList({ globalQuery, sort, headerAction, onAdded }: { glob
             ref={search}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search for food"
-            className={`${SEARCH_FIELD} h-11 pr-4`}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setQuery("");
+                e.currentTarget.blur();
+              }
+            }}
+            placeholder='Search food (try "chai", "roti", "murghi")'
+            className={`${SEARCH_FIELD} h-11 pr-12`}
           />
+          <kbd className="pointer-events-none absolute top-1/2 right-3 hidden -translate-y-1/2 rounded border border-[#ddd5cd] bg-white px-1.5 py-0.5 text-[10.5px] font-semibold text-muted-foreground sm:inline-block dark:border-white/15 dark:bg-white/[0.06]">
+            /
+          </kbd>
         </label>
       </div>
 
@@ -263,9 +302,18 @@ export function ProductList({ globalQuery, sort, headerAction, onAdded }: { glob
         onSwap={(a, b) => swapSections(a as CategoryId, b as CategoryId)}
         options={tabs.map((id) => {
           const c = categories.find((x) => x.id === id) ?? sections.find((x) => x.id === id)!;
-          return { id, label: TAB_LABEL[id] ?? c.label, emoji: c.emoji, count: countFor(id) };
+          return { id, label: TAB_LABEL[id] ?? c.label, emoji: id === "popular" ? "⭐" : c.emoji, count: countFor(id) };
         })}
       />
+
+      {tab === "popular" && !query.trim() && !globalQuery.trim() && favIds.length > 0 && (
+        <div className="mb-3 flex items-center gap-2 text-[12px] text-muted-foreground">
+          <span className="inline-flex items-center gap-1 rounded-full bg-[#fff3eb] px-2.5 py-0.5 font-medium text-[#c2410c] dark:bg-[#ea580c]/15 dark:text-[#fdba74]">
+            <Sparkles className="size-3" />
+            {favSource === "sales" ? "Auto-updated from top sellers" : "Marked popular"}
+          </span>
+        </div>
+      )}
 
       {/* cards sit straight on the page; room below so their shadows are not clipped. From md the grid runs edge to edge so the
           last column lines up with the top bar (the shadows don't reach sideways) */}
@@ -283,7 +331,19 @@ export function ProductList({ globalQuery, sort, headerAction, onAdded }: { glob
             <span className="grid size-12 place-items-center rounded-2xl bg-card text-muted-foreground">
               <Search className="size-5" />
             </span>
-            {!query.trim() && !globalQuery?.trim() && sections.some((c) => c.id === tab && c.custom) ? (
+            {!query.trim() && !globalQuery?.trim() && tab === "popular" ? (
+              <>
+                <p className="text-[13px] font-medium">No favourites yet</p>
+                <p className="text-[12px] text-muted-foreground">Top sellers appear here automatically once orders close.</p>
+                <button
+                  type="button"
+                  onClick={() => setTab("all")}
+                  className="mt-1 inline-flex h-9 items-center rounded-full border border-[#e7e1da] bg-white px-4 text-[12.5px] font-semibold text-foreground transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#f3efeb] active:scale-[0.97] dark:border-white/10 dark:bg-white/[0.06]"
+                >
+                  Show all menu
+                </button>
+              </>
+            ) : !query.trim() && !globalQuery?.trim() && sections.some((c) => c.id === tab && c.custom) ? (
               <>
                 <p className="text-[13px] font-medium">No dishes in {sections.find((c) => c.id === tab)?.label} yet</p>
                 <p className="text-[12px] text-muted-foreground">Add one from Menu, then Add item.</p>
@@ -291,7 +351,7 @@ export function ProductList({ globalQuery, sort, headerAction, onAdded }: { glob
             ) : (
               <>
                 <p className="text-[13px] font-medium">No dishes found</p>
-                <p className="text-[12px] text-muted-foreground">Try another name or category.</p>
+                <p className="text-[12px] text-muted-foreground">Try another name or Roman-Urdu word like &ldquo;chai&rdquo; or &ldquo;roti&rdquo;.</p>
               </>
             )}
           </div>

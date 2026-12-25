@@ -11,7 +11,7 @@ import type { MenuItem } from "@/lib/menu-data";
 import { type KitchenItem, type ServiceType, type Station } from "@/lib/pos-data";
 import { rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { KEY, PAPER, PAPER_SHADOW, RAIL, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "@/components/kitchen/kot-paper";
+import { KEY, PAPER_SHADOW, RAIL, clock, formatTicketTime, formatTicketTimeTitle, paperStyleFor, useOpenedAt } from "@/components/kitchen/kot-paper";
 import { SegmentedControl } from "./segmented-control";
 
 /** Settings › Kitchen: target and warning minutes. */
@@ -334,9 +334,25 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
   const notes = r.lines.flatMap((l) => (l.note ? [l.note] : []));
   // the kitchen counts seconds from when this screen opened; turn the ticket's age into a time of day
   const placed = opened ? clock(opened + (now - r.age) * 1000) : "--:--";
-  const stamp = r.late ? { text: "LATE", cls: "border-[#dc2626] text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" } : r.stage === "ready" ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" } : null;
+  const isWarn = !r.late && r.stage !== "ready" && r.stage !== "out" && r.time >= warnAfter();
+  const tone = r.late ? "late" : isWarn ? "warn" : r.stage === "ready" ? "ready" : "ok";
+  const ringCls =
+    tone === "late"
+      ? "ring-2 ring-[#dc2626]/75 ring-inset"
+      : tone === "warn"
+        ? "ring-2 ring-[#d97706]/50 ring-inset"
+        : tone === "ready"
+          ? "ring-1 ring-[#16a34a]/40 ring-inset"
+          : "ring-1 ring-[#e8e1d9]/70 dark:ring-white/[0.06]";
+  const stamp = r.late
+    ? { text: "LATE", cls: "border-[#dc2626] bg-[#dc2626]/10 text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" }
+    : isWarn
+      ? { text: "HURRY", cls: "border-[#d97706] bg-[#d97706]/10 text-[#b45309] dark:border-[#fbbf24] dark:text-[#fcd34d]" }
+      : r.stage === "ready"
+        ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" }
+        : null;
   const place = placeOf(r);
-  const accent = r.late ? "bg-[#dc2626]" : TICKET_ACCENT[r.stage];
+  const accent = r.late ? "bg-[#dc2626]" : isWarn ? "bg-[#d97706]" : TICKET_ACCENT[r.stage];
 
   return (
     <motion.div
@@ -349,11 +365,12 @@ function Ticket({ r, onAct }: { r: BoardRow; onAct: (r: BoardRow) => void }) {
     >
       <div
         className={cn(
-          "relative flex flex-1 flex-col overflow-hidden px-[13px] pt-[18px] pb-[22px] font-ticket text-kot-ink ring-1 ring-[#e8e1d9]/70 dark:ring-white/[0.06]",
+          "relative flex flex-1 flex-col overflow-hidden px-[13px] pt-[18px] pb-[22px] font-ticket text-kot-ink transition-[background-color] duration-300",
           PAPER_SHADOW,
+          ringCls,
         )}
-        style={PAPER}
-        aria-label={`Order ${r.id}, ${STAGE[r.stage].label}${r.late ? ", running late" : ""}`}
+        style={paperStyleFor(tone)}
+        aria-label={`Order ${r.id}, ${STAGE[r.stage].label}${r.late ? ", running late" : isWarn ? ", approaching target time" : ""}`}
       >
         <span aria-hidden className={cn("absolute inset-x-0 top-0 h-[2.5px]", accent)} />
         <span className="text-center text-[10px] tracking-[0.12em] text-kot-faint">SPICE ROUTE · KOT</span>

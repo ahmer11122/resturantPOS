@@ -112,6 +112,9 @@
   --sidebar-ring: oklch(0.64 0.19 42 / 55%);
 
   --kot-paper: #fbfbf7;
+  --kot-paper-warn: #fef6df;
+  --kot-paper-late: #fee8e6;
+  --kot-paper-ready: #ebf8ef;
   --kot-ink: #292524;
   --kot-faint: #78716c;
   --kot-rule: #d6d3d1;
@@ -163,6 +166,9 @@
 
   /* printed kitchen tickets: a dim warm sheet instead of bright paper */
   --kot-paper: oklch(0.29 0.008 65);
+  --kot-paper-warn: oklch(0.32 0.045 78);
+  --kot-paper-late: oklch(0.31 0.06 25);
+  --kot-paper-ready: oklch(0.3 0.035 152);
   --kot-ink: oklch(0.93 0.008 75);
   --kot-faint: oklch(0.7 0.012 65);
   --kot-rule: oklch(1 0 0 / 14%);

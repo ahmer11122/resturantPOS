@@ -130,7 +130,7 @@ export function KdsScreen() {
     ro.observe(el);
     for (const c of el.children) ro.observe(c);
     return () => ro.disconnect();
-  });
+  }, [byView.length, view, station]);
   // fit the receipts to the rail: shrink them just enough that the tallest one shows from header to button
   const sheetRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
@@ -154,6 +154,38 @@ export function KdsScreen() {
 
   const shown = byView;
 
+  // KDS speed shortcuts: 1-9 bump visible ticket, U undoes last bump
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable ||
+        target?.closest("[role=dialog]")
+      ) {
+        return;
+      }
+      if (e.key >= "1" && e.key <= "9") {
+        const idx = Number(e.key) - 1;
+        const ticket = shown[idx];
+        if (!ticket) return;
+        e.preventDefault();
+        if (ticket.status === "ready") handOver(ticket.id);
+        else advance(ticket.id);
+        return;
+      }
+      if (e.key.toLowerCase() === "u" && lastBumped) {
+        e.preventDefault();
+        void undoBump(lastBumped.serverId ?? lastBumped.id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shown, handOver, advance, lastBumped, undoBump]);
+
   const stationCount = (s: Station | "All") =>
     tickets
       .filter((t) => t.kind !== "void_kot" && t.status !== "ready")
@@ -161,7 +193,7 @@ export function KdsScreen() {
 
 
   return (
-    <div ref={rootRef} className="flex h-[calc(100svh-4rem)] min-h-0 flex-col bg-[#f5f4f2] md:h-[calc(100svh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] dark:bg-sidebar [&:fullscreen]:h-svh [&:fullscreen]:pt-0">
+    <div ref={rootRef} className="flex h-[calc(100dvh-4rem)] min-h-0 flex-col bg-[#f5f4f2] md:h-[calc(100dvh-1.25rem)] md:pt-[5.5rem] md:scroll-pt-[5.5rem] dark:bg-sidebar [&:fullscreen]:h-dvh [&:fullscreen]:pt-0">
       {/* toolbar */}
       <div className="flex flex-wrap items-center gap-3 border-b px-4 py-3 sm:px-6 md:border-b-0 md:px-px md:pt-px md:pb-1">
         <ScreenHeading className="w-full pb-1" trail={[{ label: "Restaurant" }, { label: "Kitchen" }]} title="Kitchen" description="Live tickets by station, from new to ready to serve" />
@@ -347,13 +379,14 @@ export function KdsScreen() {
           >
             <div ref={sheetRef} style={{ zoom: scale }} className="grid w-max min-w-full auto-cols-[300px] grid-flow-col content-start gap-5 px-3 pb-2">
             <AnimatePresence mode="popLayout" initial={false}>
-              {shown.map((t) => (
+              {shown.map((t, idx) => (
                 <TicketCard
                   key={t.id}
                   ticket={t}
                   station={station}
                   isNew={t.status === "new"}
                   now={now}
+                  shortcutKey={idx < 9 ? idx + 1 : undefined}
                   onAdvance={() => (t.status === "ready" ? handOver(t.id) : advance(t.id))}
                   onToggleItem={(itemIndex) => toggleItem(t.id, itemIndex)}
                   onReprint={t.serverId ? () => void reprintTicket(t.serverId!) : undefined}

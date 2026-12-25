@@ -1,10 +1,10 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, Clock, PauseCircle, PlayCircle, ShoppingCart } from "lucide-react";
+import { AlertTriangle, Clock, Keyboard, PauseCircle, PlayCircle, ShoppingCart } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
@@ -51,6 +51,7 @@ export function TerminalScreen() {
     staleTime: 15_000,
   });
   const [openShiftModal, setOpenShiftModal] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [shiftKind, setShiftKind] = useState<"day" | "afternoon" | "night">("day");
   const [openingFloat, setOpeningFloat] = useState("5000");
   const [openingShiftBusy, setOpeningShiftBusy] = useState(false);
@@ -168,8 +169,46 @@ export function TerminalScreen() {
       </DropdownMenu>
     ) : null;
 
+  // Global POS keyboard shortcuts: F2 Pay, F4 Hold, F8 Send, ? Cheat sheet, Esc Close
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const inField =
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement ||
+        Boolean(el?.isContentEditable);
+
+      if (e.key === "F2") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("pos:shortcut", { detail: "pay" }));
+        return;
+      }
+      if (e.key === "F4") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("pos:shortcut", { detail: "hold" }));
+        return;
+      }
+      if (e.key === "F8") {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("pos:shortcut", { detail: "send" }));
+        return;
+      }
+      if (e.key === "?" && !inField && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (e.key === "Escape" && shortcutsOpen) {
+        setShortcutsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shortcutsOpen]);
+
   return (
-    <div className="flex h-svh flex-col overflow-hidden bg-[#f5f4f2] md:pt-3 dark:bg-sidebar">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#f5f4f2] md:pt-3 dark:bg-sidebar">
       {/* the same top bar as every other screen; its search filters the dishes */}
       <Topbar query={query} onQuery={setQuery} placeholder="Search dishes…" className="md:mx-4" />
 
@@ -232,6 +271,15 @@ export function TerminalScreen() {
               sort={sort}
               headerAction={
                 <span className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShortcutsOpen(true)}
+                    title="Keyboard shortcuts (?)"
+                    aria-label="Keyboard shortcuts"
+                    className="hidden h-10 w-10 items-center justify-center rounded-full border text-muted-foreground transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-white hover:text-foreground active:scale-[0.97] md:inline-flex dark:hover:bg-white/10"
+                  >
+                    <Keyboard className="size-4" />
+                  </button>
                   {heldButton}
                   <SortMenu sort={sort} onSort={setSort} />
                 </span>
@@ -351,6 +399,28 @@ export function TerminalScreen() {
               </button>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen}>
+        <DialogContent className="rounded-[24px] sm:max-w-sm">
+          <DialogTitle>Keyboard shortcuts</DialogTitle>
+          <DialogDescription>Faster ordering and checkout without touching the mouse.</DialogDescription>
+          <ul className="mt-2 divide-y divide-border/70 text-[13px]">
+            {[
+              ["/", "Focus dish search"],
+              ["F2", "Open payment"],
+              ["F4", "Hold current order"],
+              ["F8", "Send round to kitchen"],
+              ["Esc", "Clear search or close"],
+              ["?", "Show / hide this list"],
+            ].map(([key, label]) => (
+              <li key={key} className="flex items-center justify-between gap-4 py-2.5">
+                <span className="text-foreground/85">{label}</span>
+                <kbd className="rounded-md border bg-muted px-2 py-0.5 font-mono text-[11.5px] font-semibold">{key}</kbd>
+              </li>
+            ))}
+          </ul>
         </DialogContent>
       </Dialog>
     </div>

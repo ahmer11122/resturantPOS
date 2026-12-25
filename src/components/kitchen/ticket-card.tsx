@@ -7,7 +7,7 @@ import type { Station } from "@/lib/pos-data";
 import { mmss } from "@/lib/format";
 import { useSettings } from "@/lib/use-settings";
 import { cn } from "@/lib/utils";
-import { KEY, PAPER, PAPER_SHADOW, clock, formatTicketTime, formatTicketTimeTitle, useOpenedAt } from "./kot-paper";
+import { KEY, PAPER_SHADOW, clock, formatTicketTime, formatTicketTimeTitle, paperStyleFor, useOpenedAt } from "./kot-paper";
 
 type Urgency = "ok" | "warn" | "late" | "ready";
 
@@ -38,13 +38,15 @@ interface Props {
   isNew: boolean;
   /** kitchen clock (seconds since the screen opened), to print the time the ticket came in */
   now: number;
+  /** optional 1–9 keyboard bump shortcut hint shown on desktop */
+  shortcutKey?: number;
   onAdvance: () => void;
   onToggleItem?: (itemIndex: number) => void;
   onReprint?: () => void;
 }
 
 /** A kitchen ticket printed like a KOT: items can be ticked off individually or bumped as a whole. */
-export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onToggleItem, onReprint }: Props) {
+export function TicketCard({ ticket: t, station, isNew, now, shortcutKey, onAdvance, onToggleItem, onReprint }: Props) {
   const opened = useOpenedAt();
   const { lateSec, warnSec } = useKitchen();
   const settings = useSettings();
@@ -58,13 +60,32 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onToggle
   const stamp = isVoid
     ? { text: "VOID KOT", cls: "border-[#dc2626] bg-[#dc2626]/10 text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" }
     : u === "late"
-      ? { text: "LATE", cls: "border-[#dc2626] text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" }
-      : u === "ready"
-        ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" }
-        : null;
+      ? { text: "LATE", cls: "border-[#dc2626] bg-[#dc2626]/10 text-[#dc2626] dark:border-[#f87171] dark:text-[#f87171]" }
+      : u === "warn"
+        ? { text: "HURRY", cls: "border-[#d97706] bg-[#d97706]/10 text-[#b45309] dark:border-[#fbbf24] dark:text-[#fcd34d]" }
+        : u === "ready"
+          ? { text: "READY", cls: "border-[#16a34a] text-[#16a34a] dark:border-[#4ade80] dark:text-[#4ade80]" }
+          : null;
 
   const doneCount = t.items.filter((i) => i.done).length;
   const canToggleItems = Boolean(onToggleItem && !isVoid && t.handed !== true);
+  const tone = isVoid ? "void" : u;
+  const topBarCls =
+    tone === "void" || tone === "late"
+      ? "bg-[#dc2626]"
+      : tone === "warn"
+        ? "bg-[#d97706]"
+        : tone === "ready"
+          ? "bg-[#16a34a]"
+          : "bg-[#a8a29e]/45";
+  const ringCls =
+    tone === "void" || tone === "late"
+      ? "ring-2 ring-[#dc2626]/80 ring-inset"
+      : tone === "warn"
+        ? "ring-2 ring-[#d97706]/55 ring-inset"
+        : tone === "ready"
+          ? "ring-1 ring-[#16a34a]/45 ring-inset"
+          : "ring-1 ring-[#e8e1d9]/70 dark:ring-white/[0.06]";
 
   return (
     <motion.article
@@ -78,13 +99,14 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onToggle
     >
       <div
         className={cn(
-          "relative flex flex-1 flex-col px-4 pt-[22px] pb-[24px] font-ticket text-kot-ink ring-1 ring-[#e8e1d9]/70 dark:ring-white/[0.06]",
+          "relative flex flex-1 flex-col overflow-hidden px-4 pt-[22px] pb-[24px] font-ticket text-kot-ink transition-[background-color] duration-300",
           PAPER_SHADOW,
-          isVoid && "ring-2 ring-[#dc2626] ring-inset",
+          ringCls,
         )}
-        style={PAPER}
-        aria-label={`${isVoid ? "Void KOT" : "Ticket"} ${displayNo}${!isVoid && u === "late" ? ", running late" : ""}`}
+        style={paperStyleFor(tone)}
+        aria-label={`${isVoid ? "Void KOT" : "Ticket"} ${displayNo}${!isVoid && u === "late" ? ", running late" : !isVoid && u === "warn" ? ", approaching target time" : ""}`}
       >
+        <span aria-hidden className={cn("absolute inset-x-0 top-0 h-[3px]", topBarCls)} />
         {onReprint && (
           <button
             type="button"
@@ -99,7 +121,14 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onToggle
         {isVoid ? (
           <span className="absolute top-3 right-3 rounded bg-[#dc2626] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">VOID</span>
         ) : (
-          isNew && <span className="absolute top-3 right-3 rounded bg-[#ea580c] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">NEW</span>
+          <span className="absolute top-3 right-3 flex items-center gap-1">
+            {shortcutKey !== undefined && (
+              <kbd className="hidden rounded border border-black/15 bg-white/75 px-1.5 py-0.5 font-sans text-[10px] font-bold text-[#44403c] lg:inline-grid dark:border-white/15 dark:bg-white/10 dark:text-white/80">
+                {shortcutKey}
+              </kbd>
+            )}
+            {isNew && <span className="rounded bg-[#ea580c] px-1.5 py-0.5 font-sans text-[10px] font-bold tracking-[0.08em] text-white">NEW</span>}
+          </span>
         )}
         <span className={cn("text-center text-[10.5px] tracking-[0.12em]", isVoid ? "font-bold text-[#dc2626] dark:text-[#f87171]" : "text-kot-faint")}>
           {isVoid ? "VOID / CANCEL KOT" : brandHeader}
@@ -220,7 +249,19 @@ export function TicketCard({ ticket: t, station, isNew, now, onAdvance, onToggle
               </button>
             )}
             {t.status === "preparing" && (
-              <button type="button" onClick={onAdvance} className={cn(KEY, "bg-[#1c1917] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[#292524] active:scale-[0.97] dark:bg-[#292524] dark:hover:bg-[#3f3a36]")}>
+              <button
+                type="button"
+                onClick={onAdvance}
+                className={cn(
+                  KEY,
+                  "transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97]",
+                  u === "late"
+                    ? "bg-[#dc2626] hover:bg-[#b91c1c]"
+                    : u === "warn"
+                      ? "bg-[#d97706] hover:bg-[#b45309]"
+                      : "bg-[#1c1917] hover:bg-[#292524] dark:bg-[#292524] dark:hover:bg-[#3f3a36]",
+                )}
+              >
                 <ChefHat className="size-[15px]" strokeWidth={2.2} /> Mark ready
               </button>
             )}

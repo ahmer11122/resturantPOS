@@ -336,6 +336,33 @@ export function CartPanel({ className, onClose, flash = 0 }: { className?: strin
     else setPaying(true);
   };
 
+  // Wire global POS keyboard shortcuts dispatched from TerminalScreen (F2 Pay, F4 Hold, F8 Send)
+  useEffect(() => {
+    const onShortcut = (ev: Event) => {
+      const action = (ev as CustomEvent<string>).detail;
+      if (!order.lines.length) {
+        if (action === "pay" || action === "send" || action === "hold") {
+          toast.error("Add an item to the cart first");
+        }
+        return;
+      }
+      if (action === "pay") {
+        const problem = validateOrder(order);
+        if (problem) return void toast.error(problem);
+        setPaying(true);
+      } else if (action === "hold") {
+        hold();
+      } else if (action === "send") {
+        const problem = validateOrder(order);
+        if (problem) return void toast.error(problem);
+        if (totals.unsent > 0) sendAndKeepOpen();
+        else sendToKitchen();
+      }
+    };
+    window.addEventListener("pos:shortcut", onShortcut);
+    return () => window.removeEventListener("pos:shortcut", onShortcut);
+  }, [order, totals.unsent, hold, sendAndKeepOpen, sendToKitchen]);
+
   // only free tables can take a new party; keep the order's own table listed so the picker still shows it
   const open = tables.filter((t) => t.status === "available" || t.no === order.table);
   const freeCount = tables.filter((t) => t.status === "available").length;
