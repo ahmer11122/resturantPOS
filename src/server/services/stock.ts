@@ -2112,6 +2112,50 @@ export function cancelPurchaseOrder(
   });
 }
 
+/** Transitions a draft purchase order to "ordered" in one tap. */
+export function approvePurchaseOrder(
+  db: PosDb,
+  auth: AuthContext,
+  poId: string,
+): PurchaseOrderDto {
+  return db.transaction((tx) => {
+    const po = tx
+      .select()
+      .from(purchaseOrders)
+      .where(and(eq(purchaseOrders.id, poId), eq(purchaseOrders.branchId, auth.branchId)))
+      .get();
+    if (!po) {
+      throw new ApiError(404, "PO_NOT_FOUND", `Purchase order "${poId}" not found`);
+    }
+    if (po.status !== "draft") {
+      throw new ApiError(
+        409,
+        "INVALID_STATE",
+        `Only draft purchase orders can be approved (${po.poNo} is "${po.status}")`,
+      );
+    }
+
+    tx.update(purchaseOrders)
+      .set({ status: "ordered" })
+      .where(eq(purchaseOrders.id, po.id))
+      .run();
+
+    writeAuditLog(tx, {
+      branchId: auth.branchId,
+      actorId: auth.member.id,
+      kind: "po_approved",
+      entityType: "purchase_order",
+      entityId: po.id,
+      amount: po.totalAmount,
+      summary: `Approved ${po.poNo} and marked ordered`,
+      meta: { poNo: po.poNo, prevStatus: po.status },
+    });
+
+    const updated = tx.select().from(purchaseOrders).where(eq(purchaseOrders.id, po.id)).get()!;
+    return toPurchaseOrderDto(updated, loadSupplierNameMap(tx, auth.branchId));
+  });
+}
+
 /* ------------------------------------------------------------ Dish Recipes */
 
 function buildMenuItemRecipeDto(

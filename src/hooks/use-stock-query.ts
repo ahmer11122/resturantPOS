@@ -97,7 +97,7 @@ export interface ServerPurchaseOrderDto {
   poNo: string;
   supplierId: string;
   supplierName: string;
-  status: "draft" | "ordered" | "received";
+  status: "draft" | "ordered" | "partial" | "received" | "cancelled";
   lines: ServerPurchaseOrderLineDto[];
   totalAmount: number;
   paidAt: number | null;
