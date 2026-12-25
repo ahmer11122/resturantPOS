@@ -240,11 +240,15 @@ export function WaiterScreen() {
   const { waiting: guestOrders, openRequests } = useQr();
   const clockNow = useNow();
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
-  const [epochNow, setEpochNow] = useState(() => Date.now());
+  const [epochNow, setEpochNow] = useState(0);
 
   useEffect(() => {
+    const initial = setTimeout(() => setEpochNow(Date.now()), 0);
     const id = setInterval(() => setEpochNow(Date.now()), 2000);
-    return () => clearInterval(id);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(id);
+    };
   }, []);
 
   const me = members.find((m) => m.id === session?.memberId);
@@ -497,7 +501,7 @@ export function WaiterScreen() {
                     {carrying.map((t) => {
                       const isMine = Boolean(myId && t.claimedById === myId);
                       const canRelease = isMine || isManager;
-                      const sinceSec = t.claimedAt ? Math.max(0, Math.round((epochNow - t.claimedAt) / 1000)) : 0;
+                      const sinceSec = epochNow > 0 && t.claimedAt ? Math.max(0, Math.round((epochNow - t.claimedAt) / 1000)) : 0;
                       return (
                         <CarryingCard
                           key={t.id}
@@ -575,7 +579,7 @@ export function WaiterScreen() {
               <div className="divide-y rounded-2xl border bg-card">
                 {recent.length ? (
                   recent.map((t) => {
-                    const canUndo = Boolean(t.serverId && t.servedAtMs && epochNow - t.servedAtMs < UNDO_WINDOW_MS);
+                    const canUndo = Boolean(epochNow > 0 && t.serverId && t.servedAtMs && epochNow - t.servedAtMs < UNDO_WINDOW_MS);
                     return (
                       <div key={t.id} className="flex items-center gap-3 px-4 py-3">
                         <Check className="size-4 shrink-0 text-success" strokeWidth={2.4} />

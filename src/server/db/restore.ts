@@ -79,14 +79,14 @@ export function restoreBackup(
       stagedDb.close();
     }
     for (const sidecar of [`${stagedPath}-wal`, `${stagedPath}-shm`]) {
-      if (fs.existsSync(sidecar)) {
+      if (fs.existsSync(/*turbopackIgnore: true*/ sidecar)) {
         fs.unlinkSync(sidecar);
       }
     }
   } catch (err) {
     for (const f of [stagedPath, `${stagedPath}-wal`, `${stagedPath}-shm`]) {
       try {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
+        if (fs.existsSync(/*turbopackIgnore: true*/ f)) fs.unlinkSync(f);
       } catch {
         // Best-effort cleanup of staged restore artifact
       }
@@ -101,14 +101,14 @@ export function restoreBackup(
     fs.copyFileSync(resolvedTarget, preRestoreCopy);
     for (const ext of ["-wal", "-shm"]) {
       const srcSidecar = `${resolvedTarget}${ext}`;
-      if (fs.existsSync(srcSidecar)) {
+      if (fs.existsSync(/*turbopackIgnore: true*/ srcSidecar)) {
         fs.copyFileSync(srcSidecar, `${preRestoreCopy}${ext}`);
       }
     }
   }
 
   for (const sidecar of [`${resolvedTarget}-wal`, `${resolvedTarget}-shm`]) {
-    if (fs.existsSync(sidecar)) {
+    if (fs.existsSync(/*turbopackIgnore: true*/ sidecar)) {
       fs.unlinkSync(sidecar);
     }
   }

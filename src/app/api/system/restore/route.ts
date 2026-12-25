@@ -166,7 +166,7 @@ export const POST = withHandler(async (req: NextRequest) => {
     } else {
       sourcePath = resolveServerBackupPath(filename);
       sourceLabel = filename;
-      if (!fs.existsSync(sourcePath)) {
+      if (!fs.existsSync(/*turbopackIgnore: true*/ sourcePath)) {
         throw new ApiError(404, "BACKUP_NOT_FOUND", "Backup snapshot not found");
       }
     }
@@ -258,7 +258,7 @@ export const POST = withHandler(async (req: NextRequest) => {
     );
   } finally {
     setRestoreInProgress(false);
-    if (stagedTempDir && fs.existsSync(stagedTempDir)) {
+    if (stagedTempDir && fs.existsSync(/*turbopackIgnore: true*/ stagedTempDir)) {
       try {
         fs.rmSync(stagedTempDir, { recursive: true, force: true });
       } catch {

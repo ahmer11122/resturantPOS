@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -264,11 +264,17 @@ export function OpenShiftDialog({
   const queryClient = useQueryClient();
   const hasDayClose = useHasPerm("dayClose");
   const canOpen = canOpenProp ?? hasDayClose;
-  const [shiftKind, setShiftKind] = useState<ShiftKind>(defaultShiftKind);
+  const [shiftKind, setShiftKind] = useState<ShiftKind>("day");
   const [floatRaw, setFloatRaw] = useState("");
   const [notes, setNotes] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => setShiftKind(defaultShiftKind()), 0);
+    return () => clearTimeout(t);
+  }, [open]);
 
   const openingFloat = parseMoney(floatRaw);
 
