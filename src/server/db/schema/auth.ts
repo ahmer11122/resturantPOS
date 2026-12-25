@@ -82,7 +82,10 @@ export const approvalTokens = sqliteTable(
     expiresAt: integer("expires_at").notNull(),
     createdAt: integer("created_at").notNull(),
   },
-  (t) => [index("idx_approval_expires").on(t.expiresAt)],
+  (t) => [
+    index("idx_approval_expires").on(t.expiresAt),
+    index("idx_approval_used_expires").on(t.usedAt, t.expiresAt),
+  ],
 );
 
 export const auditLogs = sqliteTable(
@@ -103,7 +106,10 @@ export const auditLogs = sqliteTable(
     metaJson: text("meta_json").notNull().default("{}"),
     createdAt: integer("created_at").notNull(),
   },
-  (t) => [index("idx_audit_branch_created").on(t.branchId, t.createdAt)],
+  (t) => [
+    index("idx_audit_branch_created").on(t.branchId, t.createdAt),
+    index("idx_audit_branch_kind_created").on(t.branchId, t.kind, t.createdAt),
+  ],
 );
 
 export const attendancePunches = sqliteTable(

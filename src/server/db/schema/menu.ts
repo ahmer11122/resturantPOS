@@ -73,7 +73,10 @@ export const dishRecipes = sqliteTable(
     stockSku: text("stock_sku").notNull(),
     qtyBasePerUnit: integer("qty_base_per_unit").notNull(),
   },
-  (t) => [index("idx_dish_recipes_item").on(t.menuItemId)],
+  (t) => [
+    index("idx_dish_recipes_item").on(t.menuItemId),
+    index("idx_dish_recipes_stock_sku").on(t.stockSku),
+  ],
 );
 
 export type FoodTypeRow = typeof foodTypes.$inferSelect;

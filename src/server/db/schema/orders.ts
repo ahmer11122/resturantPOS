@@ -72,6 +72,8 @@ export const orders = sqliteTable(
   (t) => [
     index("idx_orders_branch_status").on(t.branchId, t.status),
     index("idx_orders_branch_bdate").on(t.branchId, t.businessDate),
+    index("idx_orders_branch_shift").on(t.branchId, t.shiftId),
+    index("idx_orders_branch_closed_at").on(t.branchId, t.closedAt),
     index("idx_orders_branch_dispatch").on(t.branchId, t.dispatchStatus),
     index("idx_orders_rider_bdate").on(t.riderId, t.businessDate),
     uniqueIndex("uq_orders_branch_bill_no").on(t.branchId, t.billNo),
@@ -107,7 +109,10 @@ export const orderLines = sqliteTable(
     voidReason: text("void_reason"),
     createdAt: integer("created_at").notNull(),
   },
-  (t) => [index("idx_order_lines_order").on(t.orderId)],
+  (t) => [
+    index("idx_order_lines_order").on(t.orderId),
+    index("idx_order_lines_menu_item").on(t.menuItemId),
+  ],
 );
 
 export const kitchenTickets = sqliteTable(
@@ -203,7 +208,10 @@ export const cashDrawerMoves = sqliteTable(
     approvedById: text("approved_by_id").references(() => staffMembers.id, { onDelete: "set null" }),
     createdAt: integer("created_at").notNull(),
   },
-  (t) => [index("idx_cash_drawer_moves_shift").on(t.shiftId)],
+  (t) => [
+    index("idx_cash_drawer_moves_shift").on(t.shiftId),
+    index("idx_cash_drawer_moves_branch_kind_created").on(t.branchId, t.kind, t.createdAt),
+  ],
 );
 
 export const promoCodes = sqliteTable(
@@ -298,6 +306,7 @@ export const orderRefunds = sqliteTable(
   (t) => [
     index("idx_order_refunds_order").on(t.orderId),
     index("idx_order_refunds_shift").on(t.shiftId),
+    index("idx_order_refunds_branch_created").on(t.branchId, t.createdAt),
   ],
 );
 
