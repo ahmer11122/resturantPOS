@@ -9,6 +9,8 @@ import { LiveOrders } from "./order-pipeline";
 import { StatCards } from "./stat-cards";
 import { DashboardSpending } from "./dashboard-vendors";
 import { DashboardUpcoming } from "./dashboard-upcoming";
+import { MorningBriefing } from "./morning-briefing";
+import { TheftRadarCard, TomorrowForecastCard } from "./smart-ops-cards";
 import { ScreenHeading } from "@/components/screen-heading";
 
 /**
@@ -36,7 +38,12 @@ export function OverviewScreen() {
             {/* the page scroller: runs up under the floating bar (which then turns frosted), 1px in from each edge like the other screens */}
             <main className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-y-contain px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-6 md:px-px md:pt-[calc(5.5rem+1px)] md:pb-3 md:scroll-pt-[5.5rem]">
               <ScreenHeading trail={[{ label: "Home", href: "/" }, { label: "Dashboard" }]} title="Dashboard" description="Live service and today's money at a glance" />
+              <MorningBriefing />
               <StatCards />
+              <div className="grid gap-4 xl:grid-cols-2">
+                <TheftRadarCard />
+                <TomorrowForecastCard />
+              </div>
               <div className="grid gap-4 xl:grid-cols-[minmax(0,1.62fr)_minmax(0,1fr)]">
                 <SalesToday />
                 <TopDishes />
