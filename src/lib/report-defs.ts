@@ -1,6 +1,6 @@
 /*
  * The report catalogue, in the order of the Reports library: nine categories, each in its own file under
- * lib/report-catalog. Shapes, dates and the runner live in lib/report-core and are re-exported here.
+ * lib/report-catalog. Shared shapes, constants and date helpers live in lib/report-core and are re-exported here.
  * All 40 report IDs are preserved and tagged `live: true`, backed by indexed SQLite APIs.
  */
 import { hasPerm, type Perm } from "./permissions";

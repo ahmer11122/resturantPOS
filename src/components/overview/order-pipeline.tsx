@@ -66,7 +66,7 @@ const isLate = (t: LiveTicket) => (t.status === "new" ? t.elapsed > ACCEPT_SEC :
 
 /** Everything the pipeline and the board read: live kitchen tickets and live overview delivery counts. */
 export function useOrderFlow() {
-  const { tickets, served, avgPrepSec } = useKitchen();
+  const { tickets, served, realAvgPrepSec } = useKitchen();
   const overview = useOverviewReport();
   return useMemo(() => {
     const by = (s: LiveTicket["status"]) => tickets.filter((t) => t.status === s);
@@ -89,11 +89,11 @@ export function useOrderFlow() {
       late,
       counts: { new: fresh.length, preparing: cooking.length, ready: ready.length, out, delivered } as Record<Stage, number>,
       open: fresh.length + cooking.length + ready.length + out,
-      avgPrepSec,
+      realAvgPrepSec,
       avgEtaSec: 0,
       onTimePct,
     };
-  }, [tickets, served, avgPrepSec, overview.data]);
+  }, [tickets, served, realAvgPrepSec, overview.data]);
 }
 
 /* ---------------------------------------------------------------- pipeline */
@@ -114,7 +114,13 @@ export function OrderPipeline({ focus, onFocus }: { focus: Focus; onFocus: (f: F
     ),
     preparing: (
       <>
-        <em>{mins(f.avgPrepSec)}</em> avg
+        {f.realAvgPrepSec !== null ? (
+          <>
+            <em>{mins(f.realAvgPrepSec)}</em> avg
+          </>
+        ) : (
+          "Not enough data"
+        )}
         {lateIn("preparing") > 0 && <Late n={lateIn("preparing")} />}
       </>
     ),
@@ -496,7 +502,10 @@ export function LiveOrders({ query = "", focus: controlledFocus, onFocus }: { qu
     { id: "delivery", label: "Delivery", count: channelCounts.delivery },
   ];
 
-  const avgPrepLabel = flow.avgPrepSec > 0 ? `${Math.max(1, Math.round(flow.avgPrepSec / 60))} min` : "—";
+  const avgPrepLabel =
+    flow.realAvgPrepSec !== null && flow.realAvgPrepSec > 0
+      ? `${Math.max(1, Math.round(flow.realAvgPrepSec / 60))} min`
+      : "—";
 
   return (
     <section className={cn(PANEL, "flex min-w-0 flex-col px-[18px] pt-4 pb-[18px]")} aria-label="Live orders">

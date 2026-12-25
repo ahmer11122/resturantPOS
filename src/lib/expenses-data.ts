@@ -65,9 +65,7 @@ export const payLabel = (e: Pick<Expense, "pay">) => PAY[e.pay].name;
 export const isCash = (p: PayId) => p === "drawer" || p === "petty";
 
 export type ExpenseBranch = Exclude<BranchId, "all"> | "all" | (string & {});
-export const BRANCH_NAME: Record<string, string> = { gulberg: "Gulberg", dha: "DHA", johar: "Johar Town", all: "All branches" };
-/** The table's narrow Branch column. */
-export const BRANCH_SHORT: Record<string, string> = { gulberg: "Gulberg", dha: "DHA", johar: "Johar", all: "All" };
+const BRANCH_NAME: Record<string, string> = { gulberg: "Gulberg", dha: "DHA", johar: "Johar Town", all: "All branches" };
 
 export function branchLabel(branchId: string, activeName?: string): string {
   if (activeName) return activeName;

@@ -11,6 +11,7 @@ import type { PosDb, PosDbOrTx, PosTx } from "@/server/db";
 import {
   kitchenTickets,
   notifications,
+  orders,
   printers,
   settings,
   type KitchenTicketRow,
@@ -87,8 +88,11 @@ function parseTicketItems(raw: string | null | undefined): KitchenTicketItemDto[
   }
 }
 
-function attachKitchenMeta(row: KitchenTicketRow): KitchenTicketWithMetaDto {
-  const base = toTicketDto(row);
+function attachKitchenMeta(
+  row: KitchenTicketRow,
+  orderTotal?: number,
+): KitchenTicketWithMetaDto {
+  const base = toTicketDto(row, orderTotal);
   return {
     ...base,
     items: parseTicketItems(row.itemsJson),
@@ -337,8 +341,21 @@ export function listKitchenTickets(
       ? Math.round(validPrepSecs.reduce((sum, sec) => sum + sec, 0) / completedPrepCount)
       : null;
 
-  const tickets = activeRows.map(attachKitchenMeta);
-  const served = servedRows.map(attachKitchenMeta);
+  const orderIds = [...new Set([...activeRows, ...servedRows].map((r) => r.orderId))];
+  const orderTotals = new Map<string, number>();
+  if (orderIds.length > 0) {
+    const orderRows = db
+      .select({ id: orders.id, total: orders.total })
+      .from(orders)
+      .where(and(eq(orders.branchId, auth.branchId), inArray(orders.id, orderIds)))
+      .all();
+    for (const o of orderRows) {
+      orderTotals.set(o.id, o.total);
+    }
+  }
+
+  const tickets = activeRows.map((row) => attachKitchenMeta(row, orderTotals.get(row.orderId)));
+  const served = servedRows.map((row) => attachKitchenMeta(row, orderTotals.get(row.orderId)));
 
   return {
     tickets,

@@ -3,7 +3,6 @@ import { pathToFileURL } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { CATEGORY_ADD_ONS } from "@/lib/add-ons";
 import { CATEGORY_PHOTO, DISH_PHOTO, GIFT_VOUCHERS, PROMO_CODES } from "@/lib/dish-media";
-import { CREDIT_CUSTOMERS } from "@/lib/customers-data";
 import { newId } from "@/lib/id";
 import { INGREDIENTS, RECIPES, SUPPLIERS } from "@/lib/inventory-data";
 import { COST_RATIO, categories, menu as defaultMenu, type BuiltInCategoryId } from "@/lib/menu-data";
@@ -35,6 +34,21 @@ import {
 } from "./schema";
 
 export const DEFAULT_BRANCH_ID = "gulberg";
+
+const CREDIT_CUSTOMERS = [
+  { id: 3, name: "Systems Ltd (office lunch)", phone: "0311-1419154", area: "Garden Town", creditLimit: 50000, openingCredit: 14810, openingPoints: 379 },
+  { id: 14, name: "Arfa Tower tenants", phone: "0333-8665448", area: "Gulberg III", creditLimit: 50000, openingCredit: 700, openingPoints: 551 },
+  { id: 25, name: "Junaid Gill", phone: "0311-5480178", area: "Cantt", creditLimit: 10000, openingCredit: 4730, openingPoints: 799 },
+  { id: 36, name: "Packages Mall office", phone: "0345-3763360", area: "Bahria Town", creditLimit: 50000, openingCredit: 4760, openingPoints: 22 },
+  { id: 47, name: "Jazz regional office", phone: "0345-2654541", area: "DHA Phase 6", creditLimit: 50000, openingCredit: 18010, openingPoints: 232 },
+  { id: 58, name: "Shaukat Khanum (staff)", phone: "0300-7249216", area: "DHA Phase 3", creditLimit: 50000, openingCredit: 15100, openingPoints: 152 },
+  { id: 69, name: "Fatima Nawaz", phone: "0333-8727451", area: "Valencia", creditLimit: 20000, openingCredit: 380, openingPoints: 232 },
+  { id: 80, name: "Imran Rana", phone: "0321-5625090", area: "Johar Town", creditLimit: 20000, openingCredit: 2790, openingPoints: 329 },
+  { id: 91, name: "Lahore Grammar (staff)", phone: "0301-8834351", area: "Model Town", creditLimit: 50000, openingCredit: 16300, openingPoints: 510 },
+  { id: 102, name: "Imran Gill", phone: "0301-1803858", area: "Shadman", creditLimit: 20000, openingCredit: 4930, openingPoints: 445 },
+  { id: 113, name: "Usman Hashmi", phone: "0321-5327697", area: "Model Town", creditLimit: 10000, openingCredit: 2200, openingPoints: 641 },
+  { id: 124, name: "Shaukat Khanum (staff)", phone: "0333-3116333", area: "Model Town", creditLimit: 50000, openingCredit: 8560, openingPoints: 395 },
+] as const;
 
 interface StaffSeedSpec {
   id: string;

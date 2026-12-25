@@ -1,41 +1,27 @@
 "use client";
 
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { ArrowDownRight, ArrowLeft, ArrowUpRight, ArrowRight, Calculator, Download, Info, Sparkles, Sigma, Trophy } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useIsDark } from "@/hooks/use-theme";
-import { rangeText, type Col, type GroupBy, type Kpi, type ReportDef, type ReportResult, type Row } from "@/lib/report-defs";
-import { CHANNELS, collect, dateOf, DAYPARTS, keyOf, rangeKeys, total, type Range, type ReportFilter, filterKey } from "@/lib/reports-data";
+import { dayCount, rangeText, type Col, type GroupBy, type Kpi, type Range, type ReportDef, type ReportResult, type Row } from "@/lib/report-defs";
 import { change, fmtAxis, fmtBig, fmtValue } from "./report-format";
 import { Delta } from "./report-kpis";
-import { CustomerCard } from "./customer-card";
-import { ExpenseCard } from "./expense-card";
-import { InventoryCard } from "./inventory-card";
 import { PaymentMix } from "./payment-mix";
 import { ReportTable } from "./report-table";
-import { StaffPanel } from "./staff-panel";
 import { photosFor, StatCard } from "./stat-card";
 import { STAT_GRID } from "@/components/stat-card-style";
-import { TaxCard } from "./tax-card";
-import { TopDishes } from "./top-dishes";
-import { TopProducts } from "./top-products";
 
 /* ------------------------------------------------------------------ look */
 
 const OR = "#ea580c";
 const INK = "#3f3a36";
-/** reports that show no "Every …" table under their cards */
-const NO_TABLE = new Set(["stock-levels"]);
-
 const CARD = "rounded-[20px] border border-[#ece8e4] bg-white shadow-[0_10px_30px_-24px_rgba(28,25,23,0.35)] dark:border-white/[0.08] dark:bg-card dark:shadow-none";
 const SM_BTN = "inline-flex h-[34px] items-center gap-2 rounded-full border px-[13px] text-[13px] font-semibold whitespace-nowrap transition-colors";
 const LIGHT_BTN = "border-[#ece8e4] bg-white hover:bg-[#faf8f5] dark:border-white/10 dark:bg-white/[0.04]";
-const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const TIME_COLS = new Set(["Hour", "Day", "Week", "Month"]);
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const plural = (w: string) => (/[^aeiou]y$/i.test(w) ? w.slice(0, -1) + "ies" : /(s|ch|sh|x)$/i.test(w) ? w + "es" : w + "s");
 const lower = (w: string) => (w === w.toUpperCase() ? w : w.charAt(0).toLowerCase() + w.slice(1));
-const short = (v: number) => (Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(Math.abs(v) >= 10000 ? 0 : 1).replace(/\.0$/, "")}k` : String(Math.round(v)));
 
 const AV_TONES = [
   ["#fde2cf", "#9a3412"],
@@ -279,8 +265,6 @@ export interface StoryReportProps {
   result: ReportResult;
   range: Range;
   prevRange: Range | null;
-  now: Date;
-  filter: ReportFilter;
   /** the chart's metric, picked from a headline tile */
   metric: string | null;
   onMetric: (m: string) => void;
@@ -295,17 +279,14 @@ export interface StoryReportProps {
 }
 
 /**
- * Any report as a one-screen story, laid out like Refunds & voids: the
- * headline figures, the chart, who or what led, what moved, the channel mix, when it happened,
- * the highlights and the full table.
+ * Any report as a one-screen story: headline figures, the chart, who or what led,
+ * what moved, the channel mix, highlights and the full table.
  */
-export function StoryReport({ def, result, range, prevRange, now, filter, metric, onMetric, group, onGroup, backTo, onBack, onDrill, onCsv, details }: StoryReportProps) {
+export function StoryReport({ def, result, range, prevRange, metric, onMetric, group, onGroup, backTo, onBack, onDrill, onCsv, details }: StoryReportProps) {
   const tableRef = useRef<HTMLDivElement>(null);
-  const dark = useIsDark();
-  const isLive = Boolean(result.live);
-  const days = rangeKeys(range);
+  const days = dayCount(range.from, range.to);
   const hasPrev = !!prevRange;
-  const prevName = hasPrev ? (days.length === 7 ? "Week before" : days.length === 1 ? "Day before" : "Period before") : null;
+  const prevName = hasPrev ? (days === 7 ? "Week before" : days === 1 ? "Day before" : "Period before") : null;
 
   /* the column the report is about, and how its rows rank on it */
   const cols = result.columns.filter((c) => !c.delta && !c.share);
@@ -376,66 +357,16 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
     .sort((a, z) => Math.abs(z.d) - Math.abs(a.d))
     .slice(0, 5);
 
-  /* the channel mix and the shifts, from the raw days (skipped on live SQL reports!) */
-  const hourKey = `${keyOf(now)}T${now.getHours()}`;
-  const filterId = filterKey(filter);
-  const facts = useMemo(() => {
-    if (isLive) return null;
-    const cur = collect(range, filter, now);
-    const prev = prevRange ? total(collect(prevRange, filter, now)) : null;
-    return { cur, t: total(cur), prev };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLive, range.from, range.to, prevRange?.from, prevRange?.to, filterId, hourKey]);
-  const channels = isLive
-    ? (result.channels ?? []).map((c) => ({
-        ...c,
-        d: c.prevNet !== undefined && c.prevNet !== null ? change(c.net, c.prevNet) : null,
-      })).filter((c) => c.net > 0 || c.orders > 0)
-    : facts
-      ? CHANNELS.map((c) => ({
-          ...c,
-          net: facts.t.chNet[c.id] ?? 0,
-          orders: facts.t.chOrders[c.id] ?? 0,
-          d: facts.prev ? change(facts.t.chNet[c.id] ?? 0, facts.prev.chNet[c.id]) : null,
-        })).filter((c) => c.net > 0 || c.orders > 0)
-      : [];
-  const totalOrdersCount = isLive
-    ? channels.reduce((a, c) => a + c.orders, 0)
-    : (facts?.t.orders ?? 0);
+  /* server-aggregated channel mix for live SQLite reports */
+  const channels = (result.channels ?? [])
+    .map((c) => ({
+      ...c,
+      d: c.prevNet !== undefined && c.prevNet !== null ? change(c.net, c.prevNet) : null,
+    }))
+    .filter((c) => c.net > 0 || c.orders > 0);
+  const totalOrdersCount = channels.reduce((a, c) => a + c.orders, 0);
   const chMax = Math.max(1, ...channels.map((c) => c.net));
   const chTotal = channels.reduce((a, c) => a + c.net, 0) || 1;
-
-  const heatCols =
-    days.length <= 7
-      ? days.map((d) => ({
-          id: d,
-          label: WEEKDAY[dateOf(d).getDay()],
-          match: (k: string) => k === d,
-        }))
-      : [1, 2, 3, 4, 5, 6, 0].map((w) => ({
-          id: String(w),
-          label: WEEKDAY[w],
-          match: (k: string) => dateOf(k).getDay() === w,
-        }));
-  const heat = facts
-    ? DAYPARTS.map((p) => heatCols.map((c) => facts.cur.filter((d) => c.match(d.key)).reduce((a, d) => a + d.hourNet.slice(p.from, p.to).reduce((x, y) => x + y, 0), 0)))
-    : DAYPARTS.map(() => heatCols.map(() => 0));
-  const heatMax = Math.max(1, ...heat.flat());
-  const shade = (n: number) => {
-    const lvl = Math.min(4, Math.ceil((n / heatMax) * 4));
-    // dark mode: the same four steps as tints of the paprika accent, so quiet hours stay quiet
-    if (dark) return { bg: ["", "rgba(242,107,42,0.12)", "rgba(242,107,42,0.24)", "rgba(242,107,42,0.42)", "#d9561c"][lvl], fg: lvl >= 3 ? "#fff" : "#fdba74" };
-    return {
-      bg: ["", "#fde7d6", "#fbc9a3", "#f59f62", "#ea580c"][lvl],
-      fg: lvl >= 3 ? "#fff" : "#9a3412",
-    };
-  };
-  const busiest = (() => {
-    let bi = 0,
-      bj = 0;
-    heat.forEach((row, j) => row.forEach((v, i) => (v > heat[bj][bi] ? ((bi = i), (bj = j)) : 0)));
-    return heat[bj]?.[bi] ? { part: DAYPARTS[bj].label.toLowerCase(), col: heatCols[bi].label } : null;
-  })();
 
   /* a log lists single entries: name them by what happened, not by the time */
   const isLog = result.firstCol === "When";
@@ -527,14 +458,9 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
     );
   };
 
-  /* the Top dishes podium sits beside the chart on demo sales and menu reports only */
-  const showDishes = !isLive && (def.category === "sales" || def.category === "menu");
-  /* with no table under it, "At a glance" shares the last row with the Top dishes podium */
-  const showTable = isLive || !NO_TABLE.has(def.id);
-  const withDishes = !isLive && !showTable && !result.staffPanel && !result.paymentMix;
   const chartCard =
     chart && chartMetric ? (
-      <div className={cn(CARD, "flex min-w-0 flex-col px-5 py-[18px] print:break-inside-avoid", !showDishes && "lg:col-span-2")}>
+      <div className={cn(CARD, "flex min-w-0 flex-col px-5 py-[18px] print:break-inside-avoid lg:col-span-2")}>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <h3 className="text-[15px] font-semibold tracking-[-0.01em]">{chart.title ?? `${chartMetric.label} by ${lower(result.firstCol)}`}</h3>
           <span className="flex-1" />
@@ -597,23 +523,9 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
         ))}
       </div>
 
-      {showDishes && (
-        <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_571px]">
-          {chartCard}
-          <TopDishes now={now} filter={filter} />
-        </div>
-      )}
-
       {/* ---------------- bento */}
       <div className="mt-4 grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
-        {!showDishes && chartCard}
-
-        {!isLive && result.topProducts && facts && (
-          <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-            <TopProducts cur={facts.t.items} prev={facts.prev?.items ?? null} />
-            {viewDetails("item-sales")}
-          </div>
-        )}
+        {chartCard}
 
         {result.paymentMix ? (
           <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] lg:col-span-2 print:break-inside-avoid")}>
@@ -621,7 +533,7 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
             {viewDetails("payment-methods")}
           </div>
         ) : (
-          <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid", showDishes && "xl:col-span-2")}>
+          <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
             <Head
               title={timeRows ? `${lowIsGood ? "Best" : "Busiest"} ${many}` : additive ? `Top ${many}` : `${many.charAt(0).toUpperCase()}${many.slice(1)}`}
               sub={`by ${lower(main.label)}`}
@@ -759,7 +671,7 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
             })()}
             {viewDetails(def.id)}
           </div>
-        ) : (!isLive || result.channels) ? (
+        ) : result.channels ? (
           <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
             <Head
               title="Where sales came from"
@@ -801,126 +713,53 @@ export function StoryReport({ def, result, range, prevRange, now, filter, metric
           </div>
         ) : null}
 
-        {/* shifts heatmap (demo reports only) */}
-        {!isLive && chart && (
-          <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-            <Head title="When sales happen" right={<span className="text-[12.5px] text-muted-foreground">{busiest ? `Busiest: ${busiest.col} ${busiest.part}` : "Net sales per shift"}</span>} />
-            <div
-              className="grid gap-[5px] text-[11.5px] text-muted-foreground"
-              style={{
-                gridTemplateColumns: `70px repeat(${heatCols.length}, minmax(0,1fr))`,
-              }}
-            >
-              <span />
-              {heatCols.map((c) => (
-                <span key={c.id} className="text-center">
-                  {c.label}
-                </span>
-              ))}
-              {DAYPARTS.map((p, j) => (
-                <div key={p.id} className="contents">
-                  <span className="flex flex-col justify-center leading-tight">
-                    <b className="text-[12.5px] font-semibold text-foreground">{p.label.replace(" night", "")}</b>
-                    {p.hint.replace(" – ", "–").replace("12 AM", "12")}
+        {/* highlights; the payments overview has enough cards without them */}
+        {!result.paymentMix && (
+          <div className={cn(CARD, "flex h-full flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
+            <Head title="At a glance" />
+            <div>
+              {highlights.slice(0, 6).map((h, i) => (
+                <div key={h.label} className={cn("flex items-center gap-2.5 py-2 text-[13.5px]", i && "border-t border-[#f4f1ee] dark:border-white/[0.05]")}>
+                  <span className="grid size-8 shrink-0 place-items-center rounded-[10px] border border-[#ece8e4] bg-[#faf8f5] text-[#c2410c] dark:border-white/10 dark:bg-white/[0.04] dark:text-[#fdba74]">
+                    <h.icon className="size-3.5" />
                   </span>
-                  {heat[j].map((n, i) => {
-                    const s = shade(n);
-                    return (
-                      <span
-                        key={i}
-                        title={`${p.label}, ${heatCols[i].label}: ${fmtValue(n, "money")}`}
-                        className={cn("grid h-10 place-items-center rounded-[9px] text-[12px] font-semibold tabular-nums", !n && "bg-[#f7f4f1] text-[#c9c1ba] dark:bg-white/[0.04] dark:text-white/25")}
-                        style={n ? { background: s.bg, color: s.fg } : undefined}
-                      >
-                        {n ? short(n) : "·"}
-                      </span>
-                    );
-                  })}
+                  <span className="min-w-0">
+                    <span className="block truncate">{h.label}</span>
+                    {h.sub && <span className="block truncate text-[12px] text-muted-foreground">{h.sub}</span>}
+                  </span>
+                  <span className="ml-auto pl-2 text-right font-semibold whitespace-nowrap tabular-nums">{h.value}</span>
                 </div>
               ))}
             </div>
-            {viewDetails("sales-by-hour")}
+            {viewDetails(def.id)}
           </div>
         )}
 
-        {/* highlights; the payments overview has enough cards without them */}
-        {!result.paymentMix && (
-          <div className={withDishes ? "grid gap-4 lg:col-span-2 xl:col-span-3 xl:grid-cols-[minmax(0,1fr)_571px]" : "contents"}>
-            <div className={cn(CARD, "flex h-full flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-              <Head title="At a glance" />
-              <div>
-                {highlights.slice(0, 6).map((h, i) => (
-                  <div key={h.label} className={cn("flex items-center gap-2.5 py-2 text-[13.5px]", i && "border-t border-[#f4f1ee] dark:border-white/[0.05]")}>
-                    <span className="grid size-8 shrink-0 place-items-center rounded-[10px] border border-[#ece8e4] bg-[#faf8f5] text-[#c2410c] dark:border-white/10 dark:bg-white/[0.04] dark:text-[#fdba74]">
-                      <h.icon className="size-3.5" />
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block truncate">{h.label}</span>
-                      {h.sub && <span className="block truncate text-[12px] text-muted-foreground">{h.sub}</span>}
-                    </span>
-                    <span className="ml-auto pl-2 text-right font-semibold whitespace-nowrap tabular-nums">{h.value}</span>
-                  </div>
-                ))}
-              </div>
-              {viewDetails(def.id)}
-            </div>
-            {/* Current stock has no table: the Top dishes podium takes its place beside the highlights */}
-            {withDishes && <TopDishes now={now} filter={filter} />}
+        {/* the full table */}
+        <div ref={tableRef} className={cn(CARD, "min-w-0 scroll-mt-4 px-5 pt-[18px] pb-2 lg:col-span-2 xl:col-span-3")}>
+          <Head
+            title={`Every ${singular}`}
+            sub={`${result.rows.length.toLocaleString("en-PK")} ${result.rows.length === 1 ? singular : many}${result.rows.some((r) => r.drill) ? " · click one to open it" : ""}`}
+            right={
+              backTo ? (
+                <button type="button" onClick={onBack} className={cn(SM_BTN, "border-[#fde2cf] bg-[#fff4ed] text-[#9a3412] hover:bg-[#ffedd5] dark:border-transparent dark:bg-[#f26b2a]/15 dark:text-[#fdba74] print:hidden")}>
+                  <ArrowLeft className="size-4" /> Back to {backTo}
+                </button>
+              ) : (
+                <button type="button" onClick={onCsv} className={cn(SM_BTN, LIGHT_BTN, "print:hidden")}>
+                  <Download className="size-4" /> CSV
+                </button>
+              )
+            }
+          />
+          <div className="-mx-1">
+            <ReportTable key={`${def.id}-${group}`} result={result} compare={hasPrev} onDrill={onDrill} />
           </div>
-        )}
-
-        {!isLive && result.staffPanel && facts && (
-          <>
-            <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] lg:col-span-2 print:break-inside-avoid")}>
-              <StaffPanel cur={facts.t} />
-              {viewDetails("staff-sales")}
-            </div>
-            <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-              <ExpenseCard cur={facts.t} prev={facts.prev} />
-              {viewDetails("expenses")}
-            </div>
-            <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-              <InventoryCard cur={facts.t} prev={facts.prev} now={now} filter={filter} />
-              {viewDetails("stock-levels")}
-            </div>
-            <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-              <CustomerCard cur={facts.t} prev={facts.prev} now={now} />
-              {viewDetails("top-customers")}
-            </div>
-            <div className={cn(CARD, "flex flex-col min-w-0 px-5 py-[18px] print:break-inside-avoid")}>
-              <TaxCard cur={facts.t} prev={facts.prev} />
-              {viewDetails("tax-summary")}
-            </div>
-          </>
-        )}
-
-        {/* the full table (always shown on live SQL reports) */}
-        {showTable && (
-          <div ref={tableRef} className={cn(CARD, "min-w-0 scroll-mt-4 px-5 pt-[18px] pb-2 lg:col-span-2", (!chart || showDishes || isLive) && "xl:col-span-3")}>
-            <Head
-              title={`Every ${singular}`}
-              sub={`${result.rows.length.toLocaleString("en-PK")} ${result.rows.length === 1 ? singular : many}${result.rows.some((r) => r.drill) ? " · click one to open it" : ""}`}
-              right={
-                backTo ? (
-                  <button type="button" onClick={onBack} className={cn(SM_BTN, "border-[#fde2cf] bg-[#fff4ed] text-[#9a3412] hover:bg-[#ffedd5] dark:border-transparent dark:bg-[#f26b2a]/15 dark:text-[#fdba74] print:hidden")}>
-                    <ArrowLeft className="size-4" /> Back to {backTo}
-                  </button>
-                ) : (
-                  <button type="button" onClick={onCsv} className={cn(SM_BTN, LIGHT_BTN, "print:hidden")}>
-                    <Download className="size-4" /> CSV
-                  </button>
-                )
-              }
-            />
-            <div className="-mx-1">
-              <ReportTable key={`${def.id}-${group}`} result={result} compare={hasPrev} onDrill={onDrill} />
-            </div>
-            <p className="flex items-center gap-1.5 px-1 pt-3 pb-2 text-[12.5px] text-muted-foreground">
-              <Info className="size-3.5 shrink-0" />
-              {result.note}
-            </p>
-          </div>
-        )}
+          <p className="flex items-center gap-1.5 px-1 pt-3 pb-2 text-[12.5px] text-muted-foreground">
+            <Info className="size-3.5 shrink-0" />
+            {result.note}
+          </p>
+        </div>
       </div>
     </div>
   );

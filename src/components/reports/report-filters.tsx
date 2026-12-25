@@ -7,17 +7,21 @@ import { Calendar, Check, ChevronDown, Clock3, LayoutList, MoonStar, Plus, Store
 import { useStaff } from "@/components/staff/staff-store";
 import { useSections } from "@/lib/menu-sections";
 import {
+  CHANNELS,
+  HISTORY_START,
+  keyOf,
   PRESETS,
   rangeShort,
   rangeText,
   REPORT_DAYPARTS,
+  type Channel,
   type Compare,
   type GroupBy,
   type Preset,
+  type Range,
   type ReportDaypart,
   type ReportFilterKey,
 } from "@/lib/report-defs";
-import { CHANNELS, HISTORY_START, keyOf, type Channel, type Range } from "@/lib/reports-data";
 import { cn } from "@/lib/utils";
 
 const PILL =

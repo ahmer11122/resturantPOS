@@ -14,10 +14,11 @@ import {
   rangeText,
   reportById,
   REPORTS,
+  type Channel,
   type Compare,
+  type Range,
   type ReportDaypart,
 } from "@/lib/report-defs";
-import type { Channel, Range } from "@/lib/reports-data";
 import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { change, fmtBig } from "./report-format";

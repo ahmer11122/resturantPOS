@@ -41,24 +41,21 @@ import {
   CATEGORIES,
   clock,
   compareRange,
+  hourLabel,
   LIVE_REPORT_IDS,
   PRESETS,
   presetRange,
   rangeText,
   reportById,
   REPORTS,
+  type Channel,
   type Compare,
   type GroupBy,
   type Preset,
+  type Range,
   type ReportDaypart,
   type Row,
 } from "@/lib/report-defs";
-import {
-  hourLabel,
-  type Channel,
-  type Range,
-  type ReportFilter,
-} from "@/lib/reports-data";
 import { printThermal, toCsv } from "./report-export";
 import { FilterBar } from "./report-filters";
 import { ReportLibrary } from "./report-library";
@@ -101,9 +98,8 @@ const ICON_BTN =
   "grid size-[38px] place-items-center rounded-[11px] border border-[#ece8e4] bg-white text-[#44403c] transition-[background-color,border-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-[#faf8f5] active:scale-[0.97] dark:border-white/10 dark:bg-white/[0.04] dark:text-white/80";
 
 /**
- * Reports: preserves all 40 report IDs in the library. The 20 core reports load live
- * indexed SQLite queries with real session RBAC; the remaining 20 clearly show
- * "Not yet connected to live data" without ever showing fake demo figures.
+ * Reports: all 40 reports in the library load live indexed SQLite queries
+ * with real session RBAC.
  */
 export function ReportsScreen() {
   const { now, branch } = useDashboard();
@@ -214,17 +210,6 @@ export function ReportsScreen() {
   const prevRange = liveQuery.data?.prevRange ?? (range ? compareRange(range, compare) : null);
   const compareOn = Boolean(prevRange);
   const cutoff = minutesOf(settings.dayCloses);
-  const filter: ReportFilter = useMemo(
-    () => ({
-      branches: ["gulberg"],
-      channels: activeChannels,
-      dayparts: activeDayparts,
-      users: activeStaffIds,
-      categories: activeCategories,
-      cutoff,
-    }),
-    [activeChannels, activeDayparts, activeStaffIds, activeCategories, cutoff],
-  );
 
   const pinned = pins.includes(reportId);
   const roleLabel = session?.member?.title ?? session?.member?.role ?? "Staff";
@@ -581,8 +566,6 @@ export function ReportsScreen() {
             result={result}
             range={range}
             prevRange={prevRange}
-            now={now}
-            filter={filter}
             metric={metric}
             onMetric={setMetric}
             group={effectiveGroup}
