@@ -53,6 +53,7 @@ interface ServerTicketDto {
   claimedById?: string | null;
   claimedByName?: string | null;
   claimedAt?: number | null;
+  orderTotal?: number;
 }
 
 interface ServerKitchenBoardDto {
@@ -89,6 +90,8 @@ interface StoredTicket {
   claimedById?: string | null;
   claimedByName?: string | null;
   claimedAt?: number | null;
+  /** authoritative server order total (PKR integer) */
+  orderTotal?: number;
 }
 
 export interface LiveTicket extends StoredTicket {
@@ -293,6 +296,7 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
         claimedById: row.claimedById ?? null,
         claimedByName: row.claimedByName ?? null,
         claimedAt: row.claimedAt ?? null,
+        orderTotal: row.orderTotal,
       };
     });
 
@@ -325,6 +329,7 @@ export function KitchenProvider({ children }: { children: ReactNode }) {
         claimedById: row.claimedById ?? null,
         claimedByName: row.claimedByName ?? null,
         claimedAt: row.claimedAt ?? null,
+        orderTotal: row.orderTotal,
       };
     });
 
