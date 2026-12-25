@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { Popover } from "radix-ui";
 import {
@@ -56,11 +57,18 @@ import {
   type ReportDaypart,
   type Row,
 } from "@/lib/report-defs";
-import { printThermal, toCsv } from "./report-export";
 import { FilterBar } from "./report-filters";
-import { ReportLibrary } from "./report-library";
-import { StoryReport } from "./story-report";
 import { ScreenHeading } from "@/components/screen-heading";
+
+const ReportLibrary = dynamic(() => import("./report-library").then((m) => m.ReportLibrary), {
+  ssr: false,
+  loading: () => <Skeleton className="h-[360px] w-full rounded-[20px]" />,
+});
+
+const StoryReport = dynamic(() => import("./story-report").then((m) => m.StoryReport), {
+  ssr: false,
+  loading: () => <Skeleton className="h-[420px] w-full rounded-[20px]" />,
+});
 
 const PINS_KEY = "spice-route.report-pins";
 const LAST_KEY = "spice-route.report-last";
@@ -286,8 +294,9 @@ export function ReportsScreen() {
     }
   };
 
-  const thermal = () => {
+  const thermal = async () => {
     if (!result || !now) return;
+    const { printThermal } = await import("./report-export");
     const ok = printThermal(result, {
       title,
       sub,
@@ -305,6 +314,7 @@ export function ReportsScreen() {
   const copyTable = async () => {
     if (!result) return;
     try {
+      const { toCsv } = await import("./report-export");
       await navigator.clipboard.writeText(toCsv(result, compareOn).replace(/,/g, "\t"));
       toast.success("Table copied", { description: "Paste it into Excel or Google Sheets." });
     } catch {
